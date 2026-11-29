@@ -44,7 +44,7 @@ undo/redo
 | Command | Result |
 |---|---|
 | `cargo test -p arc-app` | **83 passed**, 0 failed, 9 ignored |
-| `cargo test -p arc-audio` | **3 passed** |
+| `cargo test -p arc-audio` | **5 passed** |
 | `cargo test -p arc-cli --test render_e2e` | **6 passed** |
 
 New project-session test:
@@ -56,10 +56,14 @@ New project-session test:
 - reloads the container and checks `TimelineModel::from_project` maps the same `ClipId` and audio;
 - removes the temporary container.
 
-Actual sample-level audio verification continues to be the existing
-`arc-audio::tests::positions_gain_pan_fades_speed` test: it builds a `Project` with the same
-`audio.set_gain` / `audio.set_fades` commands and asserts the mixed samples, not just the fields.
-`arc-cli` export uses the same `Mixer` in one pass before muxing.
+Actual sample-level audio verification now includes:
+
+- `positions_gain_pan_fades_speed` — gain/pan and the command path to mixed samples;
+- `fade_out_reaches_silence_at_the_clip_end` — the last mixed sample is silent;
+- `video_track_embedded_audio_is_mixed` — a clip on a video track contributes samples.
+
+These build a real `Project` with the same `audio.set_gain` / `audio.set_fades` commands and assert
+samples, not fields. `arc-cli` export uses the same `Mixer` in one pass before muxing.
 
 ## 4. Unresolved
 
@@ -79,6 +83,7 @@ Actual sample-level audio verification continues to be the existing
 ## 5. Files
 
 - `crates/arc-app/src/project_session.rs` (new)
+- `crates/arc-audio/src/lib.rs` (include video-track embedded audio, fade/video sample tests)
 - `crates/arc-app/src/timeline/model.rs`
 - `crates/arc-app/src/timeline/mod.rs`
 - `crates/arc-app/src/shell.rs`

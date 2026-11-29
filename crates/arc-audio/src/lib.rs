@@ -67,7 +67,11 @@ impl Mixer {
             for t in seq
                 .tracks
                 .iter()
-                .filter(|t| t.kind == TrackKind::Audio && t.enabled && !t.muted)
+                .filter(|t| {
+                    matches!(t.kind, TrackKind::Audio | TrackKind::Video)
+                        && t.enabled
+                        && !t.muted
+                })
             {
                 for c in t.clips.iter().filter(|c| c.enabled) {
                     let Some(asset) = &c.asset else { continue };
@@ -322,6 +326,31 @@ mod tests {
         let want = 1.5 / 100_000.0 * 0.5 * std::f32::consts::SQRT_2;
         assert!((out[6] - want).abs() < 1e-9, "{} vs {want}", out[6]);
         assert!(out[7].abs() < 1e-9, "hard left silences the right channel");
+    }
+
+    #[test]
+    fn fade_out_reaches_silence_at_the_clip_end() {
+        let p = project(json!([
+            {"op":"timeline.add_clip","id":"cl_f","track":"tr_a1","asset":"as_m","start":"00:00:00:00","duration":"00:00:01:00"},
+            {"op":"audio.set_fades","clip":"cl_f","fade_in":{"num":0,"den":1},"fade_out":{"num":1,"den":4}}
+        ]));
+        let mut m = Mixer::new(&p);
+        let end = m.len_samples();
+        let out = m.render(&mut Ramp, 0, end, 256).expect("fade");
+        assert!(out[out.len() - 1].abs() < 0.01, "last sample is silent");
+    }
+
+    #[test]
+    fn video_track_embedded_audio_is_mixed() {
+        let p = project(json!([
+            {"op":"track.add","id":"tr_v1","kind":"video"},
+            {"op":"asset.import","id":"as_v","path":"m.mp4","kind":"video","probe":{"duration":{"num":10,"den":1},"audio":{"sample_rate":48000,"channels":2}}},
+            {"op":"timeline.add_clip","id":"cl_v","track":"tr_v1","asset":"as_v","start":"00:00:00:00","duration":"00:00:01:00"}
+        ]));
+        let mut m = Mixer::new(&p);
+        assert!(!m.is_empty(), "the video clip contributes audio");
+        let out = m.render(&mut Ramp, 0, 4, 4).expect("video audio");
+        assert!(out[2].abs() > 0.0, "embedded video audio reached the mix");
     }
 
     #[test]

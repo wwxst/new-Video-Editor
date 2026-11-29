@@ -56,5 +56,5 @@ the UI.
 
 The app has no real-time audio output subsystem; the C4 preview remains visual. Actual mixed samples
 are covered by `arc-audio` and the export path; speaker playback is not claimed by this change.
-The no-project mock also retains its local gesture history; a live `--project` timeline uses only the
-Engine.
+The no-project demo is converted to an in-memory `Project` and uses the same Engine; the local
+gesture history was removed in Phase 3B.2.

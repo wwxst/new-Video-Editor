@@ -170,6 +170,69 @@ fn render_is_frame_exact_with_audio() {
 }
 
 #[test]
+fn audio_edits_change_exported_audio() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let p = build(dir.path());
+    let ps = p.to_str().expect("utf8");
+    let gain = dir.path().join("gain.mkv");
+    let batch = json!([
+        {"op":"audio.set_gain","clip":"cl_a","gain_db":-60.0},
+        {"op":"audio.set_gain","clip":"cl_b","gain_db":-60.0},
+        {"op":"audio.set_gain","clip":"cl_m","gain_db":-60.0}
+    ]);
+    let (code, out, err) = cli(&["apply", ps], Some(&batch.to_string()));
+    assert_eq!(code, 0, "{out} {err}");
+    let (code, stdout, err) = cli(
+        &[
+            "render",
+            ps,
+            "-o",
+            gain.to_str().expect("utf8"),
+            "--codec",
+            "ffv1",
+        ],
+        None,
+    );
+    assert_eq!(code, 0, "{stdout} {err}");
+    let mut a = AudioDecoder::open(&gain, 48_000).expect("audio");
+    let mut buf = vec![0f32; 2 * 48_000];
+    let got = a.read(0, &mut buf).expect("read");
+    assert!(got >= 48_000);
+    let rms = (buf.iter().map(|s| s * s).sum::<f32>() / buf.len() as f32).sqrt();
+    assert!(rms < 0.01, "−60 dB must reach the export (rms {rms})");
+
+    let fade = dir.path().join("fade.mkv");
+    let batch = json!([
+        {"op":"audio.set_gain","clip":"cl_a","gain_db":-60.0},
+        {"op":"audio.set_gain","clip":"cl_b","gain_db":-60.0},
+        {"op":"audio.set_gain","clip":"cl_m","gain_db":0.0},
+        {"op":"audio.set_fades","clip":"cl_m","fade_in":{"num":1,"den":4},"fade_out":{"num":1,"den":4}}
+    ]);
+    let (code, out, err) = cli(&["apply", ps], Some(&batch.to_string()));
+    assert_eq!(code, 0, "{out} {err}");
+    let (code, stdout, err) = cli(
+        &[
+            "render",
+            ps,
+            "-o",
+            fade.to_str().expect("utf8"),
+            "--codec",
+            "ffv1",
+        ],
+        None,
+    );
+    assert_eq!(code, 0, "{stdout} {err}");
+    let mut a = AudioDecoder::open(&fade, 48_000).expect("audio");
+    let mut buf = vec![0f32; 2 * 48_000];
+    let _ = a.read(0, &mut buf).expect("read");
+    assert!(buf[0].abs() < 0.01, "fade-in starts at silence");
+    assert!(
+        buf[48_000..].iter().any(|s| s.abs() > 0.01),
+        "audio remains after the fade-in"
+    );
+}
+
+#[test]
 fn av1_and_prores_exports_are_decodable() {
     let dir = tempfile::tempdir().expect("tmp");
     let p = build(dir.path());

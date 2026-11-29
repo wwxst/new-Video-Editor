@@ -6,13 +6,13 @@
 use arc_core::engine::{ApplyRequest, Committed};
 use arc_core::ids::ClipId;
 use arc_core::model::{ClipAudio, Project};
-use arc_core::{Command, Engine, Source, StaticCatalog, TimeInput};
+use arc_core::{Command, Engine, Source, TimeInput};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Debug)]
 pub struct ProjectSession {
-    path: PathBuf,
+    path: Option<PathBuf>,
     media_root: PathBuf,
     engine: Engine,
 }
@@ -21,15 +21,22 @@ impl ProjectSession {
     pub fn open(path: &Path) -> Result<ProjectSession, String> {
         let (project, manifest) = arc_core::store::load_container(path)
             .map_err(|e| format!("open {}: {e}", path.display()))?;
-        let engine = Engine::new(
-            project,
-            manifest.revision,
-            Arc::new(StaticCatalog::default()),
-        )
-        .map_err(|e| format!("engine: {e}"))?;
+        let engine = Engine::new(project, manifest.revision, arc_render::builtin::catalog())
+            .map_err(|e| format!("engine: {e}"))?;
         Ok(ProjectSession {
-            path: path.to_path_buf(),
+            path: Some(path.to_path_buf()),
             media_root: path.parent().unwrap_or(Path::new(".")).to_path_buf(),
+            engine,
+        })
+    }
+
+    /// In-memory demo session: real Project + Engine, no file until the user opens one.
+    pub fn demo(project: Project, media_root: &Path) -> Result<ProjectSession, String> {
+        let engine = Engine::new(project, 0, arc_render::builtin::catalog())
+            .map_err(|e| format!("engine: {e}"))?;
+        Ok(ProjectSession {
+            path: None,
+            media_root: media_root.to_path_buf(),
             engine,
         })
     }
@@ -107,8 +114,11 @@ impl ProjectSession {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        arc_core::store::save_container(&self.path, &self.project(), self.engine.revision())
-            .map_err(|e| format!("save {}: {e}", self.path.display()))
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        arc_core::store::save_container(path, &self.project(), self.engine.revision())
+            .map_err(|e| format!("save {}: {e}", path.display()))
     }
 }
 

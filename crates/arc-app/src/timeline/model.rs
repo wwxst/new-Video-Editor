@@ -1,8 +1,11 @@
 //! Timeline mock model: track types, clips and the rules that derive a track's type from its
 //! content. No engine types are involved; real integration replaces this module's data source.
 
-use arc_core::ids::ClipId;
-use arc_core::model::{AssetKind, ClipAudio, Project, TrackKind as CoreTrackKind};
+use arc_core::ids::{AssetId, ClipId, TrackId};
+use arc_core::model::{
+    Asset, AssetKind, AssetStatus, Clip as CoreClip, ClipAudio, Project, Title, Track as CoreTrack,
+    TrackKind as CoreTrackKind,
+};
 use arc_core::time::{FrameRate, Round, Time};
 use egui::Color32;
 use std::path::Path;
@@ -423,6 +426,111 @@ impl TimelineModel {
             duration,
             frame_rate: sequence.frame_rate(),
         }
+    }
+
+    /// Convert the demo presentation model into a real Project for the in-memory demo session.
+    /// The returned IDs are parallel to `tracks`/`clips`; unsupported content becomes a title clip.
+    pub fn to_project(&self) -> (Project, Vec<Vec<Option<ClipId>>>) {
+        let mut project = Project::new(
+            "Arcline Demo",
+            self.frame_rate,
+            arc_core::model::Resolution { w: 1920, h: 1080 },
+        );
+        let fps = self.frame_rate.rate().to_f64_lossy();
+        let t = |seconds: f64| {
+            Time::new((seconds * fps).round() as i64, fps.round() as i64).unwrap_or(Time::ZERO)
+        };
+        let seq_id = project.settings.sequence.clone();
+        let sequence = project.sequences.get_mut(&seq_id).expect("sequence");
+        let mut assets: std::collections::HashMap<String, AssetId> = Default::default();
+        let mut ids = Vec::with_capacity(self.tracks.len());
+        for track in &self.tracks {
+            if track.clips.is_empty() {
+                ids.push(Vec::new());
+                continue;
+            }
+            let (core_kind, asset_kind) = match track.kind() {
+                Some(TrackKind::Audio) => (CoreTrackKind::Audio, Some(AssetKind::Audio)),
+                Some(TrackKind::Video) => (CoreTrackKind::Video, Some(AssetKind::Video)),
+                Some(TrackKind::Image) => (CoreTrackKind::Video, Some(AssetKind::Image)),
+                Some(TrackKind::Text | TrackKind::Effect | TrackKind::Sticker) | None => {
+                    (CoreTrackKind::Subtitle, None)
+                }
+            };
+            let mut core_track = CoreTrack {
+                id: TrackId::generate(),
+                kind: core_kind,
+                name: track.name.clone(),
+                enabled: track.visible,
+                locked: track.locked,
+                opacity: 1.0,
+                gain_db: 0.0,
+                muted: track.muted,
+                clips: Default::default(),
+                transitions: Default::default(),
+            };
+            let mut track_ids = Vec::with_capacity(track.clips.len());
+            for clip in &track.clips {
+                let id = ClipId::generate();
+                let (asset, title) = if let Some(source) = &clip.source {
+                    let key = source.to_string_lossy().into_owned();
+                    let aid = assets.entry(key.clone()).or_insert_with(|| {
+                        let aid = AssetId::generate();
+                        project.assets.insert(
+                            aid.clone(),
+                            Asset {
+                                id: aid.clone(),
+                                kind: asset_kind.unwrap_or(AssetKind::Video),
+                                path: key,
+                                status: AssetStatus::Ok,
+                                probe: None,
+                                content_hash: None,
+                            },
+                        );
+                        aid
+                    });
+                    (Some(aid.clone()), None)
+                } else if let Some(kind) = asset_kind {
+                    let key = clip.name.clone();
+                    let aid = assets.entry(key.clone()).or_insert_with(|| {
+                        let aid = AssetId::generate();
+                        project.assets.insert(
+                            aid.clone(),
+                            Asset {
+                                id: aid.clone(),
+                                kind,
+                                path: key,
+                                status: AssetStatus::Ok,
+                                probe: None,
+                                content_hash: None,
+                            },
+                        );
+                        aid
+                    });
+                    (Some(aid.clone()), None)
+                } else {
+                    (None, Some(Title { text: clip.name.clone(), style: "lower_third".into() }))
+                };
+                core_track.clips.push_back(CoreClip {
+                    id: id.clone(),
+                    asset,
+                    title,
+                    start: t(clip.start),
+                    duration: t(clip.duration),
+                    source_in: Time::ZERO,
+                    speed: arc_core::Ratio::ONE,
+                    transform: Default::default(),
+                    effects: Default::default(),
+                    audio: clip.audio,
+                    label: Some(clip.name.clone()),
+                    enabled: clip.enabled,
+                });
+                track_ids.push(Some(id));
+            }
+            sequence.tracks.push_back(core_track);
+            ids.push(track_ids);
+        }
+        (project, ids)
     }
 
     /// No clips at all: the timeline keeps its chrome and shows the drop prompt.

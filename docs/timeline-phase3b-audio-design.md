@@ -101,7 +101,7 @@ fades only change the vertical envelope.
 - Drag starts only from an envelope control, so it cannot steal a body click or a trim gesture.
 - Clicking an envelope control selects the clip without changing its value.
 - Escape cancels an active audio gesture and restores its pre-drag value.
-- Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z (or Ctrl+Y) undo/redo the local audio gesture stack.
+- Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z (or Ctrl+Y) undo/redo the Engine history.
 - Cursor: `ResizeVertical` over the line/node, `ResizeHorizontal` over fade diamonds, `NotAllowed`
   on locked clips, `Default` on the body.
 
@@ -147,9 +147,8 @@ built from the live `Project`, each clip carries its `ClipId`, and one completed
 as a single `Engine::apply` batch (`audio.set_gain` plus `audio.set_fades`). The Engine therefore
 owns undo/redo, and the session saves the container after each accepted batch.
 
-The mock timeline (no project file) still has a local `AudioHistory` so the design surface remains
-usable without a document. That fallback is not the project path; it is reported explicitly as a
-remaining limitation in the Phase 3B.1 report.
+The demo timeline is also a real in-memory `Project` + `Engine`; there is no second audio history.
+The same `Engine` undo/redo rules apply to the demo and to a file-backed project.
 
 ## 10. Originality record
 

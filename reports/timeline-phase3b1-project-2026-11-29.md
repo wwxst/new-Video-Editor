@@ -12,8 +12,8 @@
   `clip_ids[track][clip] -> ClipId`.
 - Audio gestures on a `--project` timeline send one `Engine::apply` batch on release:
   `audio.set_gain` + `audio.set_fades`.
-- Undo/redo use `Engine::undo` / `Engine::redo`; the local `AudioHistory` is only used by the
-  no-project mock surface.
+- Undo/redo use `Engine::undo` / `Engine::redo` for both the file-backed project and the in-memory
+  demo. The local `AudioHistory` has been removed.
 - The session saves the container after an accepted batch, undo, redo, and app close.
 - `Timeline` syncs its presentation `ClipAudio` back from the engine snapshot after every change.
 - The existing `Command` API remains the AI-agent interface; no duplicate audio model was added.
@@ -71,8 +71,8 @@ samples, not fields. `arc-cli` export uses the same `Mixer` in one pass before m
   preview is visual. The shared `Mixer` and export path are real and sample-verified, but “playing
   the timeline through speakers” is not implemented by this change. No UI screenshot is offered as
   proof of audio.
-- **Mock fallback:** a timeline opened without `--project` still uses the local `AudioHistory`; a
-  real project uses only the Engine.
+- **Demo project:** a timeline opened without `--project` is converted to an in-memory real
+  `Project` and uses the same Engine; the local `AudioHistory` is gone.
 - **App-side preview frame:** the shell currently does not render the existing `Editor` preview
   panel; this bridge changes the data/audio path, not the visual preview composition.
 - Effects catalog: `ProjectSession` starts with the empty `StaticCatalog`; projects with effect

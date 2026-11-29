@@ -148,7 +148,7 @@ load timeline clips from `arc_core::model::Project`; `--project` currently suppl
 rate. Therefore:
 
 - the audio parameters and waveform are real values, not display-only fakes;
-- the local `AudioHistory` is a C4 gesture stack, not the engine's project history;
+- the demo timeline is converted to an in-memory `Project`; audio history is Engine history;
 - the engine already accepts `audio.set_gain` and `audio.set_fades` commands and its mixer/export
   path already reads the same parameters;
 - wiring the C4 timeline to a live project snapshot and emitting those commands is **not** part of

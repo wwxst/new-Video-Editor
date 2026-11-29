@@ -17,7 +17,7 @@ use arc_core::model::ClipAudio;
 use arc_core::time::FrameRate;
 use std::cell::RefCell;
 use std::rc::Rc;
-use audio::{AudioDrag, AudioEdit, AudioHistory};
+use audio::AudioDrag;
 use draw::{CANVAS_BG, CONTROLS_BG, DIM, TOOLBAR_BG, ToolbarIcon};
 use egui::{Align2, Color32, CornerRadius, FontId, Key, Rect, Sense, Stroke, Ui, Vec2};
 use interaction::{ClipGeometry, ClipHit, ClipRef, HitZone, Marquee, Selection};
@@ -178,10 +178,10 @@ pub struct Timeline {
     marquee: Option<Marquee>,
     /// Active volume/fade gesture.
     audio_drag: Option<AudioDrag>,
-    /// Undo/redo for in-timeline audio gestures when no live project is attached.
-    audio_history: AudioHistory,
-    /// Live document + Engine. When present, audio edits go through this session.
+    /// Live document + Engine; audio edits go through this session.
     session: Option<Rc<RefCell<ProjectSession>>>,
+    /// Last save/apply error, shown in the Inspector rather than silently swallowed.
+    project_error: Option<String>,
     pub select_mode: bool,
     pub snap: bool,
     pub link: bool,
@@ -215,8 +215,8 @@ impl Clone for Timeline {
             hover: self.hover,
             marquee: self.marquee.clone(),
             audio_drag: self.audio_drag,
-            audio_history: self.audio_history.clone(),
             session: self.session.clone(),
+            project_error: self.project_error.clone(),
             select_mode: self.select_mode,
             snap: self.snap,
             link: self.link,
@@ -236,8 +236,8 @@ impl Default for Timeline {
             hover: None,
             marquee: None,
             audio_drag: None,
-            audio_history: AudioHistory::default(),
             session: None,
+            project_error: None,
             select_mode: true,
             snap: true,
             link: false,
@@ -247,6 +247,17 @@ impl Default for Timeline {
 }
 
 impl Timeline {
+    /// Build the demo timeline as a real Project + Engine session.
+    pub fn from_model(model: TimelineModel) -> Timeline {
+        let (project, ids) = model.to_project();
+        let session = Some(ProjectSession::demo(project, std::path::Path::new(".")).expect("demo session"));
+        let mut timeline = Timeline::default();
+        timeline.model = model;
+        timeline.model.clip_ids = ids;
+        timeline.session = session.map(|s| Rc::new(RefCell::new(s)));
+        timeline
+    }
+
     /// Timeline at the project's exact sequence rate (mock presentation).
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(frame_rate: FrameRate) -> Timeline {
@@ -410,6 +421,14 @@ impl Timeline {
             Color32::from_rgb(0xc9, 0xa0, 0x60)
         };
         ui.label(egui::RichText::new(status).size(9.5).color(color));
+        if let Some(error) = &self.project_error {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(error)
+                    .size(9.0)
+                    .color(Color32::from_rgb(0xe0, 0x82, 0x72)),
+            );
+        }
     }
 
     /// Highest horizontal zoom: 200 px per project frame, so it scales with the real rate
@@ -957,17 +976,15 @@ impl Timeline {
             && let Some(id) = self.clip_id(drag.r)
         {
             let result = session.borrow_mut().apply_audio(id, after);
-            if result.is_err() {
-                self.restore_audio(drag);
+            if let Err(error) = result {
+                self.project_error = Some(error);
+            } else {
+                self.project_error = None;
             }
             self.sync_audio_from_project();
             return;
         }
-        self.audio_history.push(AudioEdit {
-            r: drag.r,
-            before: drag.before,
-            after,
-        });
+        self.restore_audio(drag);
     }
 
     fn restore_audio(&mut self, drag: AudioDrag) {
@@ -983,39 +1000,25 @@ impl Timeline {
 
     fn undo_audio(&mut self) {
         if let Some(session) = self.session.clone() {
-            let _ = session.borrow_mut().undo();
+            if let Err(error) = session.borrow_mut().undo() {
+                self.project_error = Some(error);
+            } else {
+                self.project_error = None;
+            }
             self.sync_audio_from_project();
             return;
-        }
-        let Some(edit) = self.audio_history.undo() else {
-            return;
-        };
-        if let Some(clip) = self
-            .model
-            .tracks
-            .get_mut(edit.r.track)
-            .and_then(|t| t.clips.get_mut(edit.r.clip))
-        {
-            clip.audio = edit.before;
         }
     }
 
     fn redo_audio(&mut self) {
         if let Some(session) = self.session.clone() {
-            let _ = session.borrow_mut().redo();
+            if let Err(error) = session.borrow_mut().redo() {
+                self.project_error = Some(error);
+            } else {
+                self.project_error = None;
+            }
             self.sync_audio_from_project();
             return;
-        }
-        let Some(edit) = self.audio_history.redo() else {
-            return;
-        };
-        if let Some(clip) = self
-            .model
-            .tracks
-            .get_mut(edit.r.track)
-            .and_then(|t| t.clips.get_mut(edit.r.clip))
-        {
-            clip.audio = edit.after;
         }
     }
 
@@ -2314,10 +2317,7 @@ mod tests {
         let mut model = model::TimelineModel::empty();
         model.duration = 10.0;
         model.tracks.push(track);
-        Timeline {
-            model,
-            ..Timeline::default()
-        }
+        Timeline::from_model(model)
     }
 
     fn audio_controls_at(
@@ -2381,7 +2381,13 @@ mod tests {
         );
         let gain = t.model.tracks[0].clips[0].audio.gain_db;
         assert!(gain > 0.0, "volume drag did not raise gain: {gain}");
-        assert!(t.audio_history.can_undo());
+        assert!(
+            t.session
+                .as_ref()
+                .expect("demo session")
+                .borrow()
+                .can_undo()
+        );
         ctrl_z(&ctx, &mut t, screen, false);
         assert_eq!(t.model.tracks[0].clips[0].audio.gain_db, 0.0);
         ctrl_z(&ctx, &mut t, screen, true);

@@ -119,7 +119,7 @@ impl Default for Shell {
     fn default() -> Self {
         Shell {
             sizes: PanelSizes::default(),
-            timeline: crate::timeline::Timeline::default(),
+            timeline: crate::timeline::Timeline::from_model(crate::timeline::model::TimelineModel::mock()),
         }
     }
 }

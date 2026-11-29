@@ -239,13 +239,6 @@ pub fn draw(
     draw_volume_grip(painter, c, dragging || hovered == Some(HitZone::Volume));
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct AudioEdit {
-    pub r: ClipRef,
-    pub before: ClipAudio,
-    pub after: ClipAudio,
-}
-
 /// Active audio gesture. `start` is in screen points; `before` is restored on Escape.
 #[derive(Debug, Clone, Copy)]
 pub struct AudioDrag {
@@ -253,49 +246,6 @@ pub struct AudioDrag {
     pub zone: HitZone,
     pub before: ClipAudio,
     pub start: Pos2,
-}
-
-/// Small, local undo stack for inspector/timeline audio gestures. Project-level Ctrl+Z remains the
-/// engine's history; this stack only owns in-progress mock-timeline audio edits.
-#[derive(Debug, Clone, Default)]
-pub struct AudioHistory {
-    undo: Vec<AudioEdit>,
-    redo: Vec<AudioEdit>,
-}
-
-impl AudioHistory {
-    pub fn push(&mut self, edit: AudioEdit) {
-        if edit.before == edit.after {
-            return;
-        }
-        self.undo.push(edit);
-        self.redo.clear();
-        if self.undo.len() > 200 {
-            self.undo.remove(0);
-        }
-    }
-
-    pub fn undo(&mut self) -> Option<AudioEdit> {
-        let edit = self.undo.pop()?;
-        self.redo.push(edit);
-        Some(edit)
-    }
-
-    pub fn redo(&mut self) -> Option<AudioEdit> {
-        let edit = self.redo.pop()?;
-        self.undo.push(edit);
-        Some(edit)
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn can_redo(&self) -> bool {
-        !self.redo.is_empty()
-    }
 }
 
 #[cfg(test)]
@@ -360,20 +310,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn local_history_undoes_and_redoes() {
-        let before = ClipAudio::default();
-        let after = ClipAudio {
-            gain_db: -3.0,
-            ..before
-        };
-        let r = ClipRef { track: 0, clip: 0 };
-        let mut h = AudioHistory::default();
-        h.push(AudioEdit { r, before, after });
-        assert!(h.can_undo());
-        let u = h.undo().expect("undo");
-        assert_eq!(u.before, before);
-        assert!(h.can_redo());
-        assert_eq!(h.redo().expect("redo").after, after);
-    }
 }

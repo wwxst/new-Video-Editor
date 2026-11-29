@@ -26,6 +26,16 @@ covers 24/25/30/29.97/59.94 fps.
 - Video and image assets stay on core Video tracks; an all-image track is presented as Image.
 - Effect/Sticker remain presentation-only and are **not** converted to Subtitle titles. They are
   carried across snapshot refreshes as read-only lanes.
+### Empty-lane rule and core kind
+
+An empty UI lane has no presentation type and keeps the 24 pt untyped height. The core
+`TrackKind` is still persisted on the track and is the authoritative first-content constraint:
+an empty Audio lane cannot accept a Video clip merely because it has no visible clips. New lanes
+get their core kind when created, and moving into an existing empty lane requires a matching
+`core_kind`. Changing an empty lane's persisted kind is not done by silent UI mutation; it needs an
+explicit track operation in a later phase. This is the formal resolution of the "empty lane is
+untyped" versus persisted `TrackKind` conflict.
+
 - `Track.main` is persisted in core with `#[serde(default)]`, so old projects without the field
   load as non-main. `track.set_properties { main }` can set exactly one main video track; validation
   rejects a non-video or a second main track.

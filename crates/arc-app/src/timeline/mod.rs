@@ -180,6 +180,21 @@ struct MoveDrag {
     delta_frames: i64,
     target_track: usize,
     valid: bool,
+    validated: Option<(usize, i64)>,
+    validation_error: Option<String>,
+}
+
+/// Apply rightward moves from the rightmost clip so a multi-selection can pass through an
+/// intermediate arrangement whose final positions are legal. Leftward moves use the reverse order.
+fn order_moves(moves: &mut [(ClipId, arc_core::ids::TrackId, Time)], forward: bool) {
+    moves.sort_by(|a, b| {
+        a.2.to_f64_lossy()
+            .partial_cmp(&b.2.to_f64_lossy())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    if forward {
+        moves.reverse();
+    }
 }
 
 pub struct Timeline {
@@ -440,6 +455,7 @@ impl Timeline {
     /// Right-panel readout for the primary audio-capable clip. Values come from the same
     /// `ClipAudio` the waveform and mixer use, so they update during a drag without a second model.
     pub fn audio_inspector(&mut self, ui: &mut Ui) {
+        self.project_status(ui);
         let Some(r) = self.selection.primary().and_then(|id| self.clip_ref(id)) else {
             ui.label(
                 egui::RichText::new("No clip selected")
@@ -520,20 +536,23 @@ impl Timeline {
             Color32::from_rgb(0xc9, 0xa0, 0x60)
         };
         ui.label(egui::RichText::new(status).size(9.5).color(color));
-        if self.project_error.is_some() {
-            ui.add_space(4.0);
-            if let Some(error) = &self.project_error {
-                ui.label(
-                    egui::RichText::new(error)
-                        .size(9.0)
-                        .color(Color32::from_rgb(0xe0, 0x82, 0x72)),
-                );
-            }
-            if self.session.as_ref().is_some_and(|s| s.borrow().dirty())
-                && ui.button("Retry save").clicked()
-            {
-                let _ = self.retry_save();
-            }
+    }
+
+    /// Save status is independent of selection; it remains reachable with no clip selected.
+    fn project_status(&mut self, ui: &mut Ui) {
+        let Some(error) = self.project_error.clone() else {
+            return;
+        };
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(error)
+                .size(9.0)
+                .color(Color32::from_rgb(0xe0, 0x82, 0x72)),
+        );
+        if self.session.as_ref().is_some_and(|s| s.borrow().dirty())
+            && ui.button("Retry save").clicked()
+        {
+            let _ = self.retry_save();
         }
     }
 
@@ -1168,44 +1187,85 @@ impl Timeline {
             delta_frames: 0,
             target_track: hit.r.track,
             valid: true,
+            validated: None,
+            validation_error: None,
         });
     }
 
-    fn update_move_drag(&mut self, pointer: egui::Pos2, body: Rect) {
+    fn update_move_drag(&mut self, pointer: egui::Pos2, body: Rect, content: Rect) {
         let Some(mut drag) = self.move_drag.take() else {
             return;
         };
+        if !body.contains(pointer) || !content.contains(pointer) {
+            drag.valid = false;
+            drag.validation_error = Some("Pointer outside the timeline".into());
+            drag.validated = None;
+            self.move_drag = Some(drag);
+            return;
+        }
         let rows = self.lane_rows(body);
-        let target = rows
+        let Some(target) = rows
             .iter()
             .position(|row| pointer.y >= row.top() && pointer.y < row.bottom())
-            .unwrap_or(drag.base_track);
+        else {
+            drag.valid = false;
+            drag.validation_error = Some("Pointer outside a track".into());
+            drag.validated = None;
+            self.move_drag = Some(drag);
+            return;
+        };
         let shift = target as isize - drag.base_track as isize;
         drag.target_track = target;
         drag.delta_frames = (((pointer.x - drag.start_pointer.x) / self.zoom) as f64
             * self.model.frame_rate.rate().to_f64_lossy())
         .round() as i64;
-        let delta = self
-            .model
-            .frame_rate
-            .time_of_frame(drag.delta_frames);
+        let delta = self.model.frame_rate.time_of_frame(drag.delta_frames);
+        let candidate = (target, drag.delta_frames);
+        if drag.validated == Some(candidate) {
+            self.move_drag = Some(drag);
+            return;
+        }
         drag.valid = !drag.items.is_empty();
+        drag.validation_error = None;
+        let mut moves = Vec::with_capacity(drag.items.len());
         for item in &drag.items {
             let target_index = item.r.track as isize + shift;
             if target_index < 0 || target_index as usize >= self.model.tracks.len() {
                 drag.valid = false;
+                drag.validation_error = Some("Target track is outside the timeline".into());
                 break;
             }
             let track = &self.model.tracks[target_index as usize];
             if !track.visible || track.locked || !track.can_accept_persisted(item.kind) {
                 drag.valid = false;
+                drag.validation_error = Some("Target track is not compatible".into());
                 break;
             }
-            if track.id.is_none() || item.start.checked_add(delta).is_err() {
+            let (Some(track_id), Some(start)) =
+                (track.id.clone(), item.start.checked_add(delta).ok())
+            else {
                 drag.valid = false;
+                drag.validation_error = Some("Target time is invalid".into());
                 break;
+            };
+            moves.push((item.id.clone(), track_id, start));
+        }
+        if drag.valid {
+            order_moves(&mut moves, drag.delta_frames >= 0);
+            if let Some(session) = self.session.clone() {
+                match session.borrow_mut().check_moves(moves) {
+                    Ok(()) => {}
+                    Err(error) => {
+                        drag.valid = false;
+                        drag.validation_error = Some(error);
+                    }
+                }
+            } else {
+                drag.valid = false;
+                drag.validation_error = Some("No live project session".into());
             }
         }
+        drag.validated = Some(candidate);
         self.move_drag = Some(drag);
     }
 
@@ -1213,7 +1273,7 @@ impl Timeline {
         let Some(drag) = self.move_drag.take() else {
             return;
         };
-        if !drag.valid {
+        if !drag.valid || (drag.delta_frames == 0 && drag.target_track == drag.base_track) {
             return;
         }
         let Some(session) = self.session.clone() else {
@@ -1232,6 +1292,8 @@ impl Timeline {
             };
             moves.push((item.id, track_id, start));
         }
+        let mut moves = moves;
+        order_moves(&mut moves, drag.delta_frames >= 0);
         let result = session.borrow_mut().apply_moves(moves);
         if let Err(error) = result {
             self.project_error = Some(error.to_string());
@@ -1269,12 +1331,16 @@ impl Timeline {
         // Audio undo/redo is local to this timeline prototype; project-level history remains the
         // engine's job once the editor is wired to a live project.
         if modifiers.command || modifiers.ctrl {
-            if ui.input(|i| i.key_pressed(Key::Z)) && !modifiers.shift {
+            let undo_key = ui.input(|i| i.key_pressed(Key::Z)) && !modifiers.shift;
+            let redo_key = (ui.input(|i| i.key_pressed(Key::Z)) && modifiers.shift)
+                || ui.input(|i| i.key_pressed(Key::Y));
+            if (undo_key || redo_key) && self.move_drag.is_some() {
+                // Never undo/redo underneath a live drag preview.
+                self.move_drag = None;
+            } else if undo_key {
                 self.undo_audio();
                 ui.ctx().request_repaint();
-            } else if (ui.input(|i| i.key_pressed(Key::Z)) && modifiers.shift)
-                || ui.input(|i| i.key_pressed(Key::Y))
-            {
+            } else if redo_key {
                 self.redo_audio();
                 ui.ctx().request_repaint();
             }
@@ -1344,7 +1410,7 @@ impl Timeline {
         if self.move_drag.is_some()
             && let Some(pos) = response.interact_pointer_pos()
         {
-            self.update_move_drag(pos, body);
+            self.update_move_drag(pos, body, content);
         }
 
         if response.drag_stopped() {
@@ -1595,8 +1661,8 @@ impl Timeline {
                         painter.text(
                             target.center(),
                             Align2::CENTER_CENTER,
-                            "Invalid target",
-                            FontId::proportional(10.0),
+                            drag.validation_error.as_deref().unwrap_or("Invalid target"),
+                            FontId::proportional(9.0),
                             Color32::from_rgb(0xe0, 0x82, 0x72),
                         );
                     }
@@ -2804,6 +2870,182 @@ mod tests {
         assert!((t.model.tracks[0].clips[0].start - 1.0).abs() < 1e-6);
         assert!((t.model.tracks[0].clips[1].start - 3.0).abs() < 1e-6);
         assert_eq!(t.selection.len(), 2);
+    }
+
+    #[test]
+    fn multi_selection_passes_through_a_transient_overlap_when_the_final_is_legal() {
+        let ctx = egui::Context::default();
+        let mut model = model::TimelineModel::empty();
+        model.duration = 4.0;
+        let mut track = model::Track::new("Audio");
+        track.add_clip(model::Clip::new(model::TrackKind::Audio, "a.wav", 0.0, 1.0));
+        track.add_clip(model::Clip::new(model::TrackKind::Audio, "b.wav", 1.0, 1.0));
+        model.tracks.push(track);
+        let mut t = Timeline::from_model(model);
+        let ids = [
+            t.model.tracks[0].clips[0].id.clone().unwrap(),
+            t.model.tracks[0].clips[1].id.clone().unwrap(),
+        ];
+        t.selection.replace(ids, None);
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        frame(&ctx, &mut t, screen, Vec::new());
+        let (_, c) = audio_controls_at(&t, screen);
+        let start = egui::pos2(c.region.center().x, c.region.bottom() - 2.0);
+        drag(
+            &ctx,
+            &mut t,
+            screen,
+            start,
+            start + egui::vec2(58.0, 0.0),
+            egui::Modifiers::NONE,
+        );
+        assert!((t.model.tracks[0].clips[0].start - 1.0).abs() < 1e-6);
+        assert!((t.model.tracks[0].clips[1].start - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn video_image_text_and_audio_move_on_their_tracks() {
+        for kind in [
+            model::TrackKind::Video,
+            model::TrackKind::Image,
+            model::TrackKind::Text,
+            model::TrackKind::Audio,
+        ] {
+            let ctx = egui::Context::default();
+            let mut model = model::TimelineModel::empty();
+            model.duration = 3.0;
+            let mut track = model::Track::new("Track");
+            track.core_kind = match kind {
+                model::TrackKind::Video | model::TrackKind::Image => {
+                    arc_core::model::TrackKind::Video
+                }
+                model::TrackKind::Text => arc_core::model::TrackKind::Subtitle,
+                model::TrackKind::Audio => arc_core::model::TrackKind::Audio,
+                model::TrackKind::Effect | model::TrackKind::Sticker => unreachable!(),
+            };
+            track.add_clip(model::Clip::new(kind, "clip", 0.0, 1.0));
+            model.tracks.push(track);
+            let mut t = Timeline::from_model(model);
+            let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+            frame(&ctx, &mut t, screen, Vec::new());
+            let start = clip_pos(&t, screen, 0, 0, 20.0);
+            let y = if kind == model::TrackKind::Audio {
+                start.y + 18.0
+            } else {
+                start.y
+            };
+            let start = egui::pos2(start.x, y);
+            drag(
+                &ctx,
+                &mut t,
+                screen,
+                start,
+                start + egui::vec2(58.0, 0.0),
+                egui::Modifiers::NONE,
+            );
+            assert!(
+                (t.model.tracks[0].clips[0].start - 1.0).abs() < 1e-6,
+                "{kind:?} did not move"
+            );
+        }
+    }
+
+    #[test]
+    fn no_displacement_and_outside_pointer_do_not_commit() {
+        for target in [0.0f32, 1000.0] {
+            let ctx = egui::Context::default();
+            let mut t = audio_timeline(ClipAudio::default());
+            let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+            frame(&ctx, &mut t, screen, Vec::new());
+            let (_, c) = audio_controls_at(&t, screen);
+            let start = egui::pos2(c.region.center().x, c.region.bottom() - 2.0);
+            drag(
+                &ctx,
+                &mut t,
+                screen,
+                start,
+                start + egui::vec2(target, 0.0),
+                egui::Modifiers::NONE,
+            );
+            assert_eq!(t.model.tracks[0].clips[0].start, 0.0);
+            assert!(!t.session.as_ref().unwrap().borrow().can_undo());
+        }
+    }
+
+    #[test]
+    fn escape_cancels_a_move_preview() {
+        let ctx = egui::Context::default();
+        let mut t = audio_timeline(ClipAudio::default());
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        frame(&ctx, &mut t, screen, Vec::new());
+        let (_, c) = audio_controls_at(&t, screen);
+        let start = egui::pos2(c.region.center().x, c.region.bottom() - 2.0);
+        let target = start + egui::vec2(58.0, 0.0);
+        frame(&ctx, &mut t, screen, vec![egui::Event::PointerMoved(start)]);
+        frame(
+            &ctx,
+            &mut t,
+            screen,
+            vec![egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        frame(&ctx, &mut t, screen, vec![egui::Event::PointerMoved(target)]);
+        frame(
+            &ctx,
+            &mut t,
+            screen,
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        frame(
+            &ctx,
+            &mut t,
+            screen,
+            vec![egui::Event::PointerButton {
+                pos: target,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(t.move_drag.is_none());
+        assert_eq!(t.model.tracks[0].clips[0].start, 0.0);
+        assert!(!t.session.as_ref().unwrap().borrow().can_undo());
+    }
+
+    #[test]
+    fn final_overlap_is_rejected_atomically() {
+        let ctx = egui::Context::default();
+        let mut model = model::TimelineModel::empty();
+        model.duration = 3.0;
+        let mut track = model::Track::new("Audio");
+        track.add_clip(model::Clip::new(model::TrackKind::Audio, "a.wav", 0.0, 1.0));
+        track.add_clip(model::Clip::new(model::TrackKind::Audio, "b.wav", 1.0, 1.0));
+        model.tracks.push(track);
+        let mut t = Timeline::from_model(model);
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        frame(&ctx, &mut t, screen, Vec::new());
+        let (_, c) = audio_controls_at(&t, screen);
+        let start = egui::pos2(c.region.center().x, c.region.bottom() - 2.0);
+        drag(
+            &ctx,
+            &mut t,
+            screen,
+            start,
+            start + egui::vec2(58.0, 0.0),
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(t.model.tracks[0].clips[0].start, 0.0);
+        assert!(!t.session.as_ref().unwrap().borrow().can_undo());
     }
 
     #[test]

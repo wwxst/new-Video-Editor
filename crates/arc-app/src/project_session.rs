@@ -114,6 +114,30 @@ impl ProjectSession {
     }
 
     /// One atomic batch for a single or multi-selection move.
+    /// Engine-backed dry run for the drag preview. No history, revision or save is touched.
+    pub fn check_moves(
+        &mut self,
+        moves: Vec<(ClipId, TrackId, arc_core::Time)>,
+    ) -> Result<(), String> {
+        let commands = moves
+            .into_iter()
+            .map(|(clip, track, start)| Command::MoveClip {
+                clip,
+                track: Some(track),
+                start: TimeInput::Exact(start),
+            })
+            .collect();
+        self.engine
+            .apply(ApplyRequest {
+                commands,
+                dry_run: true,
+                source: Some(Source::Human),
+                ..Default::default()
+            })
+            .map(|_| ())
+            .map_err(|e| format!("move preview: {e}"))
+    }
+
     pub fn apply_moves(
         &mut self,
         moves: Vec<(ClipId, TrackId, arc_core::Time)>,
@@ -328,6 +352,51 @@ mod tests {
         assert_eq!(mapped.tracks[0].clips[0].id, Some(clip_id));
         assert_eq!(mapped.tracks[0].clips[0].audio, edit);
         assert!(mapped.tracks.iter().any(|track| track.main));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn move_survives_save_reopen_and_undo_redo() {
+        let (path, clip_id) = fixture();
+        let mut s = ProjectSession::open(&path).expect("open");
+        let track_id = s
+            .project()
+            .sequence()
+            .and_then(|seq| seq.tracks.iter().find(|track| track.kind == CoreTrackKind::Audio))
+            .map(|track| track.id.clone())
+            .expect("audio track");
+        s.apply_moves(vec![(
+            clip_id.clone(),
+            track_id,
+            Time::new(1, 1).unwrap(),
+        )])
+        .expect("move");
+        assert_eq!(
+            s.project()
+                .sequence()
+                .and_then(|seq| seq.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == clip_id))
+                .map(|c| c.start),
+            Some(Time::new(1, 1).unwrap())
+        );
+        s.undo().expect("undo move");
+        assert_eq!(
+            s.project()
+                .sequence()
+                .and_then(|seq| seq.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == clip_id))
+                .map(|c| c.start),
+            Some(Time::ZERO)
+        );
+        s.redo().expect("redo move");
+        drop(s);
+        let reopened = ProjectSession::open(&path).expect("reopen");
+        assert_eq!(
+            reopened
+                .project()
+                .sequence()
+                .and_then(|seq| seq.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == clip_id))
+                .map(|c| c.start),
+            Some(Time::new(1, 1).unwrap())
+        );
         let _ = std::fs::remove_file(path);
     }
 

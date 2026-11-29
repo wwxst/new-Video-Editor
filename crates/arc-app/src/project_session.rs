@@ -164,6 +164,53 @@ impl ProjectSession {
         Ok(committed)
     }
 
+    pub fn check_trim(
+        &mut self,
+        clip: ClipId,
+        edge: arc_core::Edge,
+        to: arc_core::Time,
+    ) -> Result<(), String> {
+        self.engine
+            .apply(ApplyRequest {
+                commands: vec![Command::TrimClip {
+                    clip,
+                    edge,
+                    to: TimeInput::Exact(to),
+                    ripple: arc_core::Ripple::None,
+                }],
+                dry_run: true,
+                source: Some(Source::Human),
+                ..Default::default()
+            })
+            .map(|_| ())
+            .map_err(|e| format!("trim preview: {e}"))
+    }
+
+    pub fn trim_clip(
+        &mut self,
+        clip: ClipId,
+        edge: arc_core::Edge,
+        to: arc_core::Time,
+    ) -> Result<Committed, SessionError> {
+        let committed = self
+            .engine
+            .apply(ApplyRequest {
+                commands: vec![Command::TrimClip {
+                    clip,
+                    edge,
+                    to: TimeInput::Exact(to),
+                    ripple: arc_core::Ripple::None,
+                }],
+                source: Some(Source::Human),
+                ..Default::default()
+            })
+            .map_err(|e| SessionError::Command(format!("trim: {e}")))?;
+        self.engine.confirm(committed.result.revision);
+        self.dirty = true;
+        self.save().map_err(SessionError::Save)?;
+        Ok(committed)
+    }
+
     pub fn undo(&mut self) -> Result<Committed, SessionError> {
         let committed = self
             .engine
@@ -241,7 +288,11 @@ mod tests {
                 kind: AssetKind::Audio,
                 path: "tone.wav".into(),
                 status: AssetStatus::Ok,
-                probe: None,
+                probe: Some(arc_core::model::Probe {
+                    duration: Time::new(4, 1).unwrap(),
+                    video: None,
+                    audio: None,
+                }),
                 content_hash: None,
             },
         );
@@ -397,6 +448,69 @@ mod tests {
                 .map(|c| c.start),
             Some(Time::new(1, 1).unwrap())
         );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn trim_survives_save_reopen_and_undo_redo() {
+        let (path, clip_id) = fixture();
+        let mut s = ProjectSession::open(&path).expect("open");
+        s.trim_clip(
+            clip_id.clone(),
+            arc_core::Edge::Out,
+            Time::new(3, 1).unwrap(),
+        )
+        .expect("trim");
+        let duration = |s: &ProjectSession| {
+            s.project()
+                .sequence()
+                .and_then(|seq| seq.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == clip_id))
+                .map(|c| c.duration)
+        };
+        assert_eq!(duration(&s), Some(Time::new(3, 1).unwrap()));
+        s.undo().expect("undo trim");
+        assert_eq!(duration(&s), Some(Time::new(4, 1).unwrap()));
+        s.redo().expect("redo trim");
+        drop(s);
+        let reopened = ProjectSession::open(&path).expect("reopen");
+        assert_eq!(duration(&reopened), Some(Time::new(3, 1).unwrap()));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn trim_dry_run_rejects_source_and_fade_violations() {
+        let (path, clip_id) = fixture();
+        let mut s = ProjectSession::open(&path).expect("open");
+        assert!(s
+            .check_trim(
+                clip_id.clone(),
+                arc_core::Edge::Out,
+                Time::new(5, 1).unwrap()
+            )
+            .is_err());
+        assert_eq!(
+            s.project()
+                .sequence()
+                .and_then(|seq| seq.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == clip_id))
+                .map(|c| c.duration),
+            Some(Time::new(4, 1).unwrap())
+        );
+        s.apply_audio(
+            clip_id.clone(),
+            ClipAudio {
+                fade_in: Time::new(3, 1).unwrap(),
+                fade_out: Time::new(1, 1).unwrap(),
+                ..ClipAudio::default()
+            },
+        )
+        .expect("fades");
+        assert!(s
+            .check_trim(
+                clip_id.clone(),
+                arc_core::Edge::Out,
+                Time::new(2, 1).unwrap()
+            )
+            .is_err());
         let _ = std::fs::remove_file(path);
     }
 

@@ -197,6 +197,18 @@ fn order_moves(moves: &mut [(ClipId, arc_core::ids::TrackId, Time)], forward: bo
     }
 }
 
+#[derive(Debug, Clone)]
+struct TrimDrag {
+    r: ClipRef,
+    edge: arc_core::Edge,
+    original: model::Clip,
+    start_pointer_x: f32,
+    delta_frames: i64,
+    valid: bool,
+    validated: Option<i64>,
+    error: Option<String>,
+}
+
 pub struct Timeline {
     pub model: TimelineModel,
     /// Horizontal scale: points per second.
@@ -215,6 +227,8 @@ pub struct Timeline {
     session: Option<Rc<RefCell<ProjectSession>>>,
     /// Preview-only clip movement; committed on release.
     move_drag: Option<MoveDrag>,
+    /// Preview-only edge trim; committed on release.
+    trim_drag: Option<TrimDrag>,
     /// Last save/apply error, shown in the Inspector rather than silently swallowed.
     project_error: Option<String>,
     pub select_mode: bool,
@@ -235,6 +249,7 @@ impl std::fmt::Debug for Timeline {
             .field("hover", &self.hover)
             .field("audio_drag", &self.audio_drag)
             .field("move_drag", &self.move_drag)
+            .field("trim_drag", &self.trim_drag)
             .field("session", &self.session)
             .field("media", &self.media)
             .finish()
@@ -252,6 +267,7 @@ impl Clone for Timeline {
             marquee: self.marquee.clone(),
             audio_drag: self.audio_drag,
             move_drag: self.move_drag.clone(),
+            trim_drag: self.trim_drag.clone(),
             session: self.session.clone(),
             project_error: self.project_error.clone(),
             select_mode: self.select_mode,
@@ -276,6 +292,7 @@ impl Default for Timeline {
             marquee: None,
             audio_drag: None,
             move_drag: None,
+            trim_drag: None,
             session: None,
             project_error: None,
             select_mode: true,
@@ -1146,6 +1163,195 @@ impl Timeline {
         }
     }
 
+    fn begin_trim_drag(&mut self, hit: ClipHit, start: egui::Pos2) {
+        let Some(id) = self.clip_id(hit.r) else {
+            return;
+        };
+        if !self.selection.is_primary(&id) {
+            return;
+        }
+        let Some(clip) = self
+            .model
+            .tracks
+            .get(hit.r.track)
+            .and_then(|t| t.clips.get(hit.r.clip))
+        else {
+            return;
+        };
+        let edge = if hit.zone == HitZone::TrimLeft {
+            arc_core::Edge::In
+        } else {
+            arc_core::Edge::Out
+        };
+        self.trim_drag = Some(TrimDrag {
+            r: hit.r,
+            edge,
+            original: clip.clone(),
+            start_pointer_x: start.x,
+            delta_frames: 0,
+            valid: true,
+            validated: None,
+            error: None,
+        });
+    }
+
+    fn restore_trim(&mut self, drag: TrimDrag) {
+        if let Some(clip) = self
+            .model
+            .tracks
+            .get_mut(drag.r.track)
+            .and_then(|t| t.clips.get_mut(drag.r.clip))
+        {
+            *clip = drag.original;
+        }
+    }
+
+    fn update_trim_drag(&mut self, pointer: egui::Pos2, body: Rect, content: Rect) {
+        let Some(mut drag) = self.trim_drag.take() else {
+            return;
+        };
+        if !body.contains(pointer) || pointer.x < content.left() {
+            drag.valid = false;
+            drag.error = Some("Pointer outside the timeline".into());
+            drag.validated = None;
+            self.restore_trim(drag);
+            return;
+        }
+        let rate = self.model.frame_rate;
+        let fps = rate.rate().to_f64_lossy();
+        let delta_frames = (((pointer.x - drag.start_pointer_x) / self.zoom) as f64 * fps).round()
+            as i64;
+        if drag.validated == Some(delta_frames) {
+            self.trim_drag = Some(drag);
+            return;
+        }
+        drag.delta_frames = delta_frames;
+
+        let orig_start_frame = rate
+            .frame_at(drag.original.start_time, arc_core::Round::Nearest)
+            .unwrap_or(0);
+        let orig_end_frame = rate
+            .frame_at(
+                drag.original.start_time.checked_add(drag.original.duration_time).unwrap_or(drag.original.start_time),
+                arc_core::Round::Nearest,
+            )
+            .unwrap_or(orig_start_frame + 1);
+        let (start_frame, end_frame) = match drag.edge {
+            arc_core::Edge::In => {
+                let mut start = (orig_start_frame + delta_frames).min(orig_end_frame - 1);
+                if start >= orig_end_frame - 2 {
+                    start = orig_end_frame - 1;
+                }
+                (start, orig_end_frame)
+            }
+            arc_core::Edge::Out => {
+                let mut end = (orig_end_frame + delta_frames).max(orig_start_frame + 1);
+                if end <= orig_start_frame + 2 {
+                    end = orig_start_frame + 1;
+                }
+                (orig_start_frame, end)
+            }
+        };
+        let new_start = rate.time_of_frame(start_frame);
+        let new_end = rate.time_of_frame(end_frame);
+        let Some(new_duration) = new_end.checked_sub(new_start).ok() else {
+            drag.valid = false;
+            drag.error = Some("Duration must be positive".into());
+            drag.validated = Some(delta_frames);
+            self.restore_trim(drag);
+            return;
+        };
+        let new_source_in = if drag.edge == arc_core::Edge::In {
+            let shift = new_start
+                .checked_sub(drag.original.start_time)
+                .unwrap_or(Time::ZERO);
+            shift
+                .checked_mul(drag.original.speed)
+                .ok()
+                .and_then(|delta| drag.original.source_in.checked_add(delta).ok())
+        } else {
+            Some(drag.original.source_in)
+        };
+        let Some(new_source_in) = new_source_in else {
+            drag.valid = false;
+            drag.error = Some("Source range is invalid".into());
+            drag.validated = Some(delta_frames);
+            self.restore_trim(drag);
+            return;
+        };
+        let to = if drag.edge == arc_core::Edge::In {
+            new_start
+        } else {
+            new_end
+        };
+        drag.valid = true;
+        drag.error = None;
+        drag.validated = Some(delta_frames);
+        if let Some(session) = self.session.clone() {
+            if let Some(id) = self.clip_id(drag.r) {
+                if let Err(error) = session.borrow_mut().check_trim(id, drag.edge, to) {
+                    drag.valid = false;
+                    drag.error = Some(error);
+                }
+            }
+        } else {
+            drag.valid = false;
+            drag.error = Some("No live project session".into());
+        }
+        if drag.valid {
+            if let Some(clip) = self
+                .model
+                .tracks
+                .get_mut(drag.r.track)
+                .and_then(|t| t.clips.get_mut(drag.r.clip))
+            {
+                clip.start = new_start.to_f64_lossy();
+                clip.start_time = new_start;
+                clip.duration = new_duration.to_f64_lossy();
+                clip.duration_time = new_duration;
+                clip.source_in = new_source_in;
+            }
+        } else {
+            self.restore_trim(drag.clone());
+        }
+        self.trim_drag = Some(drag);
+    }
+
+    fn finish_trim_drag(&mut self) {
+        let Some(drag) = self.trim_drag.take() else {
+            return;
+        };
+        let changed = drag.original.start_time != self.model.tracks[drag.r.track].clips[drag.r.clip].start_time
+            || drag.original.duration_time != self.model.tracks[drag.r.track].clips[drag.r.clip].duration_time
+            || drag.original.source_in != self.model.tracks[drag.r.track].clips[drag.r.clip].source_in;
+        if !drag.valid || !changed {
+            self.restore_trim(drag);
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            self.restore_trim(drag);
+            return;
+        };
+        let Some(id) = self.clip_id(drag.r) else {
+            self.restore_trim(drag);
+            return;
+        };
+        let clip = &self.model.tracks[drag.r.track].clips[drag.r.clip];
+        let to = if drag.edge == arc_core::Edge::In {
+            clip.start_time
+        } else {
+            clip.start_time
+                .checked_add(clip.duration_time)
+                .unwrap_or(clip.start_time)
+        };
+        if let Err(error) = session.borrow_mut().trim_clip(id, drag.edge, to) {
+            self.project_error = Some(error.to_string());
+        } else {
+            self.project_error = None;
+        }
+        self.refresh_from_project();
+    }
+
     fn begin_move_drag(&mut self, hit: ClipHit, start: egui::Pos2) {
         let Some(id) = self.clip_id(hit.r) else {
             return;
@@ -1318,6 +1524,8 @@ impl Timeline {
         if ui.input(|i| i.key_pressed(Key::Escape)) {
             if self.move_drag.take().is_some() {
                 // The project and the view were never mutated during a move preview.
+            } else if let Some(d) = self.trim_drag.take() {
+                self.restore_trim(d);
             } else if let Some(d) = self.audio_drag.take() {
                 self.restore_audio(d);
             } else if let Some(m) = self.marquee.take() {
@@ -1334,9 +1542,12 @@ impl Timeline {
             let undo_key = ui.input(|i| i.key_pressed(Key::Z)) && !modifiers.shift;
             let redo_key = (ui.input(|i| i.key_pressed(Key::Z)) && modifiers.shift)
                 || ui.input(|i| i.key_pressed(Key::Y));
-            if (undo_key || redo_key) && self.move_drag.is_some() {
+            if (undo_key || redo_key) && (self.move_drag.is_some() || self.trim_drag.is_some()) {
                 // Never undo/redo underneath a live drag preview.
                 self.move_drag = None;
+                if let Some(trim) = self.trim_drag.take() {
+                    self.restore_trim(trim);
+                }
             } else if undo_key {
                 self.undo_audio();
                 ui.ctx().request_repaint();
@@ -1368,6 +1579,16 @@ impl Timeline {
                             ) =>
                     {
                         self.begin_audio_drag(h, start);
+                        ui.ctx().request_repaint();
+                    }
+                    Some(h)
+                        if !h.locked
+                            && matches!(h.zone, HitZone::TrimLeft | HitZone::TrimRight)
+                            && self
+                                .clip_id(h.r)
+                                .is_some_and(|id| self.selection.is_primary(&id)) =>
+                    {
+                        self.begin_trim_drag(h, start);
                         ui.ctx().request_repaint();
                     }
                     Some(h) if !h.locked && matches!(h.zone, HitZone::Body | HitZone::Audio) => {
@@ -1412,10 +1633,18 @@ impl Timeline {
         {
             self.update_move_drag(pos, body, content);
         }
+        if self.trim_drag.is_some()
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            self.update_trim_drag(pos, body, content);
+        }
 
         if response.drag_stopped() {
             if self.move_drag.is_some() {
                 self.finish_move_drag();
+            }
+            if self.trim_drag.is_some() {
+                self.finish_trim_drag();
             }
             if self.audio_drag.is_some() {
                 self.finish_audio_drag();
@@ -1563,6 +1792,7 @@ impl Timeline {
             hover,
             audio_drag,
             move_drag,
+            trim_drag,
             zoom,
             ..
         } = self;
@@ -1667,6 +1897,21 @@ impl Timeline {
                         );
                     }
                 }
+            }
+
+            if let Some(trim) = trim_drag.as_ref()
+                && trim.r == r
+                && !trim.valid
+            {
+                let color = Color32::from_rgb(0xe0, 0x82, 0x72);
+                draw::draw_clip_outline(&painter, rect, color, 2.0);
+                painter.text(
+                    egui::pos2(rect.center().x, rect.top() - 3.0),
+                    Align2::CENTER_BOTTOM,
+                    trim.error.as_deref().unwrap_or("Invalid trim"),
+                    FontId::proportional(9.0),
+                    color,
+                );
             }
 
             // Selection is white for every selected clip. Only the primary gets trim handles.
@@ -2951,6 +3196,203 @@ mod tests {
     }
 
     #[test]
+    fn right_trim_shortens_and_commits_one_command() {
+        let ctx = egui::Context::default();
+        let mut t = audio_timeline(ClipAudio::default());
+        let id = cid(&t, 0, 0);
+        t.selection.select_only(id);
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        frame(&ctx, &mut t, screen, Vec::new());
+        let start = trim_edge_pos(&t, screen, 0, 0, false);
+        drag(
+            &ctx,
+            &mut t,
+            screen,
+            start,
+            start - egui::vec2(58.0, 0.0),
+            egui::Modifiers::NONE,
+        );
+        let clip = &t.model.tracks[0].clips[0];
+        assert!((clip.start - 0.0).abs() < 1e-6);
+        assert!((clip.duration - 9.0).abs() < 1e-6);
+        assert!(t.session.as_ref().unwrap().borrow().can_undo());
+    }
+
+    #[test]
+    fn left_trim_moves_start_and_source_in_with_speed() {
+        let ctx = egui::Context::default();
+        let mut model = model::TimelineModel::empty();
+        model.duration = 6.0;
+        let mut track = model::Track::new("Audio");
+        let mut clip = model::Clip::new(model::TrackKind::Audio, "tone.wav", 2.0, 4.0);
+        clip.source_in = Time::new(2, 1).unwrap();
+        clip.speed = arc_core::Ratio::new(2, 1).unwrap();
+        track.add_clip(clip);
+        model.tracks.push(track);
+        let mut t = Timeline::from_model(model);
+        let id = cid(&t, 0, 0);
+        t.selection.select_only(id);
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        frame(&ctx, &mut t, screen, Vec::new());
+        let start = trim_edge_pos(&t, screen, 0, 0, true);
+        drag(
+            &ctx,
+            &mut t,
+            screen,
+            start,
+            start + egui::vec2(58.0, 0.0),
+            egui::Modifiers::NONE,
+        );
+        let clip = &t.model.tracks[0].clips[0];
+        assert!((clip.start - 3.0).abs() < 1e-6);
+        assert!(
+            (clip.duration - 3.0).abs() < 1e-6,
+            "start={} duration={} source_in={:?} err={:?}",
+            clip.start,
+            clip.duration,
+            clip.source_in,
+            t.project_error
+        );
+        assert_eq!(clip.source_in, Time::new(4, 1).unwrap());
+    }
+
+    #[test]
+    fn video_image_text_and_audio_trim_on_their_tracks() {
+        for kind in [
+            model::TrackKind::Video,
+            model::TrackKind::Image,
+            model::TrackKind::Text,
+            model::TrackKind::Audio,
+        ] {
+            let ctx = egui::Context::default();
+            let mut model = model::TimelineModel::empty();
+            model.duration = 3.0;
+            let mut track = model::Track::new("Track");
+            track.core_kind = match kind {
+                model::TrackKind::Video | model::TrackKind::Image => {
+                    arc_core::model::TrackKind::Video
+                }
+                model::TrackKind::Text => arc_core::model::TrackKind::Subtitle,
+                model::TrackKind::Audio => arc_core::model::TrackKind::Audio,
+                model::TrackKind::Effect | model::TrackKind::Sticker => unreachable!(),
+            };
+            track.add_clip(model::Clip::new(kind, "clip", 1.0, 2.0));
+            model.tracks.push(track);
+            let mut t = Timeline::from_model(model);
+            let id = cid(&t, 0, 0);
+            t.selection.select_only(id);
+            let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+            frame(&ctx, &mut t, screen, Vec::new());
+            let start = trim_edge_pos(&t, screen, 0, 0, false);
+            drag(
+                &ctx,
+                &mut t,
+                screen,
+                start,
+                start - egui::vec2(58.0, 0.0),
+                egui::Modifiers::NONE,
+            );
+            assert!(
+                (t.model.tracks[0].clips[0].duration - 1.0).abs() < 1e-6,
+                "{kind:?} trim did not commit: duration {} err {:?}",
+                t.model.tracks[0].clips[0].duration,
+                t.project_error
+            );
+        }
+    }
+
+    #[test]
+    fn right_trim_stops_at_one_frame_and_zero_trim_is_ignored() {
+        let ctx = egui::Context::default();
+        let mut t = audio_timeline(ClipAudio::default());
+        let id = cid(&t, 0, 0);
+        t.selection.select_only(id);
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        frame(&ctx, &mut t, screen, Vec::new());
+        let start = trim_edge_pos(&t, screen, 0, 0, false);
+        drag(
+            &ctx,
+            &mut t,
+            screen,
+            start,
+            egui::pos2(layout(screen).controls.right() + 3.0, start.y),
+            egui::Modifiers::NONE,
+        );
+        assert!(
+            (t.model.tracks[0].clips[0].duration - 1.0 / 24.0).abs() < 1e-9,
+            "duration={} err={:?}",
+            t.model.tracks[0].clips[0].duration,
+            t.project_error
+        );
+
+        let mut t = audio_timeline(ClipAudio::default());
+        let id = cid(&t, 0, 0);
+        t.selection.select_only(id);
+        frame(&ctx, &mut t, screen, Vec::new());
+        let start = trim_edge_pos(&t, screen, 0, 0, false);
+        drag(
+            &ctx,
+            &mut t,
+            screen,
+            start,
+            start,
+            egui::Modifiers::NONE,
+        );
+        assert!((t.model.tracks[0].clips[0].duration - 10.0).abs() < 1e-6);
+        assert!(!t.session.as_ref().unwrap().borrow().can_undo());
+    }
+
+    #[test]
+    fn escape_restores_trim_preview() {
+        let ctx = egui::Context::default();
+        let mut t = audio_timeline(ClipAudio::default());
+        let id = cid(&t, 0, 0);
+        t.selection.select_only(id);
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        frame(&ctx, &mut t, screen, Vec::new());
+        let start = trim_edge_pos(&t, screen, 0, 0, false);
+        let target = start - egui::vec2(58.0, 0.0);
+        frame(&ctx, &mut t, screen, vec![egui::Event::PointerMoved(start)]);
+        frame(
+            &ctx,
+            &mut t,
+            screen,
+            vec![egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        frame(&ctx, &mut t, screen, vec![egui::Event::PointerMoved(target)]);
+        frame(
+            &ctx,
+            &mut t,
+            screen,
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        frame(
+            &ctx,
+            &mut t,
+            screen,
+            vec![egui::Event::PointerButton {
+                pos: target,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(t.model.tracks[0].clips[0].duration, 10.0);
+        assert!(!t.session.as_ref().unwrap().borrow().can_undo());
+    }
+
+    #[test]
     fn no_displacement_and_outside_pointer_do_not_commit() {
         for target in [0.0f32, 1000.0] {
             let ctx = egui::Context::default();
@@ -3144,6 +3586,25 @@ mod tests {
             audio::hit_test(&c, c.volume_node.center()),
             Some(HitZone::Volume)
         );
+    }
+
+    fn trim_edge_pos(
+        t: &Timeline,
+        screen: Rect,
+        track: usize,
+        clip: usize,
+        left: bool,
+    ) -> egui::Pos2 {
+        let l = layout(screen);
+        let body = t.body_rect(l.underlay);
+        let lane = t.lane_rows(body)[track];
+        let c = &t.model.tracks[track].clips[clip];
+        let secs = if left { c.start } else { c.start + c.duration };
+        egui::pos2(
+            l.canvas.left() + ((secs - t.view_start()) as f32 * t.zoom)
+                + if left { 1.0 } else { -1.0 },
+            lane.center().y,
+        )
     }
 
     fn clip_pos(t: &Timeline, screen: Rect, track: usize, clip: usize, dx: f32) -> egui::Pos2 {

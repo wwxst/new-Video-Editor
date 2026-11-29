@@ -9,7 +9,7 @@
 
 Phase 3B adds Arcline-owned volume and fade controls to the timeline. The controls use the existing
 `arc_core::model::ClipAudio` value type and the existing `arc-audio` mixer / `arc-cli` export path.
-The visual language is not a copy of the reference: blue haloed curve, white horizontal grip
+The visual language is not a copy of the reference: white haloed curve, white horizontal grip
 level node, white transparent-centre diamond duration nodes, translucent fade wedges and a compact
 lower-right dB chip.
 
@@ -116,7 +116,7 @@ layer.
 
 ## 5. Demo steps
 
-1. Hover the `piano_theme.wav` clip: the blue curve and three nodes appear.
+1. Hover the `piano_theme.wav` clip: the white curve and three nodes appear.
 2. Drag the white grip line up: Inspector moves from `+0.0 dB` toward `+6.0 dB`; waveform grows.
 3. Drag the left diamond right: `FADE IN` becomes non-zero; the left ramp grows.
 4. Drag the right diamond left: `FADE OUT` becomes non-zero; the right ramp grows.

@@ -11,7 +11,7 @@ The directional chevron is removed. The volume control is now a pure-white horiz
 - 16 pt wide, 2.2 pt thick at rest, 2.6 pt while hovered/dragged;
 - rounded ends; 18 × 18 pt hit box;
 - no arrow, base, fill, shadow or glow;
-- floats directly on the blue volume envelope.
+- floats directly on the white volume envelope.
 
 The fade diamonds are also white now: 10 × 10 outlines with a transparent centre, 1.2 pt at rest
 and 1.7 pt while active. The envelope, Inspector, dB range, model, undo/redo, mixer and export are
@@ -19,10 +19,10 @@ unchanged.
 
 ## 2. Actual running screenshot
 
-Hovering the audio clip; the white grip sits on the blue envelope and the fade diamonds are white
-outlines with transparent centres:
+Hovering the audio clip; the grip, envelope and fade diamonds are all white, with transparent
+diamond centres:
 
-![white line](screenshots/p3b-white-diamonds.png)
+![white line](screenshots/p3b-white-envelope.png)
 
 The screenshot was taken from the real app with a temporary capture-state pose to set the timeline
 scroll. That hook has been removed.

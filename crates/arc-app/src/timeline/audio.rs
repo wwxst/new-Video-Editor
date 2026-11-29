@@ -3,7 +3,6 @@
 //! The data type is `arc_core::model::ClipAudio`, the same struct consumed by `arc-audio`'s
 //! mixer and `arc-cli`'s exporter. This module only maps it to the timeline.
 
-use super::draw;
 use super::interaction::{ClipGeometry, ClipRef, HitZone};
 use arc_core::model::ClipAudio;
 use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, Vec2};
@@ -135,7 +134,7 @@ pub fn draw(
     let end_y = if c.fade_out > 0.0 { c.baseline } else { y };
 
     // Fade regions: light fill under the two ramps, never clipping the waveform.
-    let fill = Color32::from_rgba_unmultiplied(76, 141, 255, 18);
+    let fill = Color32::from_white_alpha(12);
     if c.fade_in > 0.0 {
         painter.add(Shape::convex_polygon(
             vec![
@@ -169,7 +168,7 @@ pub fn draw(
         curve.clone(),
         Stroke::new(3.5, Color32::from_black_alpha(105)),
     ));
-    painter.add(Shape::line(curve, Stroke::new(1.8, draw::ACCENT)));
+    painter.add(Shape::line(curve, Stroke::new(1.8, Color32::WHITE)));
 
     // Fades: white diamond outlines with a transparent centre.
     for (zone, rect) in [

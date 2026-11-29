@@ -17,8 +17,8 @@ Arcline's own envelope language:
 - **Volume node** — a pure-white horizontal grip line: 16 pt wide, 2.2 pt thick, rounded ends,
   with an 18 × 18 pt hit box. No arrow, base, fill, shadow or glow. It floats directly on the blue
   envelope and is deliberately wider than a trim bar; dragging it vertically changes the level.
-- **Fade nodes** — two 10 × 10 diamonds in the waveform teal (`WAVE_EMBEDDED`) with a white keyline.
-  A diamond says "a duration endpoint", not "a level".
+- **Fade nodes** — two 10 × 10 white diamond **outlines** with a transparent centre, 1.2 pt at rest
+  and 1.7 pt while active. A diamond says "a duration endpoint", not "a level".
 - **Fade regions** — translucent brand-blue triangles under the ramps, at 18/255 alpha.
 - **Readout** — a compact 48 × 13 chip at the lower-right of the audio region, monospace dB. Values
   also appear in the Inspector; the chip is live feedback, not permanent chrome.
@@ -157,7 +157,7 @@ What was learned from references: hover reveals controls; left fade ramps up and
 video audio lives in the video's bottom strip; values are shown in an inspector. Those are functional
 facts.
 
-What is Arcline-specific: the blue haloed curve, the pure-white horizontal grip node, teal diamond
-duration nodes, translucent fade wedges, the lower-right dB chip, the Inspector vocabulary, and the
-priority model. No reference bitmap, icon, waveform, font, or panel composition is embedded in the product or
+What is Arcline-specific: the blue haloed curve, the pure-white horizontal grip node, white
+transparent-centre diamond duration nodes, translucent fade wedges, the lower-right dB chip, the
+Inspector vocabulary, and the priority model. No reference bitmap, icon, waveform, font, or panel composition is embedded in the product or
 used as a pixel acceptance target.

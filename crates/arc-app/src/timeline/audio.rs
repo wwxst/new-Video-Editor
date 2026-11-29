@@ -171,16 +171,12 @@ pub fn draw(
     ));
     painter.add(Shape::line(curve, Stroke::new(1.8, draw::ACCENT)));
 
-    // Fades: diamonds, visually distinct from the chevron volume node and trim bars.
+    // Fades: white diamond outlines with a transparent centre.
     for (zone, rect) in [
         (HitZone::FadeIn, c.fade_in_node),
         (HitZone::FadeOut, c.fade_out_node),
     ] {
-        let color = if hovered == Some(zone) {
-            Color32::WHITE
-        } else {
-            draw::WAVE_EMBEDDED
-        };
+        let active = dragging || hovered == Some(zone);
         let center = rect.center();
         let r = 5.0;
         painter.add(Shape::convex_polygon(
@@ -190,8 +186,8 @@ pub fn draw(
                 egui::pos2(center.x, center.y + r),
                 egui::pos2(center.x - r, center.y),
             ],
-            color,
-            Stroke::new(1.0, Color32::WHITE),
+            Color32::TRANSPARENT,
+            Stroke::new(if active { 1.7 } else { 1.2 }, Color32::WHITE),
         ));
     }
 

@@ -10,7 +10,8 @@
 Phase 3B adds Arcline-owned volume and fade controls to the timeline. The controls use the existing
 `arc_core::model::ClipAudio` value type and the existing `arc-audio` mixer / `arc-cli` export path.
 The visual language is not a copy of the reference: blue haloed curve, white horizontal grip
-level node, teal diamond duration nodes, translucent fade wedges and a compact lower-right dB chip.
+level node, white transparent-centre diamond duration nodes, translucent fade wedges and a compact
+lower-right dB chip.
 
 ## 2. Interaction implemented
 
@@ -28,14 +29,15 @@ level node, teal diamond duration nodes, translucent fade wedges and a compact l
 | Locked / muted / disabled | No controls; mute dims only the audio region; lock/disable remain distinct |
 
 The waveform is scaled by gain and by the fade envelope. It is not shortened or clipped by a fade.
-The volume node is a pure-white horizontal grip line (see the white-line report below); the fade
-diamonds, envelope, Inspector, model and engine path are unchanged. The controls are painted, not
+The volume node is a pure-white horizontal grip line and the fade diamonds are white
+transparent-centre outlines (see the white-line report below); the envelope, Inspector, model and
+engine path are unchanged. The controls are painted, not
 widget-per-clip; hover does not request decoding or a second waveform.
 
 ## 3. Screenshots (actual running app, 1600 × 1000)
 
-> These captures predate the 2026-11-29 white-line adjustment. The current volume node is the
-> white horizontal grip documented in
+> These captures predate the 2026-11-29 white-node adjustment. The current volume node is a white
+> horizontal grip and the fade diamonds are white transparent-centre outlines, documented in
 > [timeline-phase3b-white-line-2026-11-29.md](timeline-phase3b-white-line-2026-11-29.md); the rest
 > of the states are unchanged.
 

@@ -14,15 +14,16 @@ The directional chevron is removed. The volume control is now a pure-white horiz
 - floats directly on the white volume envelope.
 
 The fade diamonds are also white now: 10 × 10 outlines with a transparent centre, 1.2 pt at rest
-and 1.7 pt while active. The envelope, Inspector, dB range, model, undo/redo, mixer and export are
-unchanged.
+and 1.7 pt while active. The envelope stroke is split 6 pt either side of each diamond so the line
+does not cross the transparent centre. The Inspector, dB range, model, undo/redo, mixer and export
+are unchanged.
 
 ## 2. Actual running screenshot
 
-Hovering the audio clip; the grip, envelope and fade diamonds are all white, with transparent
-diamond centres:
+Hovering the audio clip; the grip, envelope and fade diamonds are all white, and the envelope
+stops at the diamond edges:
 
-![white line](screenshots/p3b-white-envelope.png)
+![white line](screenshots/p3b-diamond-gap.png)
 
 The screenshot was taken from the real app with a temporary capture-state pose to set the timeline
 scroll. That hook has been removed.
@@ -31,7 +32,7 @@ scroll. That hook has been removed.
 
 | Command | Result |
 |---|---|
-| `cargo test -p arc-app` | **81 passed**, 0 failed, 9 ignored |
+| `cargo test -p arc-app` | **82 passed**, 0 failed, 9 ignored |
 
 The existing volume drag, hit priority, fade drag, undo/redo, mute/lock/disable and zoom tests all
 pass. The removed direction test was specific to the discarded chevron.

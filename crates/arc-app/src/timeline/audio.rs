@@ -120,6 +120,24 @@ fn draw_volume_grip(painter: &Painter, c: &AudioControls, active: bool) {
     painter.circle_filled(b, stroke.width * 0.5, stroke.color);
 }
 
+/// Split the envelope at the two diamond centres so the white line never runs through a
+/// transparent diamond. `gap` is measured along the segment, just larger than the diamond radius.
+fn curve_segments(points: [Pos2; 4], gap: f32) -> Vec<[Pos2; 2]> {
+    let mut out = Vec::with_capacity(3);
+    for i in 0..3 {
+        let start_gap = if i == 1 || i == 2 { gap } else { 0.0 };
+        let end_gap = if i == 0 || i == 1 { gap } else { 0.0 };
+        let (a, b) = (points[i], points[i + 1]);
+        let len = (b - a).length();
+        if len <= start_gap + end_gap + 0.25 {
+            continue;
+        }
+        let dir = (b - a) / len;
+        out.push([a + dir * start_gap, b - dir * end_gap]);
+    }
+    out
+}
+
 pub fn draw(
     painter: &Painter,
     c: &AudioControls,
@@ -158,17 +176,22 @@ pub fn draw(
         ));
     }
 
-    let curve = vec![
+    let curve = [
         egui::pos2(left, start_y),
         egui::pos2(c.fade_in_x, y),
         egui::pos2(c.fade_out_x, y),
         egui::pos2(right, end_y),
     ];
-    painter.add(Shape::line(
-        curve.clone(),
-        Stroke::new(3.5, Color32::from_black_alpha(105)),
-    ));
-    painter.add(Shape::line(curve, Stroke::new(1.8, Color32::WHITE)));
+    let segments = curve_segments(curve, 6.0);
+    for [a, b] in &segments {
+        painter.line_segment(
+            [*a, *b],
+            Stroke::new(3.5, Color32::from_black_alpha(105)),
+        );
+    }
+    for [a, b] in segments {
+        painter.line_segment([a, b], Stroke::new(1.8, Color32::WHITE));
+    }
 
     // Fades: white diamond outlines with a transparent centre.
     for (zone, rect) in [
@@ -315,6 +338,26 @@ mod tests {
             Some(HitZone::FadeOut)
         );
         assert_eq!(hit_test(&c, c.volume_node.center()), Some(HitZone::Volume));
+    }
+
+    #[test]
+    fn envelope_stops_at_diamond_edges() {
+        let p = [
+            egui::pos2(0.0, 40.0),
+            egui::pos2(100.0, 10.0),
+            egui::pos2(200.0, 10.0),
+            egui::pos2(300.0, 40.0),
+        ];
+        let segs = curve_segments(p, 6.0);
+        assert_eq!(segs.len(), 3);
+        for seg in segs {
+            for end in seg {
+                assert!(
+                    end.distance(p[1]) >= 5.9 && end.distance(p[2]) >= 5.9,
+                    "line enters a diamond at {end:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -18,7 +18,8 @@ Arcline's own envelope language:
   with an 18 × 18 pt hit box. No arrow, base, fill, shadow or glow. It floats directly on the white
   envelope and is deliberately wider than a trim bar; dragging it vertically changes the level.
 - **Fade nodes** — two 10 × 10 white diamond **outlines** with a transparent centre, 1.2 pt at rest
-  and 1.7 pt while active. A diamond says "a duration endpoint", not "a level".
+  and 1.7 pt while active. The envelope stroke is split 6 pt either side of each diamond, so no line
+  crosses the transparent centre. A diamond says "a duration endpoint", not "a level".
 - **Fade regions** — translucent white triangles under the ramps, at 12/255 alpha.
 - **Readout** — a compact 48 × 13 chip at the lower-right of the audio region, monospace dB. Values
   also appear in the Inspector; the chip is live feedback, not permanent chrome.

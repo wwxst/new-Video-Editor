@@ -94,7 +94,7 @@ The same video with the audio strip controls visible:
 
 | Command | Result |
 |---|---|
-| `cargo test -p arc-app` | **81 passed**, 0 failed, 9 ignored |
+| `cargo test -p arc-app` | **82 passed**, 0 failed, 9 ignored |
 | `cargo test -p arc-audio` | **3 passed** (`positions_gain_pan_fades_speed`, parity, WAV writer) |
 | `cargo test -p arc-cli --test preview` | **17 passed** (T1 regression) |
 | `cargo test -p arc-cli --test render_e2e` | **6 passed** (T1 regression) |

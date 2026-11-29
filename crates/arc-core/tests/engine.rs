@@ -207,6 +207,72 @@ fn trim_split_ripple_and_transitions() {
     .expect_err("breaks transition");
 }
 
+/// A missing `asset.probe` means the media duration is unknown; the engine must not treat that as
+/// infinitely extendable. Stills and titles are exempt because they have no source duration.
+#[test]
+fn outward_trim_requires_a_known_media_duration() {
+    let mut e = engine_with_media();
+    e.apply(req(vec![
+        Command::AssetImport {
+            id: Some(arc_core::ids::AssetId::parse("as_unknown").expect("asset id")),
+            path: "unknown.mov".into(),
+            kind: arc_core::model::AssetKind::Video,
+            probe: None,
+            status: Default::default(),
+        },
+        Command::AssetImport {
+            id: Some(arc_core::ids::AssetId::parse("as_still").expect("asset id")),
+            path: "still.png".into(),
+            kind: arc_core::model::AssetKind::Image,
+            probe: None,
+            status: Default::default(),
+        },
+    ]))
+    .expect("unknown-probe assets");
+    e.apply(req(cmds(json!([
+        {"op":"timeline.add_clip","id":"cl_u","track":"tr_v1","asset":"as_unknown","start":{"num":0,"den":1},"duration":{"num":4,"den":1}},
+        {"op":"timeline.add_clip","id":"cl_i","track":"tr_v2","asset":"as_still","start":{"num":0,"den":1},"duration":{"num":2,"den":1}},
+        {"op":"title.add","id":"cl_t","track":"tr_v2","text":"t","start":{"num":10,"den":1},"duration":{"num":2,"den":1}}
+    ]))))
+    .expect("clips");
+
+    let before = e.snapshot().canonical_hash();
+    let extend = cmds(
+        json!([{"op":"timeline.trim_clip","clip":"cl_u","edge":"out","to":{"num":5,"den":1}}]),
+    );
+    assert_eq!(
+        kind_of(e.apply(req(extend))),
+        ErrorKind::SourceRangeExceeded,
+        "an unprobed video must not extend past its clip range"
+    );
+    assert_eq!(
+        e.snapshot().canonical_hash(),
+        before,
+        "a rejected trim must leave the project untouched"
+    );
+
+    // Inward trims do not invent media.
+    e.apply(req(cmds(
+        json!([{"op":"timeline.trim_clip","clip":"cl_u","edge":"out","to":{"num":3,"den":1}}]),
+    )))
+    .expect("inward out trim");
+    // The in-edge shifts source_in within [0, source_out]; it never needs a known duration.
+    e.apply(req(cmds(
+        json!([{"op":"timeline.trim_clip","clip":"cl_u","edge":"in","to":{"num":1,"den":1}}]),
+    )))
+    .expect("inward in trim");
+
+    // Still images and titles have no source media and may be extended freely.
+    e.apply(req(cmds(
+        json!([{"op":"timeline.trim_clip","clip":"cl_i","edge":"out","to":{"num":4,"den":1}}]),
+    )))
+    .expect("still image extension");
+    e.apply(req(cmds(
+        json!([{"op":"timeline.trim_clip","clip":"cl_t","edge":"out","to":{"num":13,"den":1}}]),
+    )))
+    .expect("title extension");
+}
+
 #[test]
 fn effects_validate_against_manifest() {
     let mut e = engine_with_media();

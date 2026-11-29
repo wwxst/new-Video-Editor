@@ -50,3 +50,43 @@ cargo check -p arc-app      pass, no warnings
 ## 4. 截图
 
 本轮自动窗口输入在裁剪拖动阶段不稳定，未得到可信的裁剪过程截图；以实际运行的 app 截图和测试结果为准，未用合成图冒充操作截图。
+
+## 5. 最终针对性修复（`14f88e9` 之后）
+
+### 5.1 逐帧裁剪不再跳过两帧
+
+`update_trim_drag` 删除了额外的 `end - 2` / `start + 2` 边界判断，只保留一帧最小值：
+
+- 右裁剪剩余帧数：`3 → 2 → 1`，不再从 3 直接跳到 1；
+- 左裁剪同样逐帧缩短；
+- 时间来源仍是精确 `FrameRate::time_of_frame`，未改任何视觉或交互设计。
+
+### 5.2 `Asset.probe` 缺失时的源边界
+
+- Engine 的 `TrimClip` 增加规则：**没有 probe 的视频/音频素材不允许向外延长**（`SourceRangeExceeded`，`reason: unknown_media_duration`）；向内裁剪、左裁剪（受 `source_in >= 0` 约束）不受影响。
+- 静态图片与文字没有源时长，明确豁免。
+- 校验顺序保留原语义：先检查轨道锁定，再判断源边界。
+- 演示工程不再使用 `probe: None` 的模拟素材：`ProjectSession::demo` 用真实媒体文件头读取时长（5 个视频 + 2 个录音），演示片段因此拥有真实可延长范围，图片保持无 probe。打开工程仍只读容器中缓存的 probe，不重新探测。
+
+### 5.3 状态恢复
+
+- 指针离开时间线（画布或固定控制列）时恢复预览但保留拖动手势；重新进入后从同一起点继续，非法位置释放不提交，也不产生撤销记录。
+- 非法向外裁剪（缺 probe、源范围超限、fades 不合法）恢复原预览，指针回到合法区后可继续并提交。
+- `Esc` 与拖动期间 `Ctrl+Z`/`Ctrl+Y` 均取消预览，工程与历史不变。
+
+### 5.4 测试
+
+```text
+cargo test -p arc-core                                      56 passed; 0 failed
+cargo test -p arc-app                                       107 passed; 0 failed; 11 ignored
+cargo clippy -p arc-core -p arc-app --all-targets           exit 0（既有 warning 策略）
+cargo test -p arc-app trimmed_real_cfr_media -- --ignored   1 passed
+cargo test -p arc-app trimmed_real_vfr_media -- --ignored   1 passed
+```
+
+新增覆盖：
+
+- 24 / 25 / 30 / 29.97 / 59.94 fps 下的两帧和一帧左右裁剪（含 `source_in` 同步）；
+- 无 probe 时向外裁剪被拒、向内恢复，图片/文字仍可延长；
+- 指针离开/重新进入、外部释放、`Esc`、`Ctrl+Z` 取消；
+- 真实 CFR 素材（五种帧率）与真实 VFR 素材：左裁剪后逐帧断言缩略图采样时间、`source_in`、`viewer/export plan`（`plan_frame`）一致，并将计划帧实际编码为 FFV1 后再解码，确认导出帧与裁剪后的源帧一致。

@@ -307,6 +307,19 @@ impl Timeline {
     /// Build the demo timeline as a real Project + Engine session.
     pub fn from_model(model: TimelineModel) -> Timeline {
         let (project, ids) = model.to_project();
+        Timeline::from_project_parts(model, project, ids)
+    }
+
+    /// Attach a live demo session to an already-converted project and its view IDs.
+    ///
+    /// `to_project` returns IDs parallel to the view tracks/clips; the caller may have added real
+    /// probe metadata to the project before the session is created (the demo reads the real media
+    /// headers in `ProjectSession::demo`).
+    fn from_project_parts(
+        model: TimelineModel,
+        project: arc_core::model::Project,
+        ids: Vec<Vec<Option<ClipId>>>,
+    ) -> Timeline {
         let track_ids: Vec<_> = project
             .sequence()
             .map(|seq| seq.tracks.iter().map(|t| t.id.clone()).collect())
@@ -1195,14 +1208,14 @@ impl Timeline {
         });
     }
 
-    fn restore_trim(&mut self, drag: TrimDrag) {
+    fn restore_trim(&mut self, drag: &TrimDrag) {
         if let Some(clip) = self
             .model
             .tracks
             .get_mut(drag.r.track)
             .and_then(|t| t.clips.get_mut(drag.r.clip))
         {
-            *clip = drag.original;
+            *clip = drag.original.clone();
         }
     }
 
@@ -1211,10 +1224,14 @@ impl Timeline {
             return;
         };
         if !body.contains(pointer) || pointer.x < content.left() {
+            // Keep the gesture alive so moving back into the canvas resumes it from the same
+            // origin. The preview is restored until a candidate validates again; releasing while
+            // invalid commits nothing.
             drag.valid = false;
             drag.error = Some("Pointer outside the timeline".into());
             drag.validated = None;
-            self.restore_trim(drag);
+            self.restore_trim(&drag);
+            self.trim_drag = Some(drag);
             return;
         }
         let rate = self.model.frame_rate;
@@ -1236,21 +1253,18 @@ impl Timeline {
                 arc_core::Round::Nearest,
             )
             .unwrap_or(orig_start_frame + 1);
+        // Clamp to the smallest legal clip (one frame). Both edges keep every intermediate frame
+        // count: an earlier `end - 2`/`start + 2` guard collapsed a two-frame clip into one, so a
+        // trim jumped 3 → 1 frames instead of stopping at 2.
         let (start_frame, end_frame) = match drag.edge {
-            arc_core::Edge::In => {
-                let mut start = (orig_start_frame + delta_frames).min(orig_end_frame - 1);
-                if start >= orig_end_frame - 2 {
-                    start = orig_end_frame - 1;
-                }
-                (start, orig_end_frame)
-            }
-            arc_core::Edge::Out => {
-                let mut end = (orig_end_frame + delta_frames).max(orig_start_frame + 1);
-                if end <= orig_start_frame + 2 {
-                    end = orig_start_frame + 1;
-                }
-                (orig_start_frame, end)
-            }
+            arc_core::Edge::In => (
+                (orig_start_frame + delta_frames).min(orig_end_frame - 1),
+                orig_end_frame,
+            ),
+            arc_core::Edge::Out => (
+                orig_start_frame,
+                (orig_end_frame + delta_frames).max(orig_start_frame + 1),
+            ),
         };
         let new_start = rate.time_of_frame(start_frame);
         let new_end = rate.time_of_frame(end_frame);
@@ -1258,7 +1272,7 @@ impl Timeline {
             drag.valid = false;
             drag.error = Some("Duration must be positive".into());
             drag.validated = Some(delta_frames);
-            self.restore_trim(drag);
+            self.restore_trim(&drag);
             return;
         };
         let new_source_in = if drag.edge == arc_core::Edge::In {
@@ -1276,7 +1290,7 @@ impl Timeline {
             drag.valid = false;
             drag.error = Some("Source range is invalid".into());
             drag.validated = Some(delta_frames);
-            self.restore_trim(drag);
+            self.restore_trim(&drag);
             return;
         };
         let to = if drag.edge == arc_core::Edge::In {
@@ -1312,7 +1326,7 @@ impl Timeline {
                 clip.source_in = new_source_in;
             }
         } else {
-            self.restore_trim(drag.clone());
+            self.restore_trim(&drag);
         }
         self.trim_drag = Some(drag);
     }
@@ -1325,15 +1339,15 @@ impl Timeline {
             || drag.original.duration_time != self.model.tracks[drag.r.track].clips[drag.r.clip].duration_time
             || drag.original.source_in != self.model.tracks[drag.r.track].clips[drag.r.clip].source_in;
         if !drag.valid || !changed {
-            self.restore_trim(drag);
+            self.restore_trim(&drag);
             return;
         }
         let Some(session) = self.session.clone() else {
-            self.restore_trim(drag);
+            self.restore_trim(&drag);
             return;
         };
         let Some(id) = self.clip_id(drag.r) else {
-            self.restore_trim(drag);
+            self.restore_trim(&drag);
             return;
         };
         let clip = &self.model.tracks[drag.r.track].clips[drag.r.clip];
@@ -1525,7 +1539,7 @@ impl Timeline {
             if self.move_drag.take().is_some() {
                 // The project and the view were never mutated during a move preview.
             } else if let Some(d) = self.trim_drag.take() {
-                self.restore_trim(d);
+                self.restore_trim(&d);
             } else if let Some(d) = self.audio_drag.take() {
                 self.restore_audio(d);
             } else if let Some(m) = self.marquee.take() {
@@ -1546,7 +1560,7 @@ impl Timeline {
                 // Never undo/redo underneath a live drag preview.
                 self.move_drag = None;
                 if let Some(trim) = self.trim_drag.take() {
-                    self.restore_trim(trim);
+                    self.restore_trim(&trim);
                 }
             } else if undo_key {
                 self.undo_audio();
@@ -2466,6 +2480,11 @@ fn paint_audio(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::timeline::media::{MediaHub, thumbnail_sample_time};
+    use arc_media::VideoDecoder as SourceDecoder;
+    use arc_media::encode::{AudioInput, EncodeSpec, Encoder, VideoCodec};
+    use arc_media::fixtures::{read_counter, write_counter_video, write_vfr_counter_video};
+    use arc_render::plan::{SourcePlan, plan_frame};
 
     fn rect() -> Rect {
         Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1200.0, 500.0))
@@ -2954,6 +2973,105 @@ mod tests {
         Timeline::from_model(model)
     }
 
+    /// One audio clip at the exact frame grid of `rate`: `frames` long, starting at `start_frame`.
+    ///
+    /// The asset carries a probe far beyond the clip, so these tests exercise the trim frame math
+    /// only; the unknown-duration bound has its own test.
+    fn frame_exact_timeline(rate: FrameRate, start_frame: i64, frames: i64) -> Timeline {
+        frame_exact_timeline_with_probe(rate, start_frame, frames, Some(rate.time_of_frame(frames * 10)))
+    }
+
+    fn frame_exact_timeline_with_probe(
+        rate: FrameRate,
+        start_frame: i64,
+        frames: i64,
+        probe: Option<Time>,
+    ) -> Timeline {
+        frame_exact_timeline_full(rate, start_frame, frames, 0, probe)
+    }
+
+    fn frame_exact_timeline_full(
+        rate: FrameRate,
+        start_frame: i64,
+        frames: i64,
+        source_in_frame: i64,
+        probe: Option<Time>,
+    ) -> Timeline {
+        let start = rate.time_of_frame(start_frame);
+        let duration = rate.time_of_frame(frames);
+        let mut clip = model::Clip::new(
+            model::TrackKind::Audio,
+            "tone.wav",
+            start.to_f64_lossy(),
+            duration.to_f64_lossy(),
+        );
+        clip.start_time = start;
+        clip.duration_time = duration;
+        clip.source_in = rate.time_of_frame(source_in_frame);
+        let mut track = model::Track::new("Audio");
+        track.add_clip(clip);
+        let mut timeline_model = model::TimelineModel::empty();
+        timeline_model.frame_rate = rate;
+        timeline_model.duration = start.to_f64_lossy() + duration.to_f64_lossy() + 1.0;
+        timeline_model.tracks.push(track);
+
+        let (mut project, ids) = timeline_model.to_project();
+        let asset_ids: Vec<_> = project.assets.keys().cloned().collect();
+        for id in asset_ids {
+            if let Some(asset) = project.assets.get_mut(&id) {
+                asset.probe = probe.map(|duration| arc_core::model::Probe {
+                    duration,
+                    video: None,
+                    audio: None,
+                });
+            }
+        }
+        Timeline::from_project_parts(timeline_model, project, ids)
+    }
+
+    /// Horizontal pixel distance of `frames` project frames at the current zoom.
+    fn frame_dx(t: &Timeline, frames: i64) -> f32 {
+        (frames as f64 / t.model.frame_rate.rate().to_f64_lossy() * t.zoom as f64) as f32
+    }
+
+    /// Drag the primary clip's left/right trim handle by an exact number of frames and release.
+    fn trim_frames(ctx: &egui::Context, t: &mut Timeline, screen: Rect, left: bool, frames: i64) {
+        let start = trim_edge_pos(t, screen, 0, 0, left);
+        let target = egui::pos2(start.x + frame_dx(t, frames), start.y);
+        drag(ctx, t, screen, start, target, egui::Modifiers::NONE);
+    }
+
+    const TRIM_RATES: [FrameRate; 5] = [
+        FrameRate::Fps24,
+        FrameRate::Fps25,
+        FrameRate::Fps30,
+        FrameRate::Fps29_97,
+        FrameRate::Fps59_94,
+    ];
+
+    /// Request one thumbnail through the real worker/cache and return its actual source PTS.
+    fn settle_thumbnail(
+        hub: &mut MediaHub,
+        ctx: &egui::Context,
+        path: &Path,
+        time: Time,
+        rate: FrameRate,
+        vfr: bool,
+    ) -> u64 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            if let Some(visual) = hub.video_frame_at(path, time, rate, vfr) {
+                return visual.pts_us;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "thumbnail for {time} did not settle"
+            );
+            hub.poll(ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     fn audio_controls_at(
         t: &Timeline,
         screen: Rect,
@@ -3305,14 +3423,15 @@ mod tests {
     fn trims_can_extend_outward_within_the_source() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
-        let mut model = model::TimelineModel::empty();
-        model.duration = 7.0;
-        let mut track = model::Track::new("Audio");
-        let mut clip = model::Clip::new(model::TrackKind::Audio, "tone.wav", 2.0, 4.0);
-        clip.source_in = Time::new(2, 1).unwrap();
-        track.add_clip(clip);
-        model.tracks.push(track);
-        let mut t = Timeline::from_model(model);
+        let rate = FrameRate::Fps24;
+        // Left handle: a clip at 2 s with 2 s of source handle in front of it.
+        let mut t = frame_exact_timeline_full(
+            rate,
+            48,
+            96,
+            48,
+            Some(Time::secs(10)),
+        );
         let id = cid(&t, 0, 0);
         t.selection.select_only(id);
         frame(&ctx, &mut t, screen, Vec::new());
@@ -3326,11 +3445,12 @@ mod tests {
             egui::Modifiers::NONE,
         );
         let clip = &t.model.tracks[0].clips[0];
-        assert!((clip.start - 1.0).abs() < 1e-6);
-        assert!((clip.duration - 5.0).abs() < 1e-6);
-        assert_eq!(clip.source_in, Time::new(1, 1).unwrap());
+        assert_eq!(clip.start_time, Time::secs(1));
+        assert_eq!(clip.duration_time, Time::secs(5));
+        assert_eq!(clip.source_in, Time::secs(1));
 
-        let mut t = audio_timeline(ClipAudio::default());
+        // Right handle: a 10 s clip on a 12 s source can grow by 2 s.
+        let mut t = frame_exact_timeline_full(rate, 0, 240, 0, Some(Time::secs(12)));
         let id = cid(&t, 0, 0);
         t.selection.select_only(id);
         frame(&ctx, &mut t, screen, Vec::new());
@@ -3343,7 +3463,32 @@ mod tests {
             start + egui::vec2(58.0, 0.0),
             egui::Modifiers::NONE,
         );
-        assert!((t.model.tracks[0].clips[0].duration - 11.0).abs() < 1e-6);
+        assert_eq!(
+            t.model.tracks[0].clips[0].duration_time,
+            Time::secs(11),
+            "a probed source allows outward extension up to its duration"
+        );
+
+        // The same gesture on an unprobed source is refused (see the dedicated test for the
+        // preview/error path): outward trim needs a known media duration.
+        let mut t = frame_exact_timeline_with_probe(rate, 0, 240, None);
+        let id = cid(&t, 0, 0);
+        t.selection.select_only(id);
+        frame(&ctx, &mut t, screen, Vec::new());
+        let start = trim_edge_pos(&t, screen, 0, 0, false);
+        drag(
+            &ctx,
+            &mut t,
+            screen,
+            start,
+            start + egui::vec2(58.0, 0.0),
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(
+            t.model.tracks[0].clips[0].duration_time,
+            Time::secs(10),
+            "without a probe the duration is unknown and cannot be extended"
+        );
     }
 
     #[test]
@@ -3355,12 +3500,15 @@ mod tests {
         let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
         frame(&ctx, &mut t, screen, Vec::new());
         let start = trim_edge_pos(&t, screen, 0, 0, false);
+        // One point right of the canvas origin is the furthest legal pointer that still maps to
+        // frame 1 of this 10 s clip at the default 58 pt/s zoom; a target further left would leave
+        // the timeline and cancel the gesture.
         drag(
             &ctx,
             &mut t,
             screen,
             start,
-            egui::pos2(layout(screen).controls.right() + 3.0, start.y),
+            egui::pos2(layout(screen).controls.right() + 1.0, start.y),
             egui::Modifiers::NONE,
         );
         assert!(
@@ -3385,6 +3533,649 @@ mod tests {
         );
         assert!((t.model.tracks[0].clips[0].duration - 10.0).abs() < 1e-6);
         assert!(!t.session.as_ref().unwrap().borrow().can_undo());
+    }
+
+    /// Trimming must stop on every frame count, including two frames. The old clamp collapsed a
+    /// two-frame remainder into one frame, so a drag jumped 3 → 1.
+    #[test]
+    fn trim_keeps_the_two_frame_and_one_frame_steps_at_every_rate() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let content_left = layout(screen).controls.right() + 1.0;
+        let content_right = layout(screen).underlay.right() - SCROLLBAR_W - 1.0;
+        // 20 frames keeps the clip wide enough for trim handles even at 59.94 fps (a 10-frame
+        // clip is under the 12 pt minimum at the default zoom).
+        let (start_frame, frames, two) = (2i64, 20i64, 2i64);
+        let shift = frames - two;
+        for rate in TRIM_RATES {
+            // Right edge: 20 frames − 18 frames = exactly 2 frames.
+            let mut t = frame_exact_timeline(rate, start_frame, frames);
+            t.selection.select_only(cid(&t, 0, 0));
+            frame(&ctx, &mut t, screen, Vec::new());
+            trim_frames(&ctx, &mut t, screen, false, two - frames);
+            let clip = &t.model.tracks[0].clips[0];
+            assert_eq!(
+                clip.start_time,
+                rate.time_of_frame(start_frame),
+                "{rate:?}: right trim must not move the start"
+            );
+            assert_eq!(
+                clip.duration_time,
+                rate.time_of_frame(two),
+                "{rate:?}: right trim must stop at two frames (got {} s)",
+                clip.duration
+            );
+            assert_eq!(clip.source_in, Time::ZERO, "{rate:?}");
+
+            // Right edge: dragging past the last frame clamps to exactly one frame.
+            let mut t = frame_exact_timeline(rate, start_frame, frames);
+            t.selection.select_only(cid(&t, 0, 0));
+            frame(&ctx, &mut t, screen, Vec::new());
+            let start = trim_edge_pos(&t, screen, 0, 0, false);
+            drag(
+                &ctx,
+                &mut t,
+                screen,
+                start,
+                egui::pos2(content_left, start.y),
+                egui::Modifiers::NONE,
+            );
+            let clip = &t.model.tracks[0].clips[0];
+            assert_eq!(
+                clip.duration_time,
+                rate.time_of_frame(1),
+                "{rate:?}: right trim must clamp to one frame"
+            );
+            assert_eq!(clip.start_time, rate.time_of_frame(start_frame), "{rate:?}");
+
+            // Left edge: 20 frames − 18 frames = exactly 2 frames, moving start and source_in.
+            let mut t = frame_exact_timeline(rate, start_frame, frames);
+            t.selection.select_only(cid(&t, 0, 0));
+            frame(&ctx, &mut t, screen, Vec::new());
+            trim_frames(&ctx, &mut t, screen, true, shift);
+            let clip = &t.model.tracks[0].clips[0];
+            assert_eq!(
+                clip.start_time,
+                rate.time_of_frame(start_frame + shift),
+                "{rate:?}: left trim must land on the twentieth frame"
+            );
+            assert_eq!(
+                clip.duration_time,
+                rate.time_of_frame(two),
+                "{rate:?}: left trim must stop at two frames (got {} s)",
+                clip.duration
+            );
+            assert_eq!(
+                clip.source_in,
+                rate.time_of_frame(shift),
+                "{rate:?}: left trim advances source_in by the same eighteen frames"
+            );
+
+            // Left edge: dragging past the clip end clamps to exactly one frame.
+            let mut t = frame_exact_timeline(rate, start_frame, frames);
+            t.selection.select_only(cid(&t, 0, 0));
+            frame(&ctx, &mut t, screen, Vec::new());
+            let start = trim_edge_pos(&t, screen, 0, 0, true);
+            drag(
+                &ctx,
+                &mut t,
+                screen,
+                start,
+                egui::pos2(content_right, start.y),
+                egui::Modifiers::NONE,
+            );
+            let clip = &t.model.tracks[0].clips[0];
+            assert_eq!(
+                clip.duration_time,
+                rate.time_of_frame(1),
+                "{rate:?}: left trim must clamp to one frame"
+            );
+            assert_eq!(
+                clip.start_time,
+                rate.time_of_frame(start_frame + frames - 1),
+                "{rate:?}: the one-frame clip starts at the last frame"
+            );
+            assert_eq!(
+                clip.source_in,
+                rate.time_of_frame(frames - 1),
+                "{rate:?}: source_in follows the nineteen-frame shift"
+            );
+        }
+    }
+
+    /// Without probe data the media duration is unknown; outward extension must be refused, not
+    /// assumed infinite. A still image or title has no source duration and remains extendable.
+    #[test]
+    fn outward_trim_without_a_probe_is_refused_and_recovers_inward() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let rate = FrameRate::Fps30;
+        let mut t = frame_exact_timeline_with_probe(rate, 2, 10, None);
+        t.selection.select_only(cid(&t, 0, 0));
+        frame(&ctx, &mut t, screen, Vec::new());
+        let start = trim_edge_pos(&t, screen, 0, 0, false);
+
+        // Mid-drag: an outward candidate is rejected and the preview returns to the original clip.
+        frame(&ctx, &mut t, screen, vec![egui::Event::PointerMoved(start)]);
+        frame(
+            &ctx,
+            &mut t,
+            screen,
+            vec![egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let outward = egui::pos2(start.x + frame_dx(&t, 5), start.y);
+        frame(&ctx, &mut t, screen, vec![egui::Event::PointerMoved(outward)]);
+        let drag = t.trim_drag.as_ref().expect("trim drag stays live");
+        assert!(!drag.valid, "unknown duration must not validate outward");
+        assert!(
+            drag.error.as_deref().is_some_and(|e| e.contains("unknown")),
+            "the refusal must name the unknown media duration: {:?}",
+            drag.error
+        );
+        assert_eq!(
+            t.model.tracks[0].clips[0].duration_time,
+            rate.time_of_frame(10),
+            "rejected candidate must restore the original preview"
+        );
+
+        // Moving back inside the clip recovers the gesture and commits on release.
+        let inward = egui::pos2(start.x + frame_dx(&t, -3), start.y);
+        frame(&ctx, &mut t, screen, vec![egui::Event::PointerMoved(inward)]);
+        frame(
+            &ctx,
+            &mut t,
+            screen,
+            vec![egui::Event::PointerButton {
+                pos: inward,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(
+            t.model.tracks[0].clips[0].duration_time,
+            rate.time_of_frame(7),
+            "an inward trim must commit after a refused outward candidate"
+        );
+        assert!(t.session.as_ref().expect("session").borrow().can_undo());
+    }
+
+    /// Leaving the timeline restores the preview but keeps the gesture; re-entering resumes it and
+    /// releasing outside commits nothing.
+    #[test]
+    fn trim_survives_pointer_leave_and_reentry_and_never_commits_outside() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let rate = FrameRate::Fps24;
+        let mut t = frame_exact_timeline(rate, 2, 10);
+        t.selection.select_only(cid(&t, 0, 0));
+        frame(&ctx, &mut t, screen, Vec::new());
+        let start = trim_edge_pos(&t, screen, 0, 0, false);
+        let inward = egui::pos2(start.x + frame_dx(&t, -6), start.y);
+        let outside = egui::pos2(layout(screen).controls.right() - 4.0, start.y);
+
+        frame(&ctx, &mut t, screen, vec![egui::Event::PointerMoved(start)]);
+        frame(
+            &ctx,
+            &mut t,
+            screen,
+            vec![egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        frame(&ctx, &mut t, screen, vec![egui::Event::PointerMoved(inward)]);
+        assert_eq!(
+            t.model.tracks[0].clips[0].duration_time,
+            rate.time_of_frame(4),
+            "valid preview before leaving"
+        );
+
+        // Over the fixed control column: preview restored, gesture retained.
+        frame(
+            &ctx,
+            &mut t,
+            screen,
+            vec![egui::Event::PointerMoved(outside)],
+        );
+        assert_eq!(
+            t.model.tracks[0].clips[0].duration_time,
+            rate.time_of_frame(10),
+            "leaving the timeline restores the preview"
+        );
+        assert!(
+            t.trim_drag.as_ref().is_some_and(|drag| !drag.valid),
+            "the trim gesture must stay alive while the pointer is outside"
+        );
+
+        // Re-entering resumes the same drag and commits the last valid candidate.
+        frame(
+            &ctx,
+            &mut t,
+            screen,
+            vec![egui::Event::PointerMoved(inward)],
+        );
+        assert_eq!(
+            t.model.tracks[0].clips[0].duration_time,
+            rate.time_of_frame(4),
+            "re-entering resumes the trim preview"
+        );
+        frame(
+            &ctx,
+            &mut t,
+            screen,
+            vec![egui::Event::PointerButton {
+                pos: inward,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(
+            t.model.tracks[0].clips[0].duration_time,
+            rate.time_of_frame(4),
+            "release inside commits the resumed trim"
+        );
+
+        // The resumed trim committed one history entry.
+        assert!(t.session.as_ref().expect("session").borrow().can_undo());
+
+        // A fresh gesture released outside changes nothing and adds no history entry.
+        let mut t = frame_exact_timeline(rate, 2, 10);
+        t.selection.select_only(cid(&t, 0, 0));
+        frame(&ctx, &mut t, screen, Vec::new());
+        let start = trim_edge_pos(&t, screen, 0, 0, false);
+        frame(&ctx, &mut t, screen, vec![egui::Event::PointerMoved(start)]);
+        frame(
+            &ctx,
+            &mut t,
+            screen,
+            vec![egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        frame(&ctx, &mut t, screen, vec![egui::Event::PointerMoved(outside)]);
+        frame(
+            &ctx,
+            &mut t,
+            screen,
+            vec![egui::Event::PointerButton {
+                pos: outside,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(
+            t.model.tracks[0].clips[0].duration_time,
+            rate.time_of_frame(10),
+            "releasing outside must not commit a trim"
+        );
+        assert!(
+            !t.session.as_ref().expect("session").borrow().can_undo(),
+            "a cancelled gesture must not create an undo entry"
+        );
+    }
+
+    /// A modifier undo/redo during a live trim preview cancels the preview and is not applied to
+    /// the project (the preview never mutated the Engine).
+    #[test]
+    fn undo_shortcut_cancels_a_live_trim_preview() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let rate = FrameRate::Fps24;
+        let mut t = frame_exact_timeline(rate, 2, 10);
+        t.selection.select_only(cid(&t, 0, 0));
+        frame(&ctx, &mut t, screen, Vec::new());
+        let start = trim_edge_pos(&t, screen, 0, 0, false);
+        let target = egui::pos2(start.x + frame_dx(&t, -5), start.y);
+        frame(&ctx, &mut t, screen, vec![egui::Event::PointerMoved(start)]);
+        frame(
+            &ctx,
+            &mut t,
+            screen,
+            vec![egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        frame(&ctx, &mut t, screen, vec![egui::Event::PointerMoved(target)]);
+        ctrl_z(&ctx, &mut t, screen, false);
+        assert!(t.trim_drag.is_none(), "undo cancels the pending trim");
+        frame(
+            &ctx,
+            &mut t,
+            screen,
+            vec![egui::Event::PointerButton {
+                pos: target,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(
+            t.model.tracks[0].clips[0].duration_time,
+            rate.time_of_frame(10)
+        );
+        assert!(!t.session.as_ref().expect("session").borrow().can_undo());
+    }
+
+    /// Real CFR media, every project rate: after a left trim, the thumbnail sample, the exact
+    /// `source_in`, the viewer/export plan (`plan_frame`) and the encoded output must all select the
+    /// same source frame. The export step decodes the planned frames, encodes them with FFV1 and
+    /// decodes the output again, so the check covers the real frame chain, not just the plan.
+    #[test]
+    #[ignore = "needs the pinned FFmpeg DLLs and generated fixtures (run with --ignored)"]
+    fn trimmed_real_cfr_media_keeps_thumbnails_source_in_and_export_frames_aligned() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let shift = 5i64;
+        for rate in TRIM_RATES {
+            let nominal = rate.nominal();
+            let path = std::env::temp_dir().join(format!(
+                "arcline-trim-cfr-{}-{}.mkv",
+                rate.label(),
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&path);
+            write_counter_video(&path, (nominal * 2) as u32, rate.rate(), 320, 180, false)
+                .expect("counter fixture");
+
+            let one_second = rate.time_of_frame(nominal);
+            let mut clip = model::Clip::new(
+                model::TrackKind::Video,
+                "counter.mkv",
+                0.0,
+                one_second.to_f64_lossy(),
+            )
+            .with_source(path.clone());
+            clip.duration_time = one_second;
+            let mut track = model::Track::new("Video");
+            track.core_kind = arc_core::model::TrackKind::Video;
+            track.add_clip(clip);
+            let mut timeline_model = model::TimelineModel::empty();
+            timeline_model.frame_rate = rate;
+            timeline_model.duration = 2.0;
+            timeline_model.tracks.push(track);
+
+            let mut t = Timeline::from_model(timeline_model);
+            // A higher zoom keeps a five-frame drag above egui's drag threshold at 59.94 fps.
+            t.zoom = 240.0;
+            let id = cid(&t, 0, 0);
+            t.selection.select_only(id.clone());
+            frame(&ctx, &mut t, screen, Vec::new());
+            trim_frames(&ctx, &mut t, screen, true, shift);
+
+            let view = &t.model.tracks[0].clips[0];
+            assert_eq!(
+                view.start_time,
+                rate.time_of_frame(shift),
+                "{rate:?}: trimmed start"
+            );
+            assert_eq!(
+                view.source_in,
+                rate.time_of_frame(shift),
+                "{rate:?}: trimmed source_in"
+            );
+            assert_eq!(
+                view.duration_time,
+                rate.time_of_frame(nominal - shift),
+                "{rate:?}: trimmed duration"
+            );
+
+            let project = t.session.as_ref().expect("session").borrow().project();
+            let core = project
+                .sequence()
+                .and_then(|seq| {
+                    seq.tracks
+                        .iter()
+                        .flat_map(|track| track.clips.iter())
+                        .find(|clip| clip.id == id)
+                })
+                .cloned()
+                .expect("core clip");
+            assert_eq!(core.source_in, rate.time_of_frame(shift), "{rate:?}");
+
+            let output = std::env::temp_dir().join(format!(
+                "arcline-trim-export-{}-{}.mkv",
+                rate.label(),
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&output);
+            let mut encoder = Encoder::start(EncodeSpec {
+                width: 320,
+                height: 180,
+                frame_rate: rate.rate(),
+                codec: VideoCodec::Ffv1,
+                audio: AudioInput::None,
+                output: output.clone(),
+            })
+            .expect("ffv1 encoder");
+
+            let mut hub = MediaHub::new();
+            let mut source = SourceDecoder::open(&path).expect("source decoder");
+            for frame_index in shift..nominal {
+                let time = rate.time_of_frame(frame_index);
+                // The thumbnail painter samples `source_in + local_project_time`; with a tile step
+                // of one frame that is exactly the local frame index in this test.
+                let local = thumbnail_sample_time(rate, (frame_index - shift) as u64, 1);
+                let thumb_time = view
+                    .source_in
+                    .checked_add(local)
+                    .expect("thumbnail sample time");
+                // The viewer/export plan is the timeline's source time for this frame.
+                let planned = plan_frame(&project, frame_index)
+                    .iter()
+                    .flat_map(|layer| layer.items.iter())
+                    .find_map(|item| match &item.source {
+                        SourcePlan::Media { time, .. } => Some(*time),
+                        SourcePlan::Title { .. } => None,
+                    })
+                    .expect("video plan");
+                assert_eq!(
+                    planned, time,
+                    "{rate:?}: export plan at frame {frame_index}"
+                );
+                assert_eq!(
+                    thumb_time, time,
+                    "{rate:?}: thumbnail sampling must match the export plan at frame {frame_index}"
+                );
+
+                let expected = source
+                    .frame_displayed_at(time)
+                    .expect("displayed source frame");
+                let expected_pts = (expected.time.to_f64_lossy() * 1_000_000.0).round() as u64;
+                let counter = read_counter(expected.rgba, expected.width, expected.height)
+                    .expect("counter");
+                assert_eq!(
+                    counter as i64, frame_index,
+                    "{rate:?}: source frame at {time}"
+                );
+
+                let thumb_pts =
+                    settle_thumbnail(&mut hub, &ctx, &path, thumb_time, rate, false);
+                assert_eq!(
+                    thumb_pts, expected_pts,
+                    "{rate:?}: thumbnail sample at frame {frame_index}"
+                );
+                encoder.write_frame(expected.rgba).expect("encode planned frame");
+            }
+            drop(hub);
+            drop(source);
+            encoder.finish().expect("finish export");
+
+            let mut exported = SourceDecoder::open(&output).expect("open export");
+            for k in 0..(nominal - shift) {
+                let exported_frame = exported
+                    .frame_at(rate.time_of_frame(k))
+                    .expect("exported frame");
+                assert_eq!(
+                    read_counter(exported_frame.rgba, exported_frame.width, exported_frame.height),
+                    Some((shift + k) as u32),
+                    "{rate:?}: exported frame {k} must be source frame {}",
+                    shift + k
+                );
+            }
+            drop(exported);
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(&output);
+        }
+    }
+
+    /// Real VFR media: the same three-way check across the repeated-frame gap. A source PTS spans
+    /// several project frames, so thumbnail samples must repeat the same decoded frame while the
+    /// export plan and the encoded output stay at the matching source frame.
+    #[test]
+    #[ignore = "needs the pinned FFmpeg DLLs and generated fixtures (run with --ignored)"]
+    fn trimmed_real_vfr_media_keeps_thumbnails_source_in_and_export_frames_aligned() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let rate = FrameRate::Fps30;
+        let nominal = 30i64;
+        let shift = 4i64;
+        let path = std::env::temp_dir().join(format!(
+            "arcline-trim-vfr-{}.mp4",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        write_vfr_counter_video(
+            &path,
+            nominal as u32,
+            arc_core::Ratio::new(30, 1).expect("30 fps"),
+            320,
+            180,
+            10,
+            0.2,
+        )
+        .expect("VFR fixture");
+
+        let one_second = rate.time_of_frame(nominal);
+        let mut clip = model::Clip::new(
+            model::TrackKind::Video,
+            "vfr.mp4",
+            0.0,
+            one_second.to_f64_lossy(),
+        )
+        .with_source(path.clone());
+        clip.duration_time = one_second;
+        let mut track = model::Track::new("Video");
+        track.core_kind = arc_core::model::TrackKind::Video;
+        track.add_clip(clip);
+        let mut timeline_model = model::TimelineModel::empty();
+        timeline_model.frame_rate = rate;
+        timeline_model.duration = 2.0;
+        timeline_model.tracks.push(track);
+
+        let mut t = Timeline::from_model(timeline_model);
+        t.zoom = 240.0;
+        let id = cid(&t, 0, 0);
+        t.selection.select_only(id.clone());
+        frame(&ctx, &mut t, screen, Vec::new());
+        trim_frames(&ctx, &mut t, screen, true, shift);
+        assert_eq!(
+            t.model.tracks[0].clips[0].source_in,
+            rate.time_of_frame(shift),
+            "VFR source_in must follow the left trim"
+        );
+
+        let project = t.session.as_ref().expect("session").borrow().project();
+        let output = std::env::temp_dir().join(format!(
+            "arcline-trim-vfr-export-{}.mkv",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&output);
+        let mut encoder = Encoder::start(EncodeSpec {
+            width: 320,
+            height: 180,
+            frame_rate: rate.rate(),
+            codec: VideoCodec::Ffv1,
+            audio: AudioInput::None,
+            output: output.clone(),
+        })
+        .expect("ffv1 encoder");
+
+        let mut hub = MediaHub::new();
+        let mut source = SourceDecoder::open(&path).expect("source decoder");
+        let mut expected_counters = Vec::new();
+        let mut last_pts = None;
+        for frame_index in shift..nominal {
+            let time = rate.time_of_frame(frame_index);
+            let local = thumbnail_sample_time(rate, (frame_index - shift) as u64, 1);
+            let thumb_time = t.model.tracks[0].clips[0]
+                .source_in
+                .checked_add(local)
+                .expect("thumbnail sample time");
+            let planned = plan_frame(&project, frame_index)
+                .iter()
+                .flat_map(|layer| layer.items.iter())
+                .find_map(|item| match &item.source {
+                    SourcePlan::Media { time, .. } => Some(*time),
+                    SourcePlan::Title { .. } => None,
+                })
+                .expect("video plan");
+            assert_eq!(planned, time, "VFR export plan at frame {frame_index}");
+            assert_eq!(
+                thumb_time, time,
+                "VFR thumbnail sampling must match the export plan at frame {frame_index}"
+            );
+
+            let expected = source
+                .frame_displayed_at(time)
+                .expect("displayed source frame");
+            let expected_pts = (expected.time.to_f64_lossy() * 1_000_000.0).round() as u64;
+            if let Some(previous) = last_pts {
+                assert!(
+                    expected_pts >= previous,
+                    "VFR PTS must not go backwards at frame {frame_index}"
+                );
+            }
+            last_pts = Some(expected_pts);
+            let counter = read_counter(expected.rgba, expected.width, expected.height)
+                .expect("counter");
+            expected_counters.push(counter);
+
+            let thumb_pts = settle_thumbnail(&mut hub, &ctx, &path, thumb_time, rate, true);
+            assert_eq!(
+                thumb_pts, expected_pts,
+                "VFR thumbnail sample at frame {frame_index}"
+            );
+            encoder.write_frame(expected.rgba).expect("encode planned frame");
+        }
+        // The gap must actually be crossed: some project frames repeat one source PTS.
+        assert!(
+            expected_counters.windows(2).any(|pair| pair[0] == pair[1]),
+            "the VFR fixture gap must repeat a source frame in the sampled range"
+        );
+        drop(hub);
+        drop(source);
+        encoder.finish().expect("finish VFR export");
+
+        let mut exported = SourceDecoder::open(&output).expect("open VFR export");
+        for (k, expected) in expected_counters.iter().enumerate() {
+            let exported_frame = exported
+                .frame_at(rate.time_of_frame(k as i64))
+                .expect("exported VFR frame");
+            assert_eq!(
+                read_counter(exported_frame.rgba, exported_frame.width, exported_frame.height),
+                Some(*expected),
+                "exported VFR frame {k}"
+            );
+        }
+        drop(exported);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&output);
     }
 
     #[test]

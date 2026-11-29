@@ -798,8 +798,32 @@ pub fn apply_command(
             ripple,
         } => {
             let to = to.resolve(rate).map_err(|e| e.at("to"))?;
+            // An outward trim grows the source range. `validate_clip` can only compare that range
+            // against a probed media duration; when the asset has no probe data the duration is
+            // unknown and must not be treated as infinitely extendable. Stills and titles have no
+            // source duration, so they are exempt. Inward trims stay allowed: they cannot invent
+            // media, and the in-edge is bounded by `source_in >= 0` in the resulting validation.
+            let unknown_duration = if *edge == Edge::Out {
+                let seq = p.sequence().ok_or_else(|| {
+                    err(ErrorKind::InvalidCommand, "project has no active sequence")
+                })?;
+                let (ti, ci) = locate(seq, clip)?;
+                let c = seq
+                    .tracks
+                    .get(ti)
+                    .and_then(|track| track.clips.get(ci))
+                    .ok_or_else(|| err(ErrorKind::UnknownClip, "clip vanished"))?;
+                c.asset.as_ref().is_some_and(|asset_id| {
+                    p.assets
+                        .get(asset_id)
+                        .is_some_and(|asset| asset.kind != AssetKind::Image && asset.probe.is_none())
+                })
+            } else {
+                false
+            };
             let seq = seq_mut(p)?;
             let (ti, ci) = locate(seq, clip)?;
+            // The lock check keeps its existing precedence over the new source bound.
             ensure_unlocked(seq, ti)?;
             let t = seq
                 .tracks
@@ -810,6 +834,17 @@ pub fn apply_command(
                 .get_mut(ci)
                 .ok_or_else(|| err(ErrorKind::UnknownClip, "clip vanished"))?;
             let old_end = c.end()?;
+            if *edge == Edge::Out && unknown_duration && to > old_end {
+                return Err(err(
+                    ErrorKind::SourceRangeExceeded,
+                    format!(
+                        "clip {clip}: media duration is unknown (no probe data); the source range \
+                         cannot be extended"
+                    ),
+                )
+                .at("to")
+                .with_details(json!({"reason": "unknown_media_duration"})));
+            }
             match edge {
                 Edge::Out => {
                     if to <= c.start {

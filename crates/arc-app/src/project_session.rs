@@ -5,7 +5,8 @@
 
 use arc_core::engine::{ApplyRequest, Committed};
 use arc_core::ids::{ClipId, TrackId};
-use arc_core::model::{ClipAudio, Project};
+use arc_core::model::{AssetKind, AudioInfo, ClipAudio, Probe, Project, VideoInfo};
+use arc_core::time::Ratio;
 use arc_core::{Command, Engine, Source, TimeInput};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -49,7 +50,8 @@ impl ProjectSession {
     }
 
     /// In-memory demo session: real Project + Engine, no file until the user opens one.
-    pub fn demo(project: Project, media_root: &Path) -> Result<ProjectSession, String> {
+    pub fn demo(mut project: Project, media_root: &Path) -> Result<ProjectSession, String> {
+        fill_demo_probes(&mut project, media_root);
         let engine = Engine::new(project, 0, arc_render::builtin::catalog())
             .map_err(|e| format!("engine: {e}"))?;
         Ok(ProjectSession {
@@ -256,6 +258,78 @@ impl ProjectSession {
     }
 }
 
+/// Demo projects have no container to cache `asset.probe` in, so read the real media headers once.
+///
+/// The Engine bounds a clip's source range against `asset.probe.duration`; a missing probe means an
+/// unknown duration, and outward trims are refused rather than treating the media as infinite.
+/// Reading the header keeps the demo's clips on real media facts (the same files the timeline
+/// decodes); synthetic names with no file stay unknown on purpose.
+fn fill_demo_probes(project: &mut Project, media_root: &Path) {
+    let ids: Vec<_> = project.assets.iter().map(|(id, _)| id.clone()).collect();
+    for id in ids {
+        let Some(asset) = project.assets.get(&id) else {
+            continue;
+        };
+        // Stills have no source duration and their clips are exempt from the source bound.
+        if asset.probe.is_some() || asset.kind == AssetKind::Image {
+            continue;
+        }
+        let path = resolve_media_path(media_root, &asset.path);
+        if !path.is_file() {
+            continue;
+        }
+        let probe = match asset.kind {
+            AssetKind::Video => arc_media::VideoDecoder::open(&path)
+                .ok()
+                .and_then(|decoder| {
+                    let info = decoder.info();
+                    info.duration.map(|duration| Probe {
+                        duration,
+                        video: Some(VideoInfo {
+                            width: info.width,
+                            height: info.height,
+                            frame_rate: info.frame_rate.unwrap_or(Ratio::ONE),
+                            vfr: info.vfr,
+                            codec: info.codec.clone(),
+                            pix_fmt: info.format.clone(),
+                            rotation: 0,
+                        }),
+                        audio: None,
+                    })
+                }),
+            AssetKind::Audio => arc_media::AudioDecoder::open(&path, 48_000)
+                .ok()
+                .and_then(|decoder| {
+                    let info = decoder.info();
+                    info.duration.map(|duration| Probe {
+                        duration,
+                        video: None,
+                        audio: Some(AudioInfo {
+                            sample_rate: info.sample_rate.max(1),
+                            channels: info.channels.max(1),
+                            codec: info.codec.clone(),
+                        }),
+                    })
+                }),
+            AssetKind::Image => None,
+        };
+        if let Some(probe) = probe {
+            if let Some(asset) = project.assets.get_mut(&id) {
+                asset.probe = Some(probe);
+            }
+        }
+    }
+}
+
+fn resolve_media_path(root: &Path, path: &str) -> PathBuf {
+    let path = Path::new(path);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,6 +444,63 @@ mod tests {
         seq.tracks.push_back(video);
         arc_core::store::save_container(&path, &p, 0).expect("save fixture");
         (path, clip_id)
+    }
+
+    #[test]
+    fn demo_session_reads_real_media_durations_into_probes() {
+        let model = crate::timeline::model::TimelineModel::mock();
+        let (project, _) = model.to_project();
+        let session = ProjectSession::demo(project, Path::new(".")).expect("demo session");
+        let p = session.project();
+        let (mut videos, mut audios) = (0, 0);
+        for (id, asset) in p.assets.iter() {
+            match asset.kind {
+                AssetKind::Image => assert!(
+                    asset.probe.is_none(),
+                    "still {id} has no source duration to bound"
+                ),
+                AssetKind::Video => {
+                    let probe = asset
+                        .probe
+                        .as_ref()
+                        .unwrap_or_else(|| panic!("video {id} must carry a real probe"));
+                    assert!(probe.duration > arc_core::Time::ZERO);
+                    assert!(probe.video.is_some());
+                    videos += 1;
+                }
+                AssetKind::Audio => {
+                    let probe = asset
+                        .probe
+                        .as_ref()
+                        .unwrap_or_else(|| panic!("audio {id} must carry a real probe"));
+                    assert!(probe.duration > arc_core::Time::ZERO);
+                    assert!(probe.audio.is_some());
+                    audios += 1;
+                }
+            }
+        }
+        assert_eq!(
+            (videos, audios),
+            (5, 2),
+            "the demo has five videos and two recordings"
+        );
+        // The shipped demo clips already fit inside the real media duration.
+        let seq = p.sequence().expect("sequence");
+        for clip in seq.tracks.iter().flat_map(|track| track.clips.iter()) {
+            let Some(probe) = clip
+                .asset
+                .as_ref()
+                .and_then(|id| p.assets.get(id))
+                .and_then(|asset| asset.probe.as_ref())
+            else {
+                continue;
+            };
+            assert!(
+                clip.source_out().expect("source out") <= probe.duration,
+                "demo clip {} exceeds the probed media duration",
+                clip.id
+            );
+        }
     }
 
     #[test]

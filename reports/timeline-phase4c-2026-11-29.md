@@ -26,13 +26,13 @@
 ## 2. 测试
 
 ```text
-cargo test -p arc-app       101 passed; 0 failed; 9 ignored
+cargo test -p arc-app       102 passed; 0 failed; 9 ignored
 cargo check -p arc-app      pass, no warnings
 ```
 
 覆盖：
 
-- 左右裁剪、右裁剪最小一帧、零位移；
+- 左右裁剪、向外延长、右裁剪最小一帧、零位移；
 - 左裁剪同时更新 start/source_in，含 speed=2；
 - 视频、图片、文字、独立音频裁剪；
 - 源范围超限、fades 超限由 dry-run 拒绝；

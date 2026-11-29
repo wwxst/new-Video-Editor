@@ -3302,6 +3302,51 @@ mod tests {
     }
 
     #[test]
+    fn trims_can_extend_outward_within_the_source() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let mut model = model::TimelineModel::empty();
+        model.duration = 7.0;
+        let mut track = model::Track::new("Audio");
+        let mut clip = model::Clip::new(model::TrackKind::Audio, "tone.wav", 2.0, 4.0);
+        clip.source_in = Time::new(2, 1).unwrap();
+        track.add_clip(clip);
+        model.tracks.push(track);
+        let mut t = Timeline::from_model(model);
+        let id = cid(&t, 0, 0);
+        t.selection.select_only(id);
+        frame(&ctx, &mut t, screen, Vec::new());
+        let start = trim_edge_pos(&t, screen, 0, 0, true);
+        drag(
+            &ctx,
+            &mut t,
+            screen,
+            start,
+            start - egui::vec2(58.0, 0.0),
+            egui::Modifiers::NONE,
+        );
+        let clip = &t.model.tracks[0].clips[0];
+        assert!((clip.start - 1.0).abs() < 1e-6);
+        assert!((clip.duration - 5.0).abs() < 1e-6);
+        assert_eq!(clip.source_in, Time::new(1, 1).unwrap());
+
+        let mut t = audio_timeline(ClipAudio::default());
+        let id = cid(&t, 0, 0);
+        t.selection.select_only(id);
+        frame(&ctx, &mut t, screen, Vec::new());
+        let start = trim_edge_pos(&t, screen, 0, 0, false);
+        drag(
+            &ctx,
+            &mut t,
+            screen,
+            start,
+            start + egui::vec2(58.0, 0.0),
+            egui::Modifiers::NONE,
+        );
+        assert!((t.model.tracks[0].clips[0].duration - 11.0).abs() < 1e-6);
+    }
+
+    #[test]
     fn right_trim_stops_at_one_frame_and_zero_trim_is_ignored() {
         let ctx = egui::Context::default();
         let mut t = audio_timeline(ClipAudio::default());

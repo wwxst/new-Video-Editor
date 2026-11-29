@@ -101,48 +101,24 @@ pub fn hit_test(c: &AudioControls, p: Pos2) -> Option<HitZone> {
     None
 }
 
-/// A `>` chevron rotated by 90°: tip down when the node is above the audio-region centre,
-/// tip up when it is below. At dead centre it points down (a stable, non-flickering default).
-pub fn volume_tip_down(c: &AudioControls) -> bool {
-    c.volume_node.center().y <= c.region.center().y
-}
-
-/// Two rounded white strokes, no base, no shadow. This is a direct-on-blue control.
-fn draw_volume_chevron(painter: &Painter, c: &AudioControls, active: bool) {
+/// A short white horizontal line: no arrow, base, shadow or glow. It floats directly on the blue
+/// envelope and stays visibly wider than a trim bar, so it remains easy to grab.
+fn draw_volume_grip(painter: &Painter, c: &AudioControls, active: bool) {
     let center = c.volume_node.center();
-    let w = 8.0;
-    let h = 7.0;
-    let color = if active {
-        Color32::WHITE
-    } else {
-        Color32::from_white_alpha(235)
-    };
-    let (points, stroke) = if volume_tip_down(c) {
-        (
-            [
-                egui::pos2(center.x - w, center.y - h),
-                egui::pos2(center.x, center.y + h),
-                egui::pos2(center.x + w, center.y - h),
-            ],
-            Stroke::new(if active { 2.4 } else { 2.0 }, color),
-        )
-    } else {
-        (
-            [
-                egui::pos2(center.x - w, center.y + h),
-                egui::pos2(center.x, center.y - h),
-                egui::pos2(center.x + w, center.y + h),
-            ],
-            Stroke::new(if active { 2.4 } else { 2.0 }, color),
-        )
-    };
-    // Two separate segments keep the tip crisp; small end caps keep the line soft rather than
-    // square. The caps are part of the stroke, not a shadow or a base.
-    painter.line_segment([points[0], points[1]], stroke);
-    painter.line_segment([points[1], points[2]], stroke);
-    for p in points {
-        painter.circle_filled(p, stroke.width * 0.5, stroke.color);
-    }
+    let half = 8.0;
+    let stroke = Stroke::new(
+        if active { 2.6 } else { 2.2 },
+        if active {
+            Color32::WHITE
+        } else {
+            Color32::from_white_alpha(235)
+        },
+    );
+    let a = egui::pos2(center.x - half, center.y);
+    let b = egui::pos2(center.x + half, center.y);
+    painter.line_segment([a, b], stroke);
+    painter.circle_filled(a, stroke.width * 0.5, stroke.color);
+    painter.circle_filled(b, stroke.width * 0.5, stroke.color);
 }
 
 pub fn draw(
@@ -241,8 +217,8 @@ pub fn draw(
         Color32::WHITE,
     );
 
-    // White `>` chevron, rotated by the node's side. No base, fill, shadow or glow.
-    draw_volume_chevron(painter, c, dragging || hovered == Some(HitZone::Volume));
+    // White line grip. No base, fill, shadow or glow.
+    draw_volume_grip(painter, c, dragging || hovered == Some(HitZone::Volume));
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -344,23 +320,6 @@ mod tests {
             Some(HitZone::FadeOut)
         );
         assert_eq!(hit_test(&c, c.volume_node.center()), Some(HitZone::Volume));
-    }
-
-    #[test]
-    fn chevron_rotates_when_the_node_crosses_the_audio_centre() {
-        let up = ClipAudio {
-            gain_db: 6.0,
-            ..ClipAudio::default()
-        };
-        let c = controls(&geometry(), &up, 10.0).expect("high controls");
-        assert!(volume_tip_down(&c), "above the centre must point down");
-        let down = ClipAudio {
-            gain_db: -30.0,
-            ..ClipAudio::default()
-        };
-        let c = controls(&geometry(), &down, 10.0).expect("low controls");
-        assert!(!volume_tip_down(&c), "below the centre must point up");
-        assert_eq!(c.volume_node.width(), 18.0, "larger visual hit target");
     }
 
     #[test]

@@ -133,7 +133,7 @@ impl Shell {
         })
     }
 
-    pub fn save(&self) -> Result<(), String> {
+    pub fn save(&mut self) -> Result<(), String> {
         self.timeline.save()
     }
 

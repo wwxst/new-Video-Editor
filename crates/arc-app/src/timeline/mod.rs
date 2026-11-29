@@ -164,6 +164,24 @@ fn x_to_time(origin: f32, view_start: f64, zoom: f32, x: f32) -> f64 {
 }
 
 /// Timeline UI state. All values are in points, so DPI scaling is automatic.
+#[derive(Debug, Clone)]
+struct MoveItem {
+    r: ClipRef,
+    id: ClipId,
+    kind: model::TrackKind,
+    start: Time,
+}
+
+#[derive(Debug, Clone)]
+struct MoveDrag {
+    items: Vec<MoveItem>,
+    base_track: usize,
+    start_pointer: egui::Pos2,
+    delta_frames: i64,
+    target_track: usize,
+    valid: bool,
+}
+
 pub struct Timeline {
     pub model: TimelineModel,
     /// Horizontal scale: points per second.
@@ -180,6 +198,8 @@ pub struct Timeline {
     audio_drag: Option<AudioDrag>,
     /// Live document + Engine; audio edits go through this session.
     session: Option<Rc<RefCell<ProjectSession>>>,
+    /// Preview-only clip movement; committed on release.
+    move_drag: Option<MoveDrag>,
     /// Last save/apply error, shown in the Inspector rather than silently swallowed.
     project_error: Option<String>,
     pub select_mode: bool,
@@ -199,6 +219,7 @@ impl std::fmt::Debug for Timeline {
             .field("selection", &self.selection)
             .field("hover", &self.hover)
             .field("audio_drag", &self.audio_drag)
+            .field("move_drag", &self.move_drag)
             .field("session", &self.session)
             .field("media", &self.media)
             .finish()
@@ -215,6 +236,7 @@ impl Clone for Timeline {
             hover: self.hover,
             marquee: self.marquee.clone(),
             audio_drag: self.audio_drag,
+            move_drag: self.move_drag.clone(),
             session: self.session.clone(),
             project_error: self.project_error.clone(),
             select_mode: self.select_mode,
@@ -228,14 +250,17 @@ impl Clone for Timeline {
 
 impl Default for Timeline {
     fn default() -> Self {
+        let mut model = TimelineModel::mock();
+        model.ensure_ids();
         Timeline {
-            model: TimelineModel::mock(),
+            model,
             zoom: 58.0,
             scroll: Vec2::ZERO,
             selection: Selection::default(),
             hover: None,
             marquee: None,
             audio_drag: None,
+            move_drag: None,
             session: None,
             project_error: None,
             select_mode: true,
@@ -254,11 +279,15 @@ impl Timeline {
             .sequence()
             .map(|seq| seq.tracks.iter().map(|t| t.id.clone()).collect())
             .unwrap_or_default();
+        let core_kinds: Vec<_> = project
+            .sequence()
+            .map(|seq| seq.tracks.iter().map(|t| t.kind).collect())
+            .unwrap_or_default();
         let session = Some(ProjectSession::demo(project, std::path::Path::new(".")).expect("demo session"));
         let mut timeline = Timeline::default();
         timeline.model = model;
-        timeline.model.clip_ids = ids.clone();
         let mut track_ids = track_ids.into_iter();
+        let mut core_kinds = core_kinds.into_iter();
         for (index, track) in timeline.model.tracks.iter_mut().enumerate() {
             if matches!(
                 track.kind(),
@@ -268,6 +297,9 @@ impl Timeline {
             }
             if let Some(track_id) = track_ids.next() {
                 track.id = Some(track_id);
+            }
+            if let Some(kind) = core_kinds.next() {
+                track.core_kind = kind;
             }
             for (clip, clip_id) in track.clips.iter_mut().zip(ids[index].iter().cloned()) {
                 clip.id = clip_id;
@@ -281,6 +313,7 @@ impl Timeline {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(frame_rate: FrameRate) -> Timeline {
         let mut model = TimelineModel::mock();
+        model.ensure_ids();
         model.frame_rate = frame_rate;
         model.playhead = model::snap_to_frame(model.playhead, frame_rate);
         Timeline {
@@ -310,10 +343,26 @@ impl Timeline {
         })
     }
 
-    pub fn save(&self) -> Result<(), String> {
-        self.session
+    pub fn save(&mut self) -> Result<(), String> {
+        let result = self
+            .session
             .as_ref()
-            .map_or(Ok(()), |s| s.borrow_mut().save())
+            .map_or(Ok(()), |s| s.borrow_mut().save());
+        self.project_error = result.clone().err();
+        result
+    }
+
+    pub fn retry_save(&mut self) -> Result<(), String> {
+        self.save()
+    }
+
+    fn clip_ref(&self, id: &ClipId) -> Option<ClipRef> {
+        self.model.tracks.iter().enumerate().find_map(|(track, t)| {
+            t.clips
+                .iter()
+                .position(|c| c.id.as_ref() == Some(id))
+                .map(|clip| ClipRef { track, clip })
+        })
     }
 
     fn clip_id(&self, r: ClipRef) -> Option<ClipId> {
@@ -322,14 +371,6 @@ impl Timeline {
             .get(r.track)
             .and_then(|track| track.clips.get(r.clip))
             .and_then(|clip| clip.id.clone())
-            .or_else(|| {
-                self.model
-                    .clip_ids
-                    .get(r.track)
-                    .and_then(|row| row.get(r.clip))
-                    .cloned()
-                    .flatten()
-            })
     }
 
     fn sync_audio_from_project(&mut self) {
@@ -359,13 +400,8 @@ impl Timeline {
             })
             .map(|(index, track)| (index, track.clone()))
             .collect();
-        let selected_ids: Vec<ClipId> = self
-            .selection
-            .items()
-            .iter()
-            .filter_map(|r| self.clip_id(*r))
-            .collect();
-        let primary_id = self.selection.primary().and_then(|r| self.clip_id(r));
+        let selected_ids: Vec<ClipId> = self.selection.items().iter().cloned().collect();
+        let primary_id = self.selection.primary().cloned();
         let playhead = self.model.playhead;
         let media_root = session.borrow().media_root().to_path_buf();
         self.model = TimelineModel::from_project(&project, &media_root);
@@ -388,12 +424,12 @@ impl Timeline {
                     })
             })
             .collect();
-        let refs: Vec<ClipRef> = selected_ids
-            .iter()
-            .filter_map(|id| lookup.get(id).copied())
+        let ids: Vec<ClipId> = selected_ids
+            .into_iter()
+            .filter(|id| lookup.contains_key(id))
             .collect();
-        let primary = primary_id.and_then(|id| lookup.get(&id).copied());
-        self.selection.replace(refs, primary);
+        let primary = primary_id.filter(|id| lookup.contains_key(id));
+        self.selection.replace(ids, primary);
         let _ = sequence;
     }
 
@@ -404,7 +440,7 @@ impl Timeline {
     /// Right-panel readout for the primary audio-capable clip. Values come from the same
     /// `ClipAudio` the waveform and mixer use, so they update during a drag without a second model.
     pub fn audio_inspector(&mut self, ui: &mut Ui) {
-        let Some(r) = self.selection.primary() else {
+        let Some(r) = self.selection.primary().and_then(|id| self.clip_ref(id)) else {
             ui.label(
                 egui::RichText::new("No clip selected")
                     .size(11.0)
@@ -484,13 +520,20 @@ impl Timeline {
             Color32::from_rgb(0xc9, 0xa0, 0x60)
         };
         ui.label(egui::RichText::new(status).size(9.5).color(color));
-        if let Some(error) = &self.project_error {
+        if self.project_error.is_some() {
             ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new(error)
-                    .size(9.0)
-                    .color(Color32::from_rgb(0xe0, 0x82, 0x72)),
-            );
+            if let Some(error) = &self.project_error {
+                ui.label(
+                    egui::RichText::new(error)
+                        .size(9.0)
+                        .color(Color32::from_rgb(0xe0, 0x82, 0x72)),
+                );
+            }
+            if self.session.as_ref().is_some_and(|s| s.borrow().dirty())
+                && ui.button("Retry save").clicked()
+            {
+                let _ = self.retry_save();
+            }
         }
     }
 
@@ -800,17 +843,13 @@ impl Timeline {
     /// a track state toggle cannot leave a stale white border.
     pub fn prune_selection(&mut self) {
         let model = &self.model;
-        self.selection.retain(|r| {
-            model
-                .tracks
-                .get(r.track)
-                .and_then(|track| {
-                    track
-                        .clips
-                        .get(r.clip)
-                        .filter(|clip| clip.enabled && track.visible && !track.locked)
-                })
-                .is_some()
+        self.selection.retain(|id| {
+            model.tracks.iter().any(|track| {
+                track
+                    .clips
+                    .iter()
+                    .any(|clip| clip.id.as_ref() == Some(id) && clip.enabled && track.visible && !track.locked)
+            })
         });
     }
 
@@ -921,7 +960,7 @@ impl Timeline {
         origin: f32,
         view_start: f64,
         rect: Rect,
-    ) -> Vec<ClipRef> {
+    ) -> Vec<ClipId> {
         let rows = self.lane_rows(body);
         let mut hits = Vec::new();
         for (track_index, lane) in rows.iter().enumerate() {
@@ -947,11 +986,12 @@ impl Timeline {
                 ) else {
                     continue;
                 };
-                if g.rect.intersect(content).intersects(rect) {
-                    hits.push(ClipRef {
-                        track: track_index,
-                        clip: clip_index,
-                    });
+                if g.rect.intersect(content).intersects(rect)
+                    && let Some(id) = self.model.tracks[track_index].clips[clip_index]
+                        .id
+                        .clone()
+                {
+                    hits.push(id);
                 }
             }
         }
@@ -969,7 +1009,9 @@ impl Timeline {
         else {
             return;
         };
-        self.selection.select_only(hit.r);
+        if let Some(id) = self.clip_id(hit.r) {
+            self.selection.select_only(id);
+        }
         self.audio_drag = Some(AudioDrag {
             r: hit.r,
             zone: hit.zone,
@@ -1040,7 +1082,7 @@ impl Timeline {
         {
             let result = session.borrow_mut().apply_audio(id, after);
             if let Err(error) = result {
-                self.project_error = Some(error);
+                self.project_error = Some(error.to_string());
             } else {
                 self.project_error = None;
             }
@@ -1064,7 +1106,7 @@ impl Timeline {
     fn undo_audio(&mut self) {
         if let Some(session) = self.session.clone() {
             if let Err(error) = session.borrow_mut().undo() {
-                self.project_error = Some(error);
+                self.project_error = Some(error.to_string());
             } else {
                 self.project_error = None;
             }
@@ -1076,13 +1118,127 @@ impl Timeline {
     fn redo_audio(&mut self) {
         if let Some(session) = self.session.clone() {
             if let Err(error) = session.borrow_mut().redo() {
-                self.project_error = Some(error);
+                self.project_error = Some(error.to_string());
             } else {
                 self.project_error = None;
             }
             self.sync_audio_from_project();
             return;
         }
+    }
+
+    fn begin_move_drag(&mut self, hit: ClipHit, start: egui::Pos2) {
+        let Some(id) = self.clip_id(hit.r) else {
+            return;
+        };
+        if !self.selection.contains(&id) {
+            self.selection.select_only(id.clone());
+        }
+        let mut items = Vec::new();
+        for selected in self.selection.items().iter() {
+            let Some(r) = self.clip_ref(selected) else {
+                continue;
+            };
+            let Some(track) = self.model.tracks.get(r.track) else {
+                continue;
+            };
+            let Some(clip) = track.clips.get(r.clip) else {
+                continue;
+            };
+            let Some(clip_id) = clip.id.clone() else {
+                continue;
+            };
+            if track.id.is_none() {
+                continue;
+            }
+            items.push(MoveItem {
+                r,
+                id: clip_id,
+                kind: clip.kind,
+                start: clip.start_time,
+            });
+        }
+        if items.is_empty() {
+            return;
+        }
+        self.move_drag = Some(MoveDrag {
+            items,
+            base_track: hit.r.track,
+            start_pointer: start,
+            delta_frames: 0,
+            target_track: hit.r.track,
+            valid: true,
+        });
+    }
+
+    fn update_move_drag(&mut self, pointer: egui::Pos2, body: Rect) {
+        let Some(mut drag) = self.move_drag.take() else {
+            return;
+        };
+        let rows = self.lane_rows(body);
+        let target = rows
+            .iter()
+            .position(|row| pointer.y >= row.top() && pointer.y < row.bottom())
+            .unwrap_or(drag.base_track);
+        let shift = target as isize - drag.base_track as isize;
+        drag.target_track = target;
+        drag.delta_frames = (((pointer.x - drag.start_pointer.x) / self.zoom) as f64
+            * self.model.frame_rate.rate().to_f64_lossy())
+        .round() as i64;
+        let delta = self
+            .model
+            .frame_rate
+            .time_of_frame(drag.delta_frames);
+        drag.valid = !drag.items.is_empty();
+        for item in &drag.items {
+            let target_index = item.r.track as isize + shift;
+            if target_index < 0 || target_index as usize >= self.model.tracks.len() {
+                drag.valid = false;
+                break;
+            }
+            let track = &self.model.tracks[target_index as usize];
+            if !track.visible || track.locked || !track.can_accept_persisted(item.kind) {
+                drag.valid = false;
+                break;
+            }
+            if track.id.is_none() || item.start.checked_add(delta).is_err() {
+                drag.valid = false;
+                break;
+            }
+        }
+        self.move_drag = Some(drag);
+    }
+
+    fn finish_move_drag(&mut self) {
+        let Some(drag) = self.move_drag.take() else {
+            return;
+        };
+        if !drag.valid {
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let shift = drag.target_track as isize - drag.base_track as isize;
+        let delta = self.model.frame_rate.time_of_frame(drag.delta_frames);
+        let mut moves = Vec::new();
+        for item in drag.items {
+            let target_index = item.r.track as isize + shift;
+            let Some(track) = self.model.tracks.get(target_index as usize) else {
+                return;
+            };
+            let (Some(track_id), Some(start)) = (track.id.clone(), item.start.checked_add(delta).ok()) else {
+                return;
+            };
+            moves.push((item.id, track_id, start));
+        }
+        let result = session.borrow_mut().apply_moves(moves);
+        if let Err(error) = result {
+            self.project_error = Some(error.to_string());
+        } else {
+            self.project_error = None;
+        }
+        self.refresh_from_project();
     }
 
     fn clip_input(&mut self, ui: &mut Ui, l: &Layout, body: Rect, origin: f32, view_start: f64) {
@@ -1098,7 +1254,9 @@ impl Timeline {
 
         // Escape cancels an audio gesture or marquee and restores the pre-drag state.
         if ui.input(|i| i.key_pressed(Key::Escape)) {
-            if let Some(d) = self.audio_drag.take() {
+            if self.move_drag.take().is_some() {
+                // The project and the view were never mutated during a move preview.
+            } else if let Some(d) = self.audio_drag.take() {
                 self.restore_audio(d);
             } else if let Some(m) = self.marquee.take() {
                 self.selection = m.before;
@@ -1146,6 +1304,10 @@ impl Timeline {
                         self.begin_audio_drag(h, start);
                         ui.ctx().request_repaint();
                     }
+                    Some(h) if !h.locked && matches!(h.zone, HitZone::Body | HitZone::Audio) => {
+                        self.begin_move_drag(h, start);
+                        ui.ctx().request_repaint();
+                    }
                     Some(_) => {}
                     None => {
                         self.marquee = Some(Marquee::new(start, additive, self.selection.clone()));
@@ -1179,8 +1341,16 @@ impl Timeline {
         {
             self.update_audio_drag(pos);
         }
+        if self.move_drag.is_some()
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            self.update_move_drag(pos, body);
+        }
 
         if response.drag_stopped() {
+            if self.move_drag.is_some() {
+                self.finish_move_drag();
+            }
             if self.audio_drag.is_some() {
                 self.finish_audio_drag();
             }
@@ -1199,12 +1369,14 @@ impl Timeline {
         {
             match self.clip_hit_at(body, content, origin, view_start, pos) {
                 Some(hit) if !hit.locked => {
-                    if modifiers.ctrl || modifiers.command {
-                        self.selection.toggle(hit.r);
-                    } else if self.selection.contains(hit.r) && self.selection.len() > 1 {
-                        self.selection.select_only(hit.r);
-                    } else {
-                        self.selection.select_only(hit.r);
+                    if let Some(id) = self.clip_id(hit.r) {
+                        if modifiers.ctrl || modifiers.command {
+                            self.selection.toggle(id);
+                        } else if self.selection.contains(&id) && self.selection.len() > 1 {
+                            self.selection.select_only(id);
+                        } else {
+                            self.selection.select_only(id);
+                        }
                     }
                 }
                 Some(_) => {}
@@ -1317,12 +1489,14 @@ impl Timeline {
         view_start: f64,
     ) {
         let painter = ui.painter().with_clip_rect(body);
+        let lane_rows = self.lane_rows(body);
         let Timeline {
             model,
             media,
             selection,
             hover,
             audio_drag,
+            move_drag,
             zoom,
             ..
         } = self;
@@ -1355,7 +1529,19 @@ impl Timeline {
                 clip.kind == model::TrackKind::Audio
             };
             let g = interaction::clip_geometry(clip.kind, rect, has_audio);
-            let is_selected = selection.contains(r);
+            let is_selected = clip
+                .id
+                .as_ref()
+                .is_some_and(|id| selection.contains(id));
+            let is_primary = clip
+                .id
+                .as_ref()
+                .is_some_and(|id| selection.is_primary(id));
+            let moving = clip.id.as_ref().is_some_and(|id| {
+                move_drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.items.iter().any(|item| &item.id == id))
+            });
             let hovered = hover.filter(|h| h.r == r);
 
             draw::draw_clip_body(&painter, visible, clip.kind);
@@ -1374,6 +1560,47 @@ impl Timeline {
                 && clip.enabled
             {
                 painter.rect_filled(visible, CornerRadius::same(4), Color32::from_white_alpha(4));
+            }
+            if moving {
+                painter.rect_filled(visible, CornerRadius::same(4), Color32::from_black_alpha(80));
+            }
+            if let Some(drag) = move_drag.as_ref() {
+                let shift = drag.target_track as isize - drag.base_track as isize;
+                for item in &drag.items {
+                    if item.r != r {
+                        continue;
+                    }
+                    let target_index = item.r.track as isize + shift;
+                    let Some(target_lane) = lane_rows.get(target_index as usize) else {
+                        continue;
+                    };
+                    let fps = model.frame_rate.rate().to_f64_lossy();
+                    let dx = (drag.delta_frames as f64 / fps) as f32 * *zoom;
+                    let target = Rect::from_min_size(
+                        egui::pos2(rect.left() + dx, target_lane.center().y - clip_h * 0.5),
+                        rect.size(),
+                    );
+                    let color = if drag.valid {
+                        Color32::from_rgba_unmultiplied(76, 141, 255, 190)
+                    } else {
+                        Color32::from_rgb(0xe0, 0x82, 0x72)
+                    };
+                    painter.rect_filled(
+                        target,
+                        CornerRadius::same(4),
+                        Color32::from_rgba_unmultiplied(76, 141, 255, 24),
+                    );
+                    draw::draw_clip_outline(&painter, target, color, 1.5);
+                    if !drag.valid {
+                        painter.text(
+                            target.center(),
+                            Align2::CENTER_CENTER,
+                            "Invalid target",
+                            FontId::proportional(10.0),
+                            Color32::from_rgb(0xe0, 0x82, 0x72),
+                        );
+                    }
+                }
             }
 
             // Selection is white for every selected clip. Only the primary gets trim handles.
@@ -1398,7 +1625,7 @@ impl Timeline {
                 if let Some(h) = hovered
                     && matches!(h.zone, HitZone::TrimLeft | HitZone::TrimRight)
                     && !h.locked
-                    && !selection.is_primary(r)
+                    && !is_primary
                 {
                     let edge = if h.zone == HitZone::TrimLeft {
                         Rect::from_min_max(
@@ -1413,7 +1640,7 @@ impl Timeline {
                     };
                     draw::draw_trim_handle(&painter, edge.intersect(content));
                 }
-                if selection.is_primary(r) {
+                if is_primary {
                     if let Some(left) = interaction::primary_handle_rect(&g, content, true) {
                         draw::draw_trim_handle(&painter, left);
                     }
@@ -2398,6 +2625,13 @@ mod tests {
         );
     }
 
+    fn cid(t: &Timeline, track: usize, clip: usize) -> ClipId {
+        t.model.tracks[track].clips[clip]
+            .id
+            .clone()
+            .expect("clip id")
+    }
+
     fn audio_timeline(audio: ClipAudio) -> Timeline {
         let mut track = model::Track::new("Audio");
         track.add_clip(
@@ -2481,6 +2715,95 @@ mod tests {
         assert_eq!(t.model.tracks[0].clips[0].audio.gain_db, 0.0);
         ctrl_z(&ctx, &mut t, screen, true);
         assert!((t.model.tracks[0].clips[0].audio.gain_db - gain).abs() < 1e-9);
+    }
+
+    #[test]
+    fn dragging_a_clip_body_moves_it_as_one_engine_batch() {
+        let ctx = egui::Context::default();
+        let mut t = audio_timeline(ClipAudio::default());
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        frame(&ctx, &mut t, screen, Vec::new());
+        let (_, c) = audio_controls_at(&t, screen);
+        assert!(t.model.tracks[0].id.is_some());
+        assert!(t.model.tracks[0].clips[0].id.is_some());
+        let start = egui::pos2(c.region.center().x, c.region.bottom() - 2.0);
+        drag(
+            &ctx,
+            &mut t,
+            screen,
+            start,
+            start + egui::vec2(58.0, 0.0),
+            egui::Modifiers::NONE,
+        );
+        let start_secs = t.model.tracks[0].clips[0].start;
+        assert!(
+            (start_secs - 1.0).abs() < 1e-6,
+            "one second move, got {start_secs}, err={:?}, session={}",
+            t.project_error,
+            t.session.is_some()
+        );
+        assert!(t.session.as_ref().unwrap().borrow().can_undo());
+    }
+
+    #[test]
+    fn dragging_a_clip_to_another_compatible_track_changes_track_id() {
+        let ctx = egui::Context::default();
+        let mut model = model::TimelineModel::empty();
+        model.duration = 4.0;
+        let mut track = model::Track::new("Audio");
+        track.core_kind = arc_core::model::TrackKind::Audio;
+        track.add_clip(model::Clip::new(
+            model::TrackKind::Audio,
+            "tone.wav",
+            0.0,
+            2.0,
+        ));
+        model.tracks.push(track);
+        let mut empty = model::Track::new("Empty");
+        empty.core_kind = arc_core::model::TrackKind::Audio;
+        model.tracks.push(empty);
+        let mut t = Timeline::from_model(model);
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        frame(&ctx, &mut t, screen, Vec::new());
+        let (_, c) = audio_controls_at(&t, screen);
+        let start = egui::pos2(c.region.center().x, c.region.bottom() - 2.0);
+        let target = egui::pos2(start.x + 29.0, t.lane_rows(t.body_rect(layout(screen).underlay))[1].center().y);
+        drag(&ctx, &mut t, screen, start, target, egui::Modifiers::NONE);
+        assert!(t.model.tracks[0].clips.is_empty());
+        assert_eq!(t.model.tracks[1].clips.len(), 1);
+        assert!((t.model.tracks[1].clips[0].start - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn multi_selection_moves_as_one_batch() {
+        let ctx = egui::Context::default();
+        let mut model = model::TimelineModel::empty();
+        model.duration = 5.0;
+        let mut track = model::Track::new("Audio");
+        track.add_clip(model::Clip::new(model::TrackKind::Audio, "a.wav", 0.0, 1.0));
+        track.add_clip(model::Clip::new(model::TrackKind::Audio, "b.wav", 2.0, 1.0));
+        model.tracks.push(track);
+        let mut t = Timeline::from_model(model);
+        let ids = [
+            t.model.tracks[0].clips[0].id.clone().unwrap(),
+            t.model.tracks[0].clips[1].id.clone().unwrap(),
+        ];
+        t.selection.replace(ids, None);
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        frame(&ctx, &mut t, screen, Vec::new());
+        let (_, c) = audio_controls_at(&t, screen);
+        let start = egui::pos2(c.region.center().x, c.region.bottom() - 2.0);
+        drag(
+            &ctx,
+            &mut t,
+            screen,
+            start,
+            start + egui::vec2(58.0, 0.0),
+            egui::Modifiers::NONE,
+        );
+        assert!((t.model.tracks[0].clips[0].start - 1.0).abs() < 1e-6);
+        assert!((t.model.tracks[0].clips[1].start - 3.0).abs() < 1e-6);
+        assert_eq!(t.selection.len(), 2);
     }
 
     #[test]
@@ -2623,7 +2946,7 @@ mod tests {
             screen,
             egui::pos2(l.canvas.left() + 20.0, row_y),
         );
-        assert_eq!(t.selection.primary(), Some(ClipRef { track: 0, clip: 0 }));
+        assert_eq!(t.selection.primary(), Some(&cid(&t, 0, 0)));
     }
 
     #[test]
@@ -2636,7 +2959,7 @@ mod tests {
         let a = clip_pos(&t, screen, 0, 0, 20.0);
         let b = clip_pos(&t, screen, 0, 1, 20.0);
         click(&ctx, &mut t, screen, a);
-        assert_eq!(t.selection.primary(), Some(ClipRef { track: 0, clip: 0 }));
+        assert_eq!(t.selection.primary(), Some(&cid(&t, 0, 0)));
 
         let ctrl = egui::Modifiers {
             ctrl: true,
@@ -2644,12 +2967,12 @@ mod tests {
         };
         click_mod(&ctx, &mut t, screen, b, ctrl);
         assert_eq!(t.selection.len(), 2);
-        assert_eq!(t.selection.primary(), Some(ClipRef { track: 0, clip: 1 }));
+        assert_eq!(t.selection.primary(), Some(&cid(&t, 0, 1)));
 
         // A plain click on an already-selected clip collapses the multi-selection.
         click(&ctx, &mut t, screen, a);
         assert_eq!(t.selection.len(), 1);
-        assert_eq!(t.selection.primary(), Some(ClipRef { track: 0, clip: 0 }));
+        assert_eq!(t.selection.primary(), Some(&cid(&t, 0, 0)));
 
         // Ctrl-click removes the primary and falls back to the remaining item.
         click_mod(&ctx, &mut t, screen, a, ctrl);
@@ -2711,7 +3034,7 @@ mod tests {
         let to = egui::pos2(l.canvas.left() + 10.0, row_y + 8.0);
         drag(&ctx, &mut t, screen, from, to, egui::Modifiers::NONE);
         assert_eq!(t.selection.len(), 6, "marquee must select all text clips");
-        assert_eq!(t.selection.primary(), Some(ClipRef { track: 0, clip: 5 }));
+        assert_eq!(t.selection.primary(), Some(&cid(&t, 0, 5)));
 
         frame(
             &ctx,
@@ -2735,7 +3058,7 @@ mod tests {
         let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
         t.zoom = 12.0;
         t.scroll.x = 0.0;
-        t.selection.select_only(ClipRef { track: 1, clip: 0 });
+        t.selection.select_only(cid(&t, 1, 0));
         frame(&ctx, &mut t, screen, Vec::new());
 
         let l = layout(screen);
@@ -2754,7 +3077,7 @@ mod tests {
             additive,
         );
         assert!(
-            t.selection.contains(ClipRef { track: 1, clip: 0 }),
+            t.selection.contains(&cid(&t, 1, 0)),
             "Ctrl marquee must keep the prior selection"
         );
         assert_eq!(t.selection.len(), 7, "one effect clip plus six text clips");
@@ -2799,21 +3122,21 @@ mod tests {
     #[test]
     fn selection_is_pruned_when_a_track_becomes_locked_or_hidden() {
         let mut t = Timeline::default();
-        t.selection.select_only(ClipRef { track: 0, clip: 0 });
+        t.selection.select_only(cid(&t, 0, 0));
         t.model.tracks[0].locked = true;
         t.prune_selection();
         assert!(t.selection.is_empty());
 
-        t.selection.select_only(ClipRef { track: 1, clip: 0 });
+        t.selection.select_only(cid(&t, 1, 0));
         t.model.tracks[1].visible = false;
         t.prune_selection();
         assert!(t.selection.is_empty());
 
         // Muting only changes the audio rendering; it must not remove the clip from selection.
-        t.selection.select_only(ClipRef { track: 4, clip: 0 });
+        t.selection.select_only(cid(&t, 4, 0));
         t.model.tracks[4].muted = true;
         t.prune_selection();
-        assert!(t.selection.contains(ClipRef { track: 4, clip: 0 }));
+        assert!(t.selection.contains(&cid(&t, 4, 0)));
     }
 
     /// The playhead as painted in one frame: the handle centre and the vertical line, with their

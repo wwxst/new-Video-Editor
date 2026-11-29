@@ -307,7 +307,10 @@ impl ApplicationHandler<UserEvent> for App {
         let response = g.state.on_window_event(&g.window, &event);
         match event {
             WindowEvent::CloseRequested => {
-                let _ = self.shell.save();
+                if let Err(error) = self.shell.save() {
+                    eprintln!("arcline: save failed, close cancelled: {error}");
+                    return;
+                }
                 self.exit_requested = true;
                 el.exit();
             }

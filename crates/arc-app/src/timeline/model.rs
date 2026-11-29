@@ -230,6 +230,20 @@ impl Track {
         self.clips.iter().all(|c| c.kind == kind)
     }
 
+    /// Compatibility for a persisted move: an empty lane still has a core kind, so an empty audio
+    /// track must not accept a video clip merely because it has no UI-visible content yet.
+    pub fn can_accept_persisted(&self, kind: TrackKind) -> bool {
+        if !self.can_accept(kind) {
+            return false;
+        }
+        match kind {
+            TrackKind::Video | TrackKind::Image => self.core_kind == CoreTrackKind::Video,
+            TrackKind::Audio => self.core_kind == CoreTrackKind::Audio,
+            TrackKind::Text => self.core_kind == CoreTrackKind::Subtitle,
+            TrackKind::Effect | TrackKind::Sticker => false,
+        }
+    }
+
     /// Add a clip when the content type is compatible; returns false when it must be rejected.
     pub fn add_clip(&mut self, clip: Clip) -> bool {
         if !self.can_accept(clip.kind) {
@@ -253,8 +267,6 @@ impl Track {
 #[derive(Debug, Clone)]
 pub struct TimelineModel {
     pub tracks: Vec<Track>,
-    /// Project clip identity for each timeline clip; `None` for the design mock.
-    pub clip_ids: Vec<Vec<Option<ClipId>>>,
     pub playhead: f64,
     pub duration: f64,
     /// Exact sequence rate from the project configuration.
@@ -363,27 +375,21 @@ impl TimelineModel {
         );
         tracks.push(narration);
 
-        let clip_ids = tracks
-            .iter()
-            .map(|track| vec![None; track.clips.len()])
-            .collect();
         TimelineModel {
             tracks,
-            clip_ids,
             playhead: 2.0,
             duration: 20.0,
             frame_rate: FrameRate::Fps24,
         }
     }
 
-    /// Build the presentation lanes from the live project. `clip_ids` is the only bridge the UI
+    /// Build the presentation lanes from the live project.
     /// needs for commands; nothing in this model is written back except through the Engine.
     pub fn from_project(project: &Project, media_root: &Path) -> TimelineModel {
         let Some(sequence) = project.sequence() else {
             return TimelineModel::empty();
         };
         let mut tracks = Vec::new();
-        let mut clip_ids = Vec::new();
         let mut duration = 0.0f64;
         for source in &sequence.tracks {
             let kind = match source.kind {
@@ -410,7 +416,6 @@ impl TimelineModel {
             track.locked = source.locked;
             track.visible = source.enabled;
             track.muted = source.muted;
-            let mut ids = Vec::new();
             for clip in &source.clips {
                 let asset = clip
                     .asset
@@ -447,14 +452,11 @@ impl TimelineModel {
                 duration = duration
                     .max(clip.start.to_f64_lossy() + clip.duration.to_f64_lossy());
                 track.add_clip(ui);
-                ids.push(Some(clip.id.clone()));
             }
             tracks.push(track);
-            clip_ids.push(ids);
         }
         TimelineModel {
             tracks,
-            clip_ids,
             playhead: 0.0,
             duration,
             frame_rate: sequence.frame_rate(),
@@ -569,15 +571,26 @@ impl TimelineModel {
     pub fn empty() -> TimelineModel {
         TimelineModel {
             tracks: Vec::new(),
-            clip_ids: Vec::new(),
             playhead: 0.0,
             duration: 0.0,
             frame_rate: FrameRate::Fps24,
         }
     }
 
-    /// Apply the real sequence rate from a loaded project. Clip times stay in seconds; every
-    /// frame-index decision (ruler, playhead snapping, max zoom) reads this field.
+    /// Give presentation-only mock clips stable IDs for selection and future commands.
+    pub fn ensure_ids(&mut self) {
+        for track in &mut self.tracks {
+            if track.id.is_none() {
+                track.id = Some(TrackId::generate());
+            }
+            for clip in &mut track.clips {
+                if clip.id.is_none() {
+                    clip.id = Some(ClipId::generate());
+                }
+            }
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.tracks.iter().all(|t| t.clips.is_empty())
     }

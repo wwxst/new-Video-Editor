@@ -3,6 +3,7 @@
 
 use super::draw;
 use super::model::TrackKind;
+use arc_core::ids::ClipId;
 use egui::{Pos2, Rect};
 use std::collections::BTreeSet;
 
@@ -17,8 +18,8 @@ pub struct ClipRef {
 /// displays trim handles.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Selection {
-    items: BTreeSet<ClipRef>,
-    primary: Option<ClipRef>,
+    items: BTreeSet<ClipId>,
+    primary: Option<ClipId>,
 }
 
 impl Selection {
@@ -31,21 +32,21 @@ impl Selection {
         self.items.len()
     }
 
-    pub fn items(&self) -> &BTreeSet<ClipRef> {
+    pub fn items(&self) -> &BTreeSet<ClipId> {
         &self.items
     }
 
-    pub fn contains(&self, r: ClipRef) -> bool {
-        self.items.contains(&r)
+    pub fn contains(&self, id: &ClipId) -> bool {
+        self.items.contains(id)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
-    pub fn primary(&self) -> Option<ClipRef> {
-        self.primary
+    pub fn primary(&self) -> Option<&ClipId> {
+        self.primary.as_ref()
     }
 
-    pub fn is_primary(&self, r: ClipRef) -> bool {
-        self.primary == Some(r)
+    pub fn is_primary(&self, id: &ClipId) -> bool {
+        self.primary.as_ref() == Some(id)
     }
 
     pub fn clear(&mut self) {
@@ -53,42 +54,42 @@ impl Selection {
         self.primary = None;
     }
 
-    pub fn select_only(&mut self, r: ClipRef) {
+    pub fn select_only(&mut self, id: ClipId) {
         self.items.clear();
-        self.items.insert(r);
-        self.primary = Some(r);
+        self.items.insert(id.clone());
+        self.primary = Some(id);
     }
 
-    pub fn toggle(&mut self, r: ClipRef) {
-        if self.items.remove(&r) {
+    pub fn toggle(&mut self, id: ClipId) {
+        if self.items.remove(&id) {
             self.fix_primary();
         } else {
-            self.items.insert(r);
-            self.primary = Some(r);
+            self.items.insert(id.clone());
+            self.primary = Some(id);
         }
     }
 
-    pub fn replace(&mut self, items: impl IntoIterator<Item = ClipRef>, primary: Option<ClipRef>) {
+    pub fn replace(&mut self, items: impl IntoIterator<Item = ClipId>, primary: Option<ClipId>) {
         self.items = items.into_iter().collect();
         self.primary = primary.filter(|p| self.items.contains(p));
         self.fix_primary();
     }
 
-    pub fn add(&mut self, r: ClipRef) {
-        if self.items.insert(r) {
-            self.primary = Some(r);
+    pub fn add(&mut self, id: ClipId) {
+        if self.items.insert(id.clone()) {
+            self.primary = Some(id);
         }
     }
 
-    /// Keep only references accepted by `keep`. The primary falls back to the last remaining item.
-    pub fn retain(&mut self, mut keep: impl FnMut(ClipRef) -> bool) {
-        self.items.retain(|r| keep(*r));
+    /// Keep only IDs accepted by `keep`. The primary falls back to the last remaining item.
+    pub fn retain(&mut self, mut keep: impl FnMut(&ClipId) -> bool) {
+        self.items.retain(|id| keep(id));
         self.fix_primary();
     }
 
     fn fix_primary(&mut self) {
-        if self.primary.is_none_or(|p| !self.items.contains(&p)) {
-            self.primary = self.items.last().copied();
+        if self.primary.as_ref().is_none_or(|p| !self.items.contains(p)) {
+            self.primary = self.items.last().cloned();
         }
     }
 }
@@ -372,17 +373,17 @@ mod tests {
 
     #[test]
     fn selection_tracks_primary_and_toggle() {
-        let a = ClipRef { track: 0, clip: 0 };
-        let b = ClipRef { track: 1, clip: 2 };
+        let a = ClipId::generate();
+        let b = ClipId::generate();
         let mut s = Selection::default();
-        s.select_only(a);
-        assert!(s.is_primary(a));
-        s.toggle(b);
+        s.select_only(a.clone());
+        assert!(s.is_primary(&a));
+        s.toggle(b.clone());
         assert_eq!(s.len(), 2);
-        assert!(s.is_primary(b));
+        assert!(s.is_primary(&b));
         s.toggle(b);
         assert_eq!(s.len(), 1);
-        assert!(s.is_primary(a));
+        assert!(s.is_primary(&a));
         s.toggle(a);
         assert!(s.is_empty());
         assert_eq!(s.primary(), None);

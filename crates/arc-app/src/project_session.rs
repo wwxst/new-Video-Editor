@@ -4,11 +4,27 @@
 //! every accepted command and after every undo/redo.
 
 use arc_core::engine::{ApplyRequest, Committed};
-use arc_core::ids::ClipId;
+use arc_core::ids::{ClipId, TrackId};
 use arc_core::model::{ClipAudio, Project};
 use arc_core::{Command, Engine, Source, TimeInput};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+#[derive(Debug)]
+pub enum SessionError {
+    /// Engine rejected the command; the project is unchanged.
+    Command(String),
+    /// Engine accepted the command, but the container write failed; dirty remains set.
+    Save(String),
+}
+
+impl std::fmt::Display for SessionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SessionError::Command(message) | SessionError::Save(message) => f.write_str(message),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct ProjectSession {
@@ -71,7 +87,7 @@ impl ProjectSession {
         &mut self,
         clip: ClipId,
         audio: ClipAudio,
-    ) -> Result<Committed, String> {
+    ) -> Result<Committed, SessionError> {
         let commands = vec![
             Command::AudioSetGain {
                 clip: clip.clone(),
@@ -90,32 +106,59 @@ impl ProjectSession {
                 source: Some(Source::Human),
                 ..Default::default()
             })
-            .map_err(|e| format!("audio edit: {e}"))?;
+            .map_err(|e| SessionError::Command(format!("audio edit: {e}")))?;
         self.engine.confirm(committed.result.revision);
         self.dirty = true;
-        self.save()?;
+        self.save().map_err(SessionError::Save)?;
         Ok(committed)
     }
 
-    pub fn undo(&mut self) -> Result<Committed, String> {
+    /// One atomic batch for a single or multi-selection move.
+    pub fn apply_moves(
+        &mut self,
+        moves: Vec<(ClipId, TrackId, arc_core::Time)>,
+    ) -> Result<Committed, SessionError> {
+        let commands = moves
+            .into_iter()
+            .map(|(clip, track, start)| Command::MoveClip {
+                clip,
+                track: Some(track),
+                start: TimeInput::Exact(start),
+            })
+            .collect();
+        let committed = self
+            .engine
+            .apply(ApplyRequest {
+                commands,
+                source: Some(Source::Human),
+                ..Default::default()
+            })
+            .map_err(|e| SessionError::Command(format!("move: {e}")))?;
+        self.engine.confirm(committed.result.revision);
+        self.dirty = true;
+        self.save().map_err(SessionError::Save)?;
+        Ok(committed)
+    }
+
+    pub fn undo(&mut self) -> Result<Committed, SessionError> {
         let committed = self
             .engine
             .undo(Source::Human)
-            .map_err(|e| format!("undo: {e}"))?;
+            .map_err(|e| SessionError::Command(format!("undo: {e}")))?;
         self.engine.confirm(committed.result.revision);
         self.dirty = true;
-        self.save()?;
+        self.save().map_err(SessionError::Save)?;
         Ok(committed)
     }
 
-    pub fn redo(&mut self) -> Result<Committed, String> {
+    pub fn redo(&mut self) -> Result<Committed, SessionError> {
         let committed = self
             .engine
             .redo(Source::Human)
-            .map_err(|e| format!("redo: {e}"))?;
+            .map_err(|e| SessionError::Command(format!("redo: {e}")))?;
         self.engine.confirm(committed.result.revision);
         self.dirty = true;
-        self.save()?;
+        self.save().map_err(SessionError::Save)?;
         Ok(committed)
     }
 
@@ -282,9 +325,23 @@ mod tests {
             &project,
             reopened.media_root(),
         );
-        assert_eq!(mapped.clip_ids[0][0], Some(clip_id));
+        assert_eq!(mapped.tracks[0].clips[0].id, Some(clip_id));
         assert_eq!(mapped.tracks[0].clips[0].audio, edit);
         assert!(mapped.tracks.iter().any(|track| track.main));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn failed_save_leaves_dirty_set() {
+        let (path, _) = fixture();
+        let mut s = ProjectSession::open(&path).expect("open");
+        std::fs::remove_file(&path).expect("remove fixture");
+        std::fs::create_dir(&path).expect("replace with directory");
+        let error = s.save().expect_err("save into a directory must fail");
+        assert!(error.contains("save"), "{error}");
+        assert!(s.dirty(), "failed save must retain dirty");
+        std::fs::remove_dir(&path).expect("remove directory");
+        assert!(s.save().is_ok(), "retry after restoring the path");
+        assert!(!s.dirty());
     }
 }

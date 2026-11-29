@@ -31,6 +31,10 @@ impl Selection {
         self.items.len()
     }
 
+    pub fn items(&self) -> &BTreeSet<ClipRef> {
+        &self.items
+    }
+
     pub fn contains(&self, r: ClipRef) -> bool {
         self.items.contains(&r)
     }
@@ -62,6 +66,12 @@ impl Selection {
             self.items.insert(r);
             self.primary = Some(r);
         }
+    }
+
+    pub fn replace(&mut self, items: impl IntoIterator<Item = ClipRef>, primary: Option<ClipRef>) {
+        self.items = items.into_iter().collect();
+        self.primary = primary.filter(|p| self.items.contains(p));
+        self.fix_primary();
     }
 
     pub fn add(&mut self, r: ClipRef) {

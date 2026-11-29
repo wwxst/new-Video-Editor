@@ -1,0 +1,55 @@
+# Timeline Phase 4A — Data Foundation
+
+**Status:** implementation record, 2026-11-29
+**Branch:** `feat/timeline-zoom-phase2b`
+
+## View structures
+
+`TimelineModel`/`Track`/`Clip` now expose stable view aliases `TimelineView`/`TrackView`/`ClipView`.
+
+- `TrackView.id: Option<TrackId>`, `core_kind`, `main`, `locked`, `visible`, `muted`.
+- `ClipView.id: Option<ClipId>`, `start_time: Time`, `duration_time: Time`, `source_in: Time`,
+  `speed: Ratio`, plus the existing f64 `start`/`duration` used only for painting.
+- Selection is rebuilt by `ClipId`; a `ClipRef` is a transient drawing index, not persistent
+  identity.
+
+## Time
+
+The demo conversion no longer uses `fps.round()`. `to_project` writes the exact `start_time`/
+`duration_time`/`source_in`/`speed` fields. `from_project` loads exact core `Time` values. A test
+covers 24/25/30/29.97/59.94 fps.
+
+## Track rules
+
+- Empty core tracks are retained in the view; an empty UI track has no content kind until a clip
+  arrives, matching the existing lane rule.
+- Video and image assets stay on core Video tracks; an all-image track is presented as Image.
+- Effect/Sticker remain presentation-only and are **not** converted to Subtitle titles. They are
+  carried across snapshot refreshes as read-only lanes.
+- `Track.main` is persisted in core with `#[serde(default)]`, so old projects without the field
+  load as non-main. `track.set_properties { main }` can set exactly one main video track; validation
+  rejects a non-video or a second main track.
+
+## Refresh
+
+`Timeline::refresh_from_project` rebuilds the full view from the Engine snapshot after audio edits,
+undo and redo. It preserves zoom/scroll (Timeline fields), playhead, and surviving selection/
+primary by `ClipId`; removed clips simply fall out of the selection. Effect/Sticker lanes are
+reinserted at their previous positions.
+
+## Media sampling
+
+Thumbnail sampling and waveform envelope reads now apply `source_in + local_time * speed`;
+`draw_waveform_bars` takes separate source and timeline positions so fades still use timeline time.
+
+## Save state
+
+`ProjectSession` carries a dirty flag. A successful save clears it; a save failure leaves it set,
+and the error is retained for the Inspector. `ProjectSession::apply`/undo/redo return the save error
+separately from Engine command failure. The container writes remain atomic via `write_atomic`.
+
+## Current boundary
+
+Phase 4A does not implement move/trim/split/delete UI. The refresh path is ready for those commands,
+but the command-to-view rebuild is exercised through the audio edit/undo tests; the structural
+commands will call the same refresh in 4B–4D.

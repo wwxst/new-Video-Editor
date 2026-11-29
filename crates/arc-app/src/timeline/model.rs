@@ -85,14 +85,19 @@ impl TrackKind {
 /// One clip on a lane.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Clip {
+    pub id: Option<ClipId>,
     pub kind: TrackKind,
     /// The clip's actual content: the text body of a title, the effect name, the sticker name, or
     /// the media file name for video/image/audio clips.
     pub name: String,
     /// Start on the timeline, in seconds.
     pub start: f64,
-    /// Duration, in seconds.
+    /// Duration, in seconds (screen cache; exact value is `duration_time`).
     pub duration: f64,
+    pub start_time: Time,
+    pub duration_time: Time,
+    pub source_in: Time,
+    pub speed: arc_core::Ratio,
     /// Real source file for video, image and audio clips (the mock project uses `assets/demo`).
     pub source: Option<std::path::PathBuf>,
     /// Clip-level disabled state, distinct from a hidden track. A disabled clip stays visible but
@@ -105,10 +110,17 @@ pub struct Clip {
 impl Clip {
     pub fn new(kind: TrackKind, name: &str, start: f64, duration: f64) -> Clip {
         Clip {
+            id: None,
             kind,
             name: name.to_string(),
             start,
             duration,
+            start_time: Time::new((start * 1_000_000.0).round() as i64, 1_000_000)
+                .unwrap_or(Time::ZERO),
+            duration_time: Time::new((duration * 1_000_000.0).round() as i64, 1_000_000)
+                .unwrap_or(Time::ZERO),
+            source_in: Time::ZERO,
+            speed: arc_core::Ratio::ONE,
             source: None,
             enabled: true,
             audio: ClipAudio::default(),
@@ -149,6 +161,14 @@ impl Clip {
     }
 }
 
+/// Stable view-layer names for the Phase 4 data foundation.
+#[allow(dead_code)]
+pub type TimelineView = TimelineModel;
+#[allow(dead_code)]
+pub type TrackView = Track;
+#[allow(dead_code)]
+pub type ClipView = Clip;
+
 /// Directory of the demo media checked into the repository, used by the mock timeline. This is
 /// presentation data for the Phase 1 visualisation; imported projects will resolve real asset paths.
 pub fn demo_media(name: &str) -> std::path::PathBuf {
@@ -168,21 +188,28 @@ pub const UNTYPED_LANE_H: f32 = 24.0;
 /// so all tracks of one type always share the same height and nothing can resize an individual lane.
 #[derive(Debug, Clone)]
 pub struct Track {
+    pub id: Option<TrackId>,
+    /// Core track kind, retained for empty lanes where no clip can infer it.
+    pub core_kind: CoreTrackKind,
     pub name: String,
     pub clips: Vec<Clip>,
     pub locked: bool,
     pub visible: bool,
     pub muted: bool,
+    pub main: bool,
 }
 
 impl Track {
     pub fn new(name: &str) -> Track {
         Track {
+            id: None,
+            core_kind: CoreTrackKind::Video,
             name: name.to_string(),
             clips: Vec::new(),
             locked: false,
             visible: true,
             muted: false,
+            main: false,
         }
     }
 
@@ -319,6 +346,7 @@ impl TimelineModel {
             Clip::new(TrackKind::Video, "market_crowd.mp4", 9.0, 4.0)
                 .with_source(demo_media("market_crowd.mp4")),
         );
+        main.main = true;
         tracks.push(main);
 
         let mut music = Track::new("Music");
@@ -358,9 +386,6 @@ impl TimelineModel {
         let mut clip_ids = Vec::new();
         let mut duration = 0.0f64;
         for source in &sequence.tracks {
-            if source.clips.is_empty() {
-                continue;
-            }
             let kind = match source.kind {
                 CoreTrackKind::Audio => TrackKind::Audio,
                 CoreTrackKind::Subtitle => TrackKind::Text,
@@ -379,6 +404,9 @@ impl TimelineModel {
                 }
             };
             let mut track = Track::new(&source.name);
+            track.id = Some(source.id.clone());
+            track.core_kind = source.kind;
+            track.main = source.main;
             track.locked = source.locked;
             track.visible = source.enabled;
             track.muted = source.muted;
@@ -403,6 +431,11 @@ impl TimelineModel {
                 )
                 .with_audio(clip.audio)
                 .with_enabled(clip.enabled);
+                ui.id = Some(clip.id.clone());
+                ui.start_time = clip.start;
+                ui.duration_time = clip.duration;
+                ui.source_in = clip.source_in;
+                ui.speed = clip.speed;
                 if let Some(asset) = asset {
                     let path = Path::new(&asset.path);
                     ui.source = Some(if path.is_absolute() {
@@ -436,16 +469,14 @@ impl TimelineModel {
             self.frame_rate,
             arc_core::model::Resolution { w: 1920, h: 1080 },
         );
-        let fps = self.frame_rate.rate().to_f64_lossy();
-        let t = |seconds: f64| {
-            Time::new((seconds * fps).round() as i64, fps.round() as i64).unwrap_or(Time::ZERO)
-        };
         let seq_id = project.settings.sequence.clone();
         let sequence = project.sequences.get_mut(&seq_id).expect("sequence");
         let mut assets: std::collections::HashMap<String, AssetId> = Default::default();
         let mut ids = Vec::with_capacity(self.tracks.len());
         for track in &self.tracks {
-            if track.clips.is_empty() {
+            if matches!(track.kind(), Some(TrackKind::Effect | TrackKind::Sticker)) {
+                // These are presentation-only lanes until the project model has a real
+                // effect/sticker track representation.
                 ids.push(Vec::new());
                 continue;
             }
@@ -453,17 +484,18 @@ impl TimelineModel {
                 Some(TrackKind::Audio) => (CoreTrackKind::Audio, Some(AssetKind::Audio)),
                 Some(TrackKind::Video) => (CoreTrackKind::Video, Some(AssetKind::Video)),
                 Some(TrackKind::Image) => (CoreTrackKind::Video, Some(AssetKind::Image)),
-                Some(TrackKind::Text | TrackKind::Effect | TrackKind::Sticker) | None => {
-                    (CoreTrackKind::Subtitle, None)
-                }
+                Some(TrackKind::Text) => (CoreTrackKind::Subtitle, None),
+                Some(TrackKind::Effect | TrackKind::Sticker) => unreachable!(),
+                None => (track.core_kind, None),
             };
             let mut core_track = CoreTrack {
-                id: TrackId::generate(),
+                id: track.id.clone().unwrap_or_else(TrackId::generate),
                 kind: core_kind,
                 name: track.name.clone(),
                 enabled: track.visible,
                 locked: track.locked,
                 opacity: 1.0,
+                main: track.main,
                 gain_db: 0.0,
                 muted: track.muted,
                 clips: Default::default(),
@@ -515,10 +547,10 @@ impl TimelineModel {
                     id: id.clone(),
                     asset,
                     title,
-                    start: t(clip.start),
-                    duration: t(clip.duration),
-                    source_in: Time::ZERO,
-                    speed: arc_core::Ratio::ONE,
+                    start: clip.start_time,
+                    duration: clip.duration_time,
+                    source_in: clip.source_in,
+                    speed: clip.speed,
                     transform: Default::default(),
                     effects: Default::default(),
                     audio: clip.audio,
@@ -583,6 +615,81 @@ pub fn snap_to_frame(seconds: f64, frame_rate: FrameRate) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_roundtrip_keeps_exact_time_source_speed_and_empty_tracks() {
+        let mut model = TimelineModel::mock();
+        let empty_track = {
+            let mut t = Track::new("Empty audio");
+            t.core_kind = CoreTrackKind::Audio;
+            t
+        };
+        model.tracks.push(empty_track);
+        let clip = model
+            .tracks
+            .iter_mut()
+            .flat_map(|t| t.clips.iter_mut())
+            .find(|c| c.name.contains("city_street"))
+            .expect("city clip");
+        clip.start_time = Time::new(1, 3).unwrap();
+        clip.duration_time = Time::new(2, 7).unwrap();
+        clip.source_in = Time::new(1, 5).unwrap();
+        clip.speed = arc_core::Ratio::new(2, 1).unwrap();
+
+        let (project, _) = model.to_project();
+        let sequence = project.sequence().expect("sequence");
+        assert!(sequence.tracks.iter().any(|t| t.main));
+        assert!(sequence.tracks.iter().any(|t| t.clips.is_empty()));
+        let core_clip = sequence
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .find(|c| c.label.as_deref() == Some("city_street.mp4"))
+            .expect("core clip");
+        assert_eq!(core_clip.start, Time::new(1, 3).unwrap());
+        assert_eq!(core_clip.duration, Time::new(2, 7).unwrap());
+        assert_eq!(core_clip.source_in, Time::new(1, 5).unwrap());
+        assert_eq!(core_clip.speed, arc_core::Ratio::new(2, 1).unwrap());
+
+        let view = TimelineModel::from_project(&project, Path::new("."));
+        assert!(view.tracks.iter().any(|t| t.name == "Empty audio"));
+        assert!(view.tracks.iter().any(|t| t.main));
+        assert!(view
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .any(|c| c.source_in == Time::new(1, 5).unwrap()
+                && c.speed == arc_core::Ratio::new(2, 1).unwrap()));
+    }
+
+    #[test]
+    fn exact_frame_times_survive_every_project_rate() {
+        for rate in [
+            FrameRate::Fps24,
+            FrameRate::Fps25,
+            FrameRate::Fps30,
+            FrameRate::Fps29_97,
+            FrameRate::Fps59_94,
+        ] {
+            let mut model = TimelineModel::empty();
+            model.frame_rate = rate;
+            let mut track = Track::new("Video");
+            let mut clip = Clip::new(TrackKind::Video, "clip", 0.0, 1.0);
+            clip.start_time = rate.time_of_frame(7);
+            clip.duration_time = rate.time_of_frame(5);
+            clip.source_in = rate.time_of_frame(3);
+            clip.speed = arc_core::Ratio::new(3, 2).unwrap();
+            track.add_clip(clip);
+            model.tracks.push(track);
+            let (project, _) = model.to_project();
+            let view = TimelineModel::from_project(&project, Path::new("."));
+            let clip = &view.tracks[0].clips[0];
+            assert_eq!(clip.start_time, rate.time_of_frame(7));
+            assert_eq!(clip.duration_time, rate.time_of_frame(5));
+            assert_eq!(clip.source_in, rate.time_of_frame(3));
+            assert_eq!(clip.speed, arc_core::Ratio::new(3, 2).unwrap());
+        }
+    }
 
     #[test]
     fn default_heights_match_the_specification() {

@@ -110,6 +110,8 @@ pub enum Command {
         gain_db: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         muted: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        main: Option<bool>,
     },
 
     /// Resolved form: the session layer has already checked the path and probed the file.
@@ -492,6 +494,7 @@ pub fn apply_command(
                 enabled: true,
                 locked: false,
                 opacity: 1.0,
+                main: false,
                 gain_db: 0.0,
                 muted: false,
                 clips: Vector::new(),
@@ -524,9 +527,22 @@ pub fn apply_command(
             opacity,
             gain_db,
             muted,
+            main,
         } => {
             let seq = seq_mut(p)?;
             let ti = track_idx(seq, track)?;
+            if *main == Some(true) {
+                let current = seq
+                    .tracks
+                    .get(ti)
+                    .ok_or_else(|| err(ErrorKind::UnknownTrack, "track vanished"))?;
+                if current.kind != TrackKind::Video {
+                    return Err(err(ErrorKind::TrackKindMismatch, "only a video track can be main"));
+                }
+                if seq.tracks.iter().any(|other| other.id != current.id && other.main) {
+                    return Err(err(ErrorKind::InvalidCommand, "sequence already has a main track"));
+                }
+            }
             let t = seq
                 .tracks
                 .get_mut(ti)
@@ -548,6 +564,9 @@ pub fn apply_command(
             }
             if let Some(v) = muted {
                 t.muted = *v;
+            }
+            if let Some(v) = main {
+                t.main = *v;
             }
             Ok(json!({"op": "track.set_properties", "id": track}))
         }
@@ -1247,8 +1266,21 @@ pub fn validate_project(p: &Project, catalog: &dyn EffectCatalog) -> CmdResult<(
     let mut effect_ids = HashSet::new();
     let mut transition_ids = HashSet::new();
 
+    let mut main_seen = false;
     for t in seq.tracks.iter() {
         let tp = format!("track {}", t.id);
+        if t.main {
+            if t.kind != TrackKind::Video {
+                return Err(err(
+                    ErrorKind::TrackKindMismatch,
+                    format!("{tp}: only a video track can be main"),
+                ));
+            }
+            if main_seen {
+                return Err(err(ErrorKind::InvalidCommand, "sequence has more than one main track"));
+            }
+            main_seen = true;
+        }
         if !track_ids.insert(t.id.clone()) {
             return Err(err(
                 ErrorKind::DuplicateId,

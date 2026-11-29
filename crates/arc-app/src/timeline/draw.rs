@@ -222,6 +222,8 @@ pub fn draw_waveform_bars(
     color: Color32,
     audio: &ClipAudio,
     duration: f64,
+    source_in: f64,
+    speed: f64,
 ) {
     if rect.width() < 2.0 || rect.height() < 4.0 || zoom <= 0.0 {
         return;
@@ -242,7 +244,9 @@ pub fn draw_waveform_bars(
     while x < rect.right() {
         let t0 = ((x - clip_left) / zoom) as f64;
         let t1 = t0 + 1.0 / zoom as f64;
-        if let Some(peak) = wave.envelope_at(t0, t1, zoom as f64) {
+        let s0 = source_in + t0 * speed;
+        let s1 = source_in + t1 * speed;
+        if let Some(peak) = wave.envelope_at(s0, s1, zoom as f64) {
             let mut level = peak.max.max(-peak.min).clamp(0.0, 1.0);
             let envelope = super::audio::db_to_amp(audio.gain_db)
                 * super::audio::fade_gain(

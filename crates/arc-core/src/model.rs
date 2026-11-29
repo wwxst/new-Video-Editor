@@ -132,6 +132,9 @@ pub struct Track {
     /// Video tracks: track opacity 0..=1.
     #[serde(default = "default_one")]
     pub opacity: f64,
+    /// Exactly one video track may be the main track. Older projects have none.
+    #[serde(default)]
+    pub main: bool,
     /// Audio tracks: track gain in dB.
     #[serde(default)]
     pub gain_db: f64,

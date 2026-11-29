@@ -14,7 +14,7 @@ pub mod model;
 use crate::project_session::ProjectSession;
 use arc_core::ids::ClipId;
 use arc_core::model::ClipAudio;
-use arc_core::time::FrameRate;
+use arc_core::time::{FrameRate, Time};
 use std::cell::RefCell;
 use std::rc::Rc;
 use audio::AudioDrag;
@@ -250,10 +250,29 @@ impl Timeline {
     /// Build the demo timeline as a real Project + Engine session.
     pub fn from_model(model: TimelineModel) -> Timeline {
         let (project, ids) = model.to_project();
+        let track_ids: Vec<_> = project
+            .sequence()
+            .map(|seq| seq.tracks.iter().map(|t| t.id.clone()).collect())
+            .unwrap_or_default();
         let session = Some(ProjectSession::demo(project, std::path::Path::new(".")).expect("demo session"));
         let mut timeline = Timeline::default();
         timeline.model = model;
-        timeline.model.clip_ids = ids;
+        timeline.model.clip_ids = ids.clone();
+        let mut track_ids = track_ids.into_iter();
+        for (index, track) in timeline.model.tracks.iter_mut().enumerate() {
+            if matches!(
+                track.kind(),
+                Some(model::TrackKind::Effect | model::TrackKind::Sticker)
+            ) {
+                continue;
+            }
+            if let Some(track_id) = track_ids.next() {
+                track.id = Some(track_id);
+            }
+            for (clip, clip_id) in track.clips.iter_mut().zip(ids[index].iter().cloned()) {
+                clip.id = clip_id;
+            }
+        }
         timeline.session = session.map(|s| Rc::new(RefCell::new(s)));
         timeline
     }
@@ -294,19 +313,32 @@ impl Timeline {
     pub fn save(&self) -> Result<(), String> {
         self.session
             .as_ref()
-            .map_or(Ok(()), |s| s.borrow().save())
+            .map_or(Ok(()), |s| s.borrow_mut().save())
     }
 
     fn clip_id(&self, r: ClipRef) -> Option<ClipId> {
         self.model
-            .clip_ids
+            .tracks
             .get(r.track)
-            .and_then(|row| row.get(r.clip))
-            .cloned()
-            .flatten()
+            .and_then(|track| track.clips.get(r.clip))
+            .and_then(|clip| clip.id.clone())
+            .or_else(|| {
+                self.model
+                    .clip_ids
+                    .get(r.track)
+                    .and_then(|row| row.get(r.clip))
+                    .cloned()
+                    .flatten()
+            })
     }
 
     fn sync_audio_from_project(&mut self) {
+        self.refresh_from_project();
+    }
+
+    /// Rebuild the complete view from the current Engine snapshot, preserving view state and
+    /// selection by stable `ClipId` rather than by array position.
+    fn refresh_from_project(&mut self) {
         let Some(session) = self.session.clone() else {
             return;
         };
@@ -314,24 +346,55 @@ impl Timeline {
         let Some(sequence) = project.sequence() else {
             return;
         };
-        let clip_ids = self.model.clip_ids.clone();
-        for (track_index, track) in self.model.tracks.iter_mut().enumerate() {
-            for (clip_index, clip) in track.clips.iter_mut().enumerate() {
-                let Some(Some(id)) = clip_ids.get(track_index).and_then(|row| row.get(clip_index))
-                else {
-                    continue;
-                };
-                if let Some(core) = sequence
-                    .tracks
-                    .iter()
-                    .flat_map(|t| t.clips.iter())
-                    .find(|c| &c.id == id)
-                {
-                    clip.audio = core.audio;
-                    clip.enabled = core.enabled;
-                }
-            }
+        let presentation_only: Vec<(usize, model::Track)> = self
+            .model
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                matches!(
+                    t.kind(),
+                    Some(model::TrackKind::Effect | model::TrackKind::Sticker)
+                )
+            })
+            .map(|(index, track)| (index, track.clone()))
+            .collect();
+        let selected_ids: Vec<ClipId> = self
+            .selection
+            .items()
+            .iter()
+            .filter_map(|r| self.clip_id(*r))
+            .collect();
+        let primary_id = self.selection.primary().and_then(|r| self.clip_id(r));
+        let playhead = self.model.playhead;
+        let media_root = session.borrow().media_root().to_path_buf();
+        self.model = TimelineModel::from_project(&project, &media_root);
+        for (index, track) in presentation_only.into_iter().rev() {
+            let index = index.min(self.model.tracks.len());
+            self.model.tracks.insert(index, track);
         }
+        self.model.playhead = playhead.clamp(0.0, self.model.duration);
+        let lookup: std::collections::HashMap<ClipId, ClipRef> = self
+            .model
+            .tracks
+            .iter()
+            .enumerate()
+            .flat_map(|(track, t)| {
+                t.clips
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(clip, c)| {
+                        c.id.clone().map(|id| (id, ClipRef { track, clip }))
+                    })
+            })
+            .collect();
+        let refs: Vec<ClipRef> = selected_ids
+            .iter()
+            .filter_map(|id| lookup.get(id).copied())
+            .collect();
+        let primary = primary_id.and_then(|id| lookup.get(&id).copied());
+        self.selection.replace(refs, primary);
+        let _ = sequence;
     }
 
     pub fn frame_rate(&self) -> FrameRate {
@@ -1601,7 +1664,16 @@ fn paint_clip_content(
                 Vec2::new(clip_rect.width(), thumb_h),
             );
             paint_video(
-                media, painter, body, clip_rect, thumb_rect, source, zoom, frame_rate,
+                media,
+                painter,
+                body,
+                clip_rect,
+                thumb_rect,
+                source,
+                zoom,
+                frame_rate,
+                clip.source_in,
+                clip.speed,
             );
             if has_audio {
                 let audio_rect = Rect::from_min_size(
@@ -1619,6 +1691,8 @@ fn paint_clip_content(
                     &clip.audio,
                     clip.duration,
                     muted,
+                    clip.source_in,
+                    clip.speed,
                 );
             }
         }
@@ -1648,6 +1722,8 @@ fn paint_clip_content(
                 &clip.audio,
                 clip.duration,
                 muted,
+                clip.source_in,
+                clip.speed,
             );
         }
         _ => {}
@@ -1667,6 +1743,8 @@ fn paint_video(
     source: &Path,
     zoom: f32,
     frame_rate: FrameRate,
+    source_in: Time,
+    speed: arc_core::Ratio,
 ) {
     let zoom = zoom.max(1.0);
     let visible = thumb_rect.intersect(body);
@@ -1698,7 +1776,10 @@ fn paint_video(
         // Start of the project-frame span represented by this tile. This is the same exact
         // `FrameRate::time_of_frame` used by preview/export; a midpoint would disagree with a
         // lower-rate source near the end of its display interval.
-        let time = media::thumbnail_sample_time(frame_rate, index as u64, step_frames);
+        let local = media::thumbnail_sample_time(frame_rate, index as u64, step_frames);
+        let time = source_in
+            .checked_add(local.checked_mul(speed).unwrap_or(Time::ZERO))
+            .unwrap_or(Time::ZERO);
         if let Some(visual) = media.video_frame_at(source, time, source_rate, vfr) {
             let uv = draw::uv_fill(visual.aspect, rect);
             painter.image(visual.texture.id(), rect, uv, Color32::WHITE);
@@ -1719,6 +1800,8 @@ fn paint_video_audio(
     audio: &ClipAudio,
     duration: f64,
     muted: bool,
+    source_in: Time,
+    speed: arc_core::Ratio,
 ) {
     let Some(wave) = media.waveform(source) else {
         return;
@@ -1752,6 +1835,8 @@ fn paint_video_audio(
         },
         audio,
         duration,
+        source_in.to_f64_lossy(),
+        speed.to_f64_lossy(),
     );
 }
 
@@ -1800,6 +1885,8 @@ fn paint_audio(
     audio: &ClipAudio,
     duration: f64,
     muted: bool,
+    source_in: Time,
+    speed: arc_core::Ratio,
 ) {
     let Some(wave) = media.waveform(source) else {
         return;
@@ -1833,6 +1920,8 @@ fn paint_audio(
         },
         audio,
         duration,
+        source_in.to_f64_lossy(),
+        speed.to_f64_lossy(),
     );
 }
 

@@ -15,6 +15,7 @@ pub struct ProjectSession {
     path: Option<PathBuf>,
     media_root: PathBuf,
     engine: Engine,
+    dirty: bool,
 }
 
 impl ProjectSession {
@@ -27,6 +28,7 @@ impl ProjectSession {
             path: Some(path.to_path_buf()),
             media_root: path.parent().unwrap_or(Path::new(".")).to_path_buf(),
             engine,
+            dirty: false,
         })
     }
 
@@ -38,6 +40,7 @@ impl ProjectSession {
             path: None,
             media_root: media_root.to_path_buf(),
             engine,
+            dirty: false,
         })
     }
 
@@ -89,6 +92,7 @@ impl ProjectSession {
             })
             .map_err(|e| format!("audio edit: {e}"))?;
         self.engine.confirm(committed.result.revision);
+        self.dirty = true;
         self.save()?;
         Ok(committed)
     }
@@ -99,6 +103,7 @@ impl ProjectSession {
             .undo(Source::Human)
             .map_err(|e| format!("undo: {e}"))?;
         self.engine.confirm(committed.result.revision);
+        self.dirty = true;
         self.save()?;
         Ok(committed)
     }
@@ -109,16 +114,31 @@ impl ProjectSession {
             .redo(Source::Human)
             .map_err(|e| format!("redo: {e}"))?;
         self.engine.confirm(committed.result.revision);
+        self.dirty = true;
         self.save()?;
         Ok(committed)
     }
 
-    pub fn save(&self) -> Result<(), String> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn save(&mut self) -> Result<(), String> {
         let Some(path) = &self.path else {
+            self.dirty = false;
             return Ok(());
         };
-        arc_core::store::save_container(path, &self.project(), self.engine.revision())
-            .map_err(|e| format!("save {}: {e}", path.display()))
+        match arc_core::store::save_container(path, &self.project(), self.engine.revision()) {
+            Ok(()) => {
+                self.dirty = false;
+                Ok(())
+            }
+            Err(e) => {
+                self.dirty = true;
+                Err(format!("save {}: {e}", path.display()))
+            }
+        }
     }
 }
 
@@ -167,6 +187,7 @@ mod tests {
             enabled: true,
             locked: false,
             opacity: 1.0,
+            main: false,
             gain_db: 0.0,
             muted: false,
             clips: Default::default(),
@@ -188,6 +209,47 @@ mod tests {
             enabled: true,
         });
         seq.tracks.push_back(track);
+
+        let video_asset = AssetId::generate();
+        p.assets.insert(
+            video_asset.clone(),
+            Asset {
+                id: video_asset.clone(),
+                kind: AssetKind::Video,
+                path: "video.mp4".into(),
+                status: AssetStatus::Ok,
+                probe: None,
+                content_hash: None,
+            },
+        );
+        let mut video = Track {
+            id: TrackId::generate(),
+            kind: CoreTrackKind::Video,
+            name: "Main".into(),
+            enabled: true,
+            locked: false,
+            opacity: 1.0,
+            main: true,
+            gain_db: 0.0,
+            muted: false,
+            clips: Default::default(),
+            transitions: Default::default(),
+        };
+        video.clips.push_back(Clip {
+            id: ClipId::generate(),
+            asset: Some(video_asset),
+            title: None,
+            start: Time::ZERO,
+            duration: Time::new(4, 1).unwrap(),
+            source_in: Time::ZERO,
+            speed: arc_core::Ratio::ONE,
+            transform: Default::default(),
+            effects: Default::default(),
+            audio: ClipAudio::default(),
+            label: None,
+            enabled: true,
+        });
+        seq.tracks.push_back(video);
         arc_core::store::save_container(&path, &p, 0).expect("save fixture");
         (path, clip_id)
     }
@@ -204,6 +266,7 @@ mod tests {
         };
         s.apply_audio(clip_id.clone(), edit).expect("apply");
         assert_eq!(s.audio(&clip_id), Some(edit));
+        assert!(!s.dirty(), "successful save clears dirty");
         assert!(s.can_undo());
         s.undo().expect("undo");
         assert_eq!(s.audio(&clip_id), Some(ClipAudio::default()));
@@ -221,6 +284,7 @@ mod tests {
         );
         assert_eq!(mapped.clip_ids[0][0], Some(clip_id));
         assert_eq!(mapped.tracks[0].clips[0].audio, edit);
+        assert!(mapped.tracks.iter().any(|track| track.main));
         let _ = std::fs::remove_file(path);
     }
 }

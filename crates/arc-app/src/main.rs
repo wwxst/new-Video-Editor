@@ -12,6 +12,7 @@ mod app;
 mod editor;
 mod embed;
 mod poc;
+mod project_session;
 mod shell;
 mod timeline;
 

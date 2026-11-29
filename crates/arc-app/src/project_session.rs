@@ -1,0 +1,216 @@
+//! A live Project snapshot plus the single-writer Engine used by the timeline.
+//!
+//! The timeline never owns the persistent audio values: it reads them back from this session after
+//! every accepted command and after every undo/redo.
+
+use arc_core::engine::{ApplyRequest, Committed};
+use arc_core::ids::ClipId;
+use arc_core::model::{ClipAudio, Project};
+use arc_core::{Command, Engine, Source, StaticCatalog, TimeInput};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[derive(Debug)]
+pub struct ProjectSession {
+    path: PathBuf,
+    media_root: PathBuf,
+    engine: Engine,
+}
+
+impl ProjectSession {
+    pub fn open(path: &Path) -> Result<ProjectSession, String> {
+        let (project, manifest) = arc_core::store::load_container(path)
+            .map_err(|e| format!("open {}: {e}", path.display()))?;
+        let engine = Engine::new(
+            project,
+            manifest.revision,
+            Arc::new(StaticCatalog::default()),
+        )
+        .map_err(|e| format!("engine: {e}"))?;
+        Ok(ProjectSession {
+            path: path.to_path_buf(),
+            media_root: path.parent().unwrap_or(Path::new(".")).to_path_buf(),
+            engine,
+        })
+    }
+
+    pub fn project(&self) -> Arc<Project> {
+        self.engine.snapshot()
+    }
+
+    pub fn media_root(&self) -> &Path {
+        &self.media_root
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn can_undo(&self) -> bool {
+        self.engine.can_undo()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn audio(&self, clip: &ClipId) -> Option<ClipAudio> {
+        let p = self.project();
+        p.sequence()
+            .and_then(|seq| seq.tracks.iter().find_map(|t| t.clips.iter().find(|c| &c.id == clip)))
+            .map(|c| c.audio)
+    }
+
+    /// One command batch for a complete audio gesture. The Engine turns this into exactly one
+    /// undo entry, even though gain and both fades may change together.
+    pub fn apply_audio(
+        &mut self,
+        clip: ClipId,
+        audio: ClipAudio,
+    ) -> Result<Committed, String> {
+        let commands = vec![
+            Command::AudioSetGain {
+                clip: clip.clone(),
+                gain_db: audio.gain_db,
+            },
+            Command::AudioSetFades {
+                clip,
+                fade_in: Some(TimeInput::Exact(audio.fade_in)),
+                fade_out: Some(TimeInput::Exact(audio.fade_out)),
+            },
+        ];
+        let committed = self
+            .engine
+            .apply(ApplyRequest {
+                commands,
+                source: Some(Source::Human),
+                ..Default::default()
+            })
+            .map_err(|e| format!("audio edit: {e}"))?;
+        self.engine.confirm(committed.result.revision);
+        self.save()?;
+        Ok(committed)
+    }
+
+    pub fn undo(&mut self) -> Result<Committed, String> {
+        let committed = self
+            .engine
+            .undo(Source::Human)
+            .map_err(|e| format!("undo: {e}"))?;
+        self.engine.confirm(committed.result.revision);
+        self.save()?;
+        Ok(committed)
+    }
+
+    pub fn redo(&mut self) -> Result<Committed, String> {
+        let committed = self
+            .engine
+            .redo(Source::Human)
+            .map_err(|e| format!("redo: {e}"))?;
+        self.engine.confirm(committed.result.revision);
+        self.save()?;
+        Ok(committed)
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        arc_core::store::save_container(&self.path, &self.project(), self.engine.revision())
+            .map_err(|e| format!("save {}: {e}", self.path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arc_core::ids::{AssetId, TrackId};
+    use arc_core::model::{
+        Asset, AssetKind, AssetStatus, Clip, Resolution, Track, TrackKind as CoreTrackKind,
+    };
+    use arc_core::time::{FrameRate, Time};
+    use std::path::PathBuf;
+
+    fn fixture() -> (PathBuf, ClipId) {
+        let path = std::env::temp_dir().join(format!(
+            "arcline-p3b1-{}-{}.arcline",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut p = Project::new(
+            "phase3b1",
+            FrameRate::Fps30,
+            Resolution { w: 1920, h: 1080 },
+        );
+        let asset_id = AssetId::generate();
+        p.assets.insert(
+            asset_id.clone(),
+            Asset {
+                id: asset_id.clone(),
+                kind: AssetKind::Audio,
+                path: "tone.wav".into(),
+                status: AssetStatus::Ok,
+                probe: None,
+                content_hash: None,
+            },
+        );
+        let seq_id = p.settings.sequence.clone();
+        let seq = p.sequences.get_mut(&seq_id).unwrap();
+        let mut track = Track {
+            id: TrackId::generate(),
+            kind: CoreTrackKind::Audio,
+            name: "Audio".into(),
+            enabled: true,
+            locked: false,
+            opacity: 1.0,
+            gain_db: 0.0,
+            muted: false,
+            clips: Default::default(),
+            transitions: Default::default(),
+        };
+        let clip_id = ClipId::generate();
+        track.clips.push_back(Clip {
+            id: clip_id.clone(),
+            asset: Some(asset_id),
+            title: None,
+            start: Time::ZERO,
+            duration: Time::new(4, 1).unwrap(),
+            source_in: Time::ZERO,
+            speed: arc_core::Ratio::ONE,
+            transform: Default::default(),
+            effects: Default::default(),
+            audio: ClipAudio::default(),
+            label: None,
+            enabled: true,
+        });
+        seq.tracks.push_back(track);
+        arc_core::store::save_container(&path, &p, 0).expect("save fixture");
+        (path, clip_id)
+    }
+
+    #[test]
+    fn audio_edit_is_one_engine_history_entry_and_survives_reopen() {
+        let (path, clip_id) = fixture();
+        let mut s = ProjectSession::open(&path).expect("open");
+        let edit = ClipAudio {
+            gain_db: -6.0,
+            fade_in: Time::new(1, 2).unwrap(),
+            fade_out: Time::new(3, 4).unwrap(),
+            ..ClipAudio::default()
+        };
+        s.apply_audio(clip_id.clone(), edit).expect("apply");
+        assert_eq!(s.audio(&clip_id), Some(edit));
+        assert!(s.can_undo());
+        s.undo().expect("undo");
+        assert_eq!(s.audio(&clip_id), Some(ClipAudio::default()));
+        assert!(!s.can_undo());
+        s.redo().expect("redo");
+        assert_eq!(s.audio(&clip_id), Some(edit));
+
+        drop(s);
+        let reopened = ProjectSession::open(&path).expect("reopen");
+        assert_eq!(reopened.audio(&clip_id), Some(edit));
+        let project = reopened.project();
+        let mapped = crate::timeline::model::TimelineModel::from_project(
+            &project,
+            reopened.media_root(),
+        );
+        assert_eq!(mapped.clip_ids[0][0], Some(clip_id));
+        assert_eq!(mapped.tracks[0].clips[0].audio, edit);
+        let _ = std::fs::remove_file(path);
+    }
+}

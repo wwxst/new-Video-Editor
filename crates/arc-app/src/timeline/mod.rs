@@ -11,8 +11,12 @@ pub mod interaction;
 pub mod media;
 pub mod model;
 
+use crate::project_session::ProjectSession;
+use arc_core::ids::ClipId;
 use arc_core::model::ClipAudio;
 use arc_core::time::FrameRate;
+use std::cell::RefCell;
+use std::rc::Rc;
 use audio::{AudioDrag, AudioEdit, AudioHistory};
 use draw::{CANVAS_BG, CONTROLS_BG, DIM, TOOLBAR_BG, ToolbarIcon};
 use egui::{Align2, Color32, CornerRadius, FontId, Key, Rect, Sense, Stroke, Ui, Vec2};
@@ -174,8 +178,10 @@ pub struct Timeline {
     marquee: Option<Marquee>,
     /// Active volume/fade gesture.
     audio_drag: Option<AudioDrag>,
-    /// Undo/redo for in-timeline audio gestures.
+    /// Undo/redo for in-timeline audio gestures when no live project is attached.
     audio_history: AudioHistory,
+    /// Live document + Engine. When present, audio edits go through this session.
+    session: Option<Rc<RefCell<ProjectSession>>>,
     pub select_mode: bool,
     pub snap: bool,
     pub link: bool,
@@ -193,6 +199,7 @@ impl std::fmt::Debug for Timeline {
             .field("selection", &self.selection)
             .field("hover", &self.hover)
             .field("audio_drag", &self.audio_drag)
+            .field("session", &self.session)
             .field("media", &self.media)
             .finish()
     }
@@ -209,6 +216,7 @@ impl Clone for Timeline {
             marquee: self.marquee.clone(),
             audio_drag: self.audio_drag,
             audio_history: self.audio_history.clone(),
+            session: self.session.clone(),
             select_mode: self.select_mode,
             snap: self.snap,
             link: self.link,
@@ -229,6 +237,7 @@ impl Default for Timeline {
             marquee: None,
             audio_drag: None,
             audio_history: AudioHistory::default(),
+            session: None,
             select_mode: true,
             snap: true,
             link: false,
@@ -238,10 +247,14 @@ impl Default for Timeline {
 }
 
 impl Timeline {
-    /// Timeline at the project's exact sequence rate. The zoom ceiling is derived from it.
+    /// Timeline at the project's exact sequence rate (mock presentation).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(frame_rate: FrameRate) -> Timeline {
+        let mut model = TimelineModel::mock();
+        model.frame_rate = frame_rate;
+        model.playhead = model::snap_to_frame(model.playhead, frame_rate);
         Timeline {
-            model: TimelineModel::mock().with_frame_rate(frame_rate),
+            model,
             ..Timeline::default()
         }
     }
@@ -252,6 +265,61 @@ impl Timeline {
         Timeline {
             model: TimelineModel::empty(),
             ..Timeline::default()
+        }
+    }
+
+    /// Open a real container and build the timeline from its Project. Audio edits in this timeline
+    /// are applied through the session's Engine and saved atomically by the session.
+    pub fn from_project(path: &std::path::Path) -> Result<Timeline, String> {
+        let session = ProjectSession::open(path)?;
+        let model = TimelineModel::from_project(&session.project(), session.media_root());
+        Ok(Timeline {
+            model,
+            session: Some(Rc::new(RefCell::new(session))),
+            ..Timeline::default()
+        })
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        self.session
+            .as_ref()
+            .map_or(Ok(()), |s| s.borrow().save())
+    }
+
+    fn clip_id(&self, r: ClipRef) -> Option<ClipId> {
+        self.model
+            .clip_ids
+            .get(r.track)
+            .and_then(|row| row.get(r.clip))
+            .cloned()
+            .flatten()
+    }
+
+    fn sync_audio_from_project(&mut self) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let project = session.borrow().project();
+        let Some(sequence) = project.sequence() else {
+            return;
+        };
+        let clip_ids = self.model.clip_ids.clone();
+        for (track_index, track) in self.model.tracks.iter_mut().enumerate() {
+            for (clip_index, clip) in track.clips.iter_mut().enumerate() {
+                let Some(Some(id)) = clip_ids.get(track_index).and_then(|row| row.get(clip_index))
+                else {
+                    continue;
+                };
+                if let Some(core) = sequence
+                    .tracks
+                    .iter()
+                    .flat_map(|t| t.clips.iter())
+                    .find(|c| &c.id == id)
+                {
+                    clip.audio = core.audio;
+                    clip.enabled = core.enabled;
+                }
+            }
         }
     }
 
@@ -885,6 +953,16 @@ impl Timeline {
         else {
             return;
         };
+        if let Some(session) = self.session.clone()
+            && let Some(id) = self.clip_id(drag.r)
+        {
+            let result = session.borrow_mut().apply_audio(id, after);
+            if result.is_err() {
+                self.restore_audio(drag);
+            }
+            self.sync_audio_from_project();
+            return;
+        }
         self.audio_history.push(AudioEdit {
             r: drag.r,
             before: drag.before,
@@ -904,6 +982,11 @@ impl Timeline {
     }
 
     fn undo_audio(&mut self) {
+        if let Some(session) = self.session.clone() {
+            let _ = session.borrow_mut().undo();
+            self.sync_audio_from_project();
+            return;
+        }
         let Some(edit) = self.audio_history.undo() else {
             return;
         };
@@ -918,6 +1001,11 @@ impl Timeline {
     }
 
     fn redo_audio(&mut self) {
+        if let Some(session) = self.session.clone() {
+            let _ = session.borrow_mut().redo();
+            self.sync_audio_from_project();
+            return;
+        }
         let Some(edit) = self.audio_history.redo() else {
             return;
         };

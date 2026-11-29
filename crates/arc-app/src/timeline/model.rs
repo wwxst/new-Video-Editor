@@ -1,9 +1,11 @@
 //! Timeline mock model: track types, clips and the rules that derive a track's type from its
 //! content. No engine types are involved; real integration replaces this module's data source.
 
-use arc_core::model::ClipAudio;
+use arc_core::ids::ClipId;
+use arc_core::model::{AssetKind, ClipAudio, Project, TrackKind as CoreTrackKind};
 use arc_core::time::{FrameRate, Round, Time};
 use egui::Color32;
+use std::path::Path;
 
 /// The six content types a track can hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -221,6 +223,8 @@ impl Track {
 #[derive(Debug, Clone)]
 pub struct TimelineModel {
     pub tracks: Vec<Track>,
+    /// Project clip identity for each timeline clip; `None` for the design mock.
+    pub clip_ids: Vec<Vec<Option<ClipId>>>,
     pub playhead: f64,
     pub duration: f64,
     /// Exact sequence rate from the project configuration.
@@ -328,11 +332,96 @@ impl TimelineModel {
         );
         tracks.push(narration);
 
+        let clip_ids = tracks
+            .iter()
+            .map(|track| vec![None; track.clips.len()])
+            .collect();
         TimelineModel {
             tracks,
+            clip_ids,
             playhead: 2.0,
             duration: 20.0,
             frame_rate: FrameRate::Fps24,
+        }
+    }
+
+    /// Build the presentation lanes from the live project. `clip_ids` is the only bridge the UI
+    /// needs for commands; nothing in this model is written back except through the Engine.
+    pub fn from_project(project: &Project, media_root: &Path) -> TimelineModel {
+        let Some(sequence) = project.sequence() else {
+            return TimelineModel::empty();
+        };
+        let mut tracks = Vec::new();
+        let mut clip_ids = Vec::new();
+        let mut duration = 0.0f64;
+        for source in &sequence.tracks {
+            if source.clips.is_empty() {
+                continue;
+            }
+            let kind = match source.kind {
+                CoreTrackKind::Audio => TrackKind::Audio,
+                CoreTrackKind::Subtitle => TrackKind::Text,
+                CoreTrackKind::Video => {
+                    let all_images = source.clips.iter().all(|clip| {
+                        clip.asset
+                            .as_ref()
+                            .and_then(|id| project.assets.get(id))
+                            .is_some_and(|asset| asset.kind == AssetKind::Image)
+                    });
+                    if all_images {
+                        TrackKind::Image
+                    } else {
+                        TrackKind::Video
+                    }
+                }
+            };
+            let mut track = Track::new(&source.name);
+            track.locked = source.locked;
+            track.visible = source.enabled;
+            track.muted = source.muted;
+            let mut ids = Vec::new();
+            for clip in &source.clips {
+                let asset = clip
+                    .asset
+                    .as_ref()
+                    .and_then(|id| project.assets.get(id));
+                let name = clip
+                    .title
+                    .as_ref()
+                    .map(|title| title.text.clone())
+                    .or_else(|| asset.and_then(|a| Path::new(&a.path).file_name().map(|n| n.to_string_lossy().into_owned())))
+                    .or_else(|| clip.label.clone())
+                    .unwrap_or_else(|| "clip".into());
+                let mut ui = Clip::new(
+                    kind,
+                    &name,
+                    clip.start.to_f64_lossy(),
+                    clip.duration.to_f64_lossy(),
+                )
+                .with_audio(clip.audio)
+                .with_enabled(clip.enabled);
+                if let Some(asset) = asset {
+                    let path = Path::new(&asset.path);
+                    ui.source = Some(if path.is_absolute() {
+                        path.to_path_buf()
+                    } else {
+                        media_root.join(path)
+                    });
+                }
+                duration = duration
+                    .max(clip.start.to_f64_lossy() + clip.duration.to_f64_lossy());
+                track.add_clip(ui);
+                ids.push(Some(clip.id.clone()));
+            }
+            tracks.push(track);
+            clip_ids.push(ids);
+        }
+        TimelineModel {
+            tracks,
+            clip_ids,
+            playhead: 0.0,
+            duration,
+            frame_rate: sequence.frame_rate(),
         }
     }
 
@@ -340,6 +429,7 @@ impl TimelineModel {
     pub fn empty() -> TimelineModel {
         TimelineModel {
             tracks: Vec::new(),
+            clip_ids: Vec::new(),
             playhead: 0.0,
             duration: 0.0,
             frame_rate: FrameRate::Fps24,
@@ -348,12 +438,6 @@ impl TimelineModel {
 
     /// Apply the real sequence rate from a loaded project. Clip times stay in seconds; every
     /// frame-index decision (ruler, playhead snapping, max zoom) reads this field.
-    pub fn with_frame_rate(mut self, frame_rate: FrameRate) -> TimelineModel {
-        self.frame_rate = frame_rate;
-        self.playhead = snap_to_frame(self.playhead, frame_rate);
-        self
-    }
-
     pub fn is_empty(&self) -> bool {
         self.tracks.iter().all(|t| t.clips.is_empty())
     }

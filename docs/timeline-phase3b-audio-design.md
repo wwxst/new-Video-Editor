@@ -142,15 +142,14 @@ For a video with an audio stream, the same control model is drawn in the 16 pt b
 
 ## 9. Undo/redo and document boundary
 
-The 3B timeline is still the C4 presentation model, not the live document. Audio gestures therefore
-use a small local `AudioHistory` keyed by `ClipRef`; each entry stores the previous and next
-`ClipAudio`. This is intentionally separate from `Engine`'s project history so the mock cannot
-silently fork the document.
+Phase 3B.1 binds the timeline opened with `--project` to a `ProjectSession`: the timeline model is
+built from the live `Project`, each clip carries its `ClipId`, and one completed gesture is emitted
+as a single `Engine::apply` batch (`audio.set_gain` plus `audio.set_fades`). The Engine therefore
+owns undo/redo, and the session saves the container after each accepted batch.
 
-The parameter type and the mixer/export path are already the engine's real types. When the timeline
-is bound to a live `Project`, the same gestures should be emitted as `audio.set_gain` /
-`audio.set_fades` commands and the local stack removed. This boundary is recorded in the Phase 3B
-report rather than hidden.
+The mock timeline (no project file) still has a local `AudioHistory` so the design surface remains
+usable without a document. That fallback is not the project path; it is reported explicitly as a
+remaining limitation in the Phase 3B.1 report.
 
 ## 10. Originality record
 

@@ -75,12 +75,7 @@ impl App {
         let shell = opts
             .project
             .as_deref()
-            .and_then(|path| arc_core::store::load_container(path).ok())
-            .and_then(|(project, _)| {
-                project
-                    .sequence()
-                    .map(|sequence| Shell::with_frame_rate(sequence.frame_rate()))
-            })
+            .and_then(|path| Shell::open_project(path).ok())
             .unwrap_or_default();
         App {
             parent: opts.parent,
@@ -312,6 +307,7 @@ impl ApplicationHandler<UserEvent> for App {
         let response = g.state.on_window_event(&g.window, &event);
         match event {
             WindowEvent::CloseRequested => {
+                let _ = self.shell.save();
                 self.exit_requested = true;
                 el.exit();
             }

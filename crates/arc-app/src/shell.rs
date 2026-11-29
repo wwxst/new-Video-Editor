@@ -125,12 +125,16 @@ impl Default for Shell {
 }
 
 impl Shell {
-    /// Shell whose timeline uses the real sequence frame rate from a loaded project.
-    pub fn with_frame_rate(frame_rate: arc_core::time::FrameRate) -> Shell {
-        Shell {
+    /// Open a real project container and attach its Engine to the timeline.
+    pub fn open_project(path: &std::path::Path) -> Result<Shell, String> {
+        Ok(Shell {
             sizes: PanelSizes::default(),
-            timeline: crate::timeline::Timeline::new(frame_rate),
-        }
+            timeline: crate::timeline::Timeline::from_project(path)?,
+        })
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        self.timeline.save()
     }
 
     /// Draw the four panels into the root UI of one frame.

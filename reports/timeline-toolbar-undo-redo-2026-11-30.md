@@ -15,3 +15,9 @@
 ## Scope
 
 This is a focused follow-up to Phase 4D. It does not change split/fade/transition semantics and does not start Phase 4E.
+
+## Verification
+
+- Regression tests were added, but the Rust test suite was not executed in this environment.
+- The branch currently has no reported GitHub status checks or workflow runs.
+- Before merge, run `cargo test -p arc-app` and `cargo clippy -p arc-core -p arc-app --all-targets`.

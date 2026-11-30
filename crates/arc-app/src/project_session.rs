@@ -77,13 +77,16 @@ impl ProjectSession {
 
     /// In-memory demo session: real Project + Engine, no file until the user opens one.
     ///
-    /// The engine starts from the project as-is (fast, no media I/O); a worker thread reads the
-    /// real media headers and [`ProjectSession::poll_asset_probes`] installs them without a
-    /// revision, history entry or dirty flag.
+    /// The engine is created and validated first; only then does a worker thread read the real
+    /// media headers. Starting the worker later means an invalid project cannot leave a probe
+    /// thread reading media with no `ProjectSession` alive to cancel it. The worker's results are
+    /// installed by [`ProjectSession::poll_asset_probes`] without a revision, history entry or
+    /// dirty flag.
     pub fn demo(project: Project, media_root: &Path) -> Result<ProjectSession, String> {
-        let (probe_rx, probe_cancel) = spawn_demo_probe_worker(&project, media_root);
         let engine = Engine::new(project, 0, arc_render::builtin::catalog())
             .map_err(|e| format!("engine: {e}"))?;
+        let project = engine.snapshot();
+        let (probe_rx, probe_cancel) = spawn_demo_probe_worker(project.as_ref(), media_root);
         Ok(ProjectSession {
             path: None,
             media_root: media_root.to_path_buf(),
@@ -783,6 +786,29 @@ mod tests {
             "an unopenable decoder must not leave the worker alive"
         );
         let _ = std::fs::remove_file(invalid);
+    }
+
+    #[test]
+    fn demo_rejects_an_invalid_project_before_probing_media() {
+        let model = crate::timeline::model::TimelineModel::mock();
+        let (mut project, _) = model.to_project();
+        let video_asset = project
+            .assets
+            .iter()
+            .find(|(_, asset)| asset.kind == AssetKind::Video)
+            .map(|(id, _)| id.clone())
+            .expect("video asset");
+        if let Some(asset) = project.assets.get_mut(&video_asset) {
+            // Shorter than the demo clip: Engine validation must reject the project.
+            asset.probe = Some(Probe {
+                duration: Time::new(1, 1).expect("1s"),
+                video: None,
+                audio: None,
+            });
+        }
+        let error = ProjectSession::demo(project, Path::new("."))
+            .expect_err("an invalid project must not create a session");
+        assert!(error.contains("source range"), "{error}");
     }
 
     #[test]

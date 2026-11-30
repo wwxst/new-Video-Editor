@@ -79,7 +79,7 @@ cargo check -p arc-app      pass, no warnings
 
 ```text
 cargo test -p arc-core                                      57 passed; 0 failed
-cargo test -p arc-app                                       113 passed; 0 failed; 12 ignored
+cargo test -p arc-app                                       114 passed; 0 failed; 12 ignored
 cargo clippy -p arc-core -p arc-app --all-targets           exit 0（既有 warning 策略）
 cargo test -p arc-app -- --ignored                          12 passed; 0 failed
 ```
@@ -92,6 +92,7 @@ cargo test -p arc-app -- --ignored                          12 passed; 0 failed
 - 演示 probe 由工作线程返回（构造返回时仍 pending），安装后 revision/撤销/dirty 不变；Engine 元数据刷新的越界拒绝与重复结果保护；
 - 实际绘制时间线时由 `ui` 每帧安装工作线程结果，演示工程 5 个视频 + 2 个录音的 probe 全部就位；
 - 工作线程 pending 时 UI 自行安排下一次轮询、收到结果立即刷新、完成后停止轮询；无任务、Channel 提前断开、安装失败时均不会永久 pending；
+- demo 工程校验失败时不会启动 Probe worker（`demo_rejects_an_invalid_project_before_probing_media`）；
 - 真实 CFR 素材（五种帧率）与真实 VFR 素材：左裁剪后逐帧断言缩略图采样时间、`source_in`、`viewer/export plan`（`plan_frame`）一致，并将计划帧实际编码为 FFV1 后再解码，确认导出帧与裁剪后的源帧一致。
 
 ### 5.5 异步 Probe 的 UI 自动唤醒
@@ -103,4 +104,5 @@ cargo test -p arc-app -- --ignored                          12 passed; 0 failed
 - 两个请求相互独立：同一帧既安装结果又仍有后续结果时，会同时立即刷新并保留定时轮询。
 - 异常路径均以“无结果 + Channel 断开”收尾：无待探测素材（不建线程）、线程创建失败、文件不存在、解码器打开失败、probe 安装被 Engine 拒绝、worker 提前退出。
 - UI 关闭时 `ProjectSession::drop` 置位取消标记，worker 在下一个媒体头之前退出；`send` 失败也会立即结束 worker。
+- `ProjectSession::demo` 先创建并校验 Engine，成功后才启动 Probe worker：校验失败时不会留下没有会话可取消的媒体读取。
 - 本次未改动 `MediaHub::video_meta`（T3 仍为独立任务），也未改时间线布局、缩略图、波形、播放头、裁剪/音频交互、Engine 命令或解码架构。

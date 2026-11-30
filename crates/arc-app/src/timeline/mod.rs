@@ -5085,14 +5085,26 @@ mod tests {
         assert!(t.session.as_ref().expect("session").borrow().can_undo());
         assert!(!t.session.as_ref().expect("session").borrow().can_redo());
 
+        // No redo history yet: the Redo button is disabled and the click is ignored.
+        click(&ctx, &mut t, screen, redo);
+        assert_eq!(t.model.tracks[0].clips.len(), 2);
+
         click(&ctx, &mut t, screen, undo);
         assert_eq!(t.model.tracks[0].clips.len(), 1);
         assert_eq!(t.selection.primary(), Some(&original));
+        assert!(
+            (t.model.playhead - 1.0).abs() < 1e-9,
+            "undo keeps the playhead"
+        );
         assert!(!t.session.as_ref().expect("session").borrow().can_undo());
         assert!(t.session.as_ref().expect("session").borrow().can_redo());
 
         click(&ctx, &mut t, screen, redo);
         assert_eq!(t.model.tracks[0].clips.len(), 2);
+        assert!(
+            (t.model.playhead - 1.0).abs() < 1e-9,
+            "redo keeps the playhead"
+        );
         assert!(t.session.as_ref().expect("session").borrow().can_undo());
         assert!(!t.session.as_ref().expect("session").borrow().can_redo());
     }

@@ -1032,6 +1032,51 @@ mod tests {
     }
 
     #[test]
+    fn undo_and_redo_are_persisted_to_the_container() {
+        let (path, clip_id) = fixture();
+        let total = |s: &ProjectSession| -> usize {
+            s.project()
+                .sequence()
+                .map(|seq| seq.tracks.iter().map(|track| track.clips.len()).sum())
+                .unwrap_or_default()
+        };
+
+        // Undo is saved immediately.
+        let mut s = ProjectSession::open(&path).expect("open");
+        s.split_clips(vec![clip_id], Time::secs(2)).expect("split");
+        assert_eq!(total(&s), 3);
+        s.undo().expect("undo");
+        assert_eq!(total(&s), 2);
+        drop(s);
+        let s = ProjectSession::open(&path).expect("reopen after undo");
+        assert_eq!(total(&s), 2, "undo must be persisted");
+        drop(s);
+
+        // Redo is saved immediately too.
+        let mut s = ProjectSession::open(&path).expect("reopen before redo");
+        let audio_clip = s
+            .project()
+            .sequence()
+            .and_then(|seq| {
+                seq.tracks
+                    .iter()
+                    .find(|track| track.kind == CoreTrackKind::Audio)
+            })
+            .and_then(|track| track.clips.iter().next())
+            .map(|clip| clip.id.clone())
+            .expect("audio clip");
+        s.split_clips(vec![audio_clip], Time::secs(2))
+            .expect("split again");
+        s.undo().expect("undo again");
+        s.redo().expect("redo");
+        assert_eq!(total(&s), 3);
+        drop(s);
+        let reopened = ProjectSession::open(&path).expect("reopen after redo");
+        assert_eq!(total(&reopened), 3, "redo must be persisted");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn trim_dry_run_rejects_source_and_fade_violations() {
         let (path, clip_id) = fixture();
         let mut s = ProjectSession::open(&path).expect("open");

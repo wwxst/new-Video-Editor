@@ -18,6 +18,14 @@ This is a focused follow-up to Phase 4D. It does not change split/fade/transitio
 
 ## Verification
 
-- Regression tests were added, but the Rust test suite was not executed in this environment.
-- The branch currently has no reported GitHub status checks or workflow runs.
-- Before merge, run `cargo test -p arc-app` and `cargo clippy -p arc-core -p arc-app --all-targets`.
+Executed 2026-11-30 on Windows, GNU Rust 1.100, pinned FFmpeg 9.1:
+
+```text
+cargo test -p arc-app                              123 passed; 0 failed; 13 ignored
+cargo clippy -p arc-core -p arc-app --all-targets  exit 0
+```
+
+- Toolbar test covers disabled Undo/Redo clicks, split → toolbar Undo → toolbar Redo, and playhead preservation.
+- Keyboard test covers Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z on a clip edit.
+- `undo_and_redo_are_persisted_to_the_container` reopens the container after an undo and after a redo to prove both are saved.
+- No GitHub status checks were queried in this environment.

@@ -11,12 +11,13 @@ pub mod interaction;
 pub mod media;
 pub mod model;
 
-use crate::project_session::ProjectSession;
+use crate::project_session::{ProbePoll, ProjectSession};
 use arc_core::ids::ClipId;
 use arc_core::model::ClipAudio;
 use arc_core::time::{FrameRate, Time};
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 use audio::AudioDrag;
 use draw::{CANVAS_BG, CONTROLS_BG, DIM, TOOLBAR_BG, ToolbarIcon};
 use egui::{Align2, Color32, CornerRadius, FontId, Key, Rect, Sense, Stroke, Ui, Vec2};
@@ -42,6 +43,10 @@ const ZOOM_GAP: f32 = 2.0;
 const TOOLBAR_MARGIN: f32 = 10.0;
 /// Right edge of the left-hand tool group, including the gap after the last tool.
 const TOOLBAR_TOOLS_W: f32 = 212.0;
+
+/// Poll cadence while the demo media probe worker is still running. The worker cannot wake egui
+/// itself, so the timeline schedules a bounded repaint until the channel disconnects.
+pub(crate) const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(33);
 
 fn tb(ui: &mut Ui, x: &mut f32, y: f32, icon: ToolbarIcon, active: bool) -> egui::Response {
     let r = Rect::from_center_size(egui::pos2(*x + 12.0, y), Vec2::new(24.0, 24.0));
@@ -403,11 +408,25 @@ impl Timeline {
 
     /// Drain media-header probes from the demo worker. Probe refresh is cached metadata, so the
     /// view does not need rebuilding; the next validation simply sees the real source duration.
-    fn poll_asset_probes(&mut self) -> bool {
-        let Some(session) = self.session.clone() else {
-            return false;
-        };
-        session.borrow_mut().poll_asset_probes() > 0
+    fn poll_asset_probes(&mut self) -> ProbePoll {
+        self.session.as_ref().map_or(ProbePoll::default(), |session| {
+            session.borrow_mut().poll_asset_probes()
+        })
+    }
+
+    /// Repaint request after one probe poll: freshly installed metadata repaints immediately, a
+    /// live worker keeps a bounded poll, and a finished worker schedules nothing. The two requests
+    /// are independent: a frame can install a probe *and* still have more results to poll.
+    fn request_probe_repaints(ctx: &egui::Context, probes: ProbePoll) {
+        if probes.applied > 0 {
+            // New metadata must take effect without waiting for the next input event.
+            ctx.request_repaint();
+        }
+        if probes.pending {
+            // The worker cannot wake egui itself. Poll at ~30 Hz until the channel disconnects;
+            // once `pending` is false this stops and the timeline returns to on-demand repaint.
+            ctx.request_repaint_after(PROBE_POLL_INTERVAL);
+        }
     }
 
     fn clip_ref(&self, id: &ClipId) -> Option<ClipRef> {
@@ -628,9 +647,8 @@ impl Timeline {
         }
         // Demo media headers are read on a worker thread; install any finished result before input
         // so a trim candidate in this frame sees the real source duration.
-        if self.poll_asset_probes() {
-            ui.ctx().request_repaint();
-        }
+        let probes = self.poll_asset_probes();
+        Timeline::request_probe_repaints(ui.ctx(), probes);
         // Media workers are created on the first painted frame, so a timeline that is never drawn
         // (tests, headless tools) does not start decode threads.
         if self.media.is_none() {
@@ -2506,7 +2524,7 @@ mod tests {
 
     /// One frame of the timeline UI with the given input events.
     fn frame(ctx: &egui::Context, t: &mut Timeline, screen: Rect, events: Vec<egui::Event>) {
-        frame_mod(ctx, t, screen, events, egui::Modifiers::NONE);
+        let _ = frame_mod(ctx, t, screen, events, egui::Modifiers::NONE);
     }
 
     fn frame_mod(
@@ -2515,7 +2533,7 @@ mod tests {
         screen: Rect,
         mut events: Vec<egui::Event>,
         modifiers: egui::Modifiers,
-    ) {
+    ) -> egui::FullOutput {
         events.insert(0, egui::Event::ModifiersChanged(modifiers));
         let input = egui::RawInput {
             screen_rect: Some(screen),
@@ -2524,6 +2542,7 @@ mod tests {
         };
         let mut out = ctx.run_ui(input, |ui| t.ui(ui, screen));
         out.textures_delta.clear();
+        out
     }
 
     #[test]
@@ -4265,6 +4284,228 @@ mod tests {
             }
         }
         assert_eq!((videos, audios), (5, 2));
+    }
+
+    /// One audio clip whose asset has no probe; the synthetic demo probe worker finds no file.
+    fn probeless_audio_timeline() -> Timeline {
+        let mut timeline_model = model::TimelineModel::empty();
+        timeline_model.duration = 2.0;
+        let mut track = model::Track::new("Audio");
+        track.add_clip(model::Clip::new(
+            model::TrackKind::Audio,
+            "tone.wav",
+            0.0,
+            2.0,
+        ));
+        timeline_model.tracks.push(track);
+        Timeline::from_model(timeline_model)
+    }
+
+    fn probe_of(
+        t: &Timeline,
+        asset: &arc_core::ids::AssetId,
+    ) -> Option<arc_core::model::Probe> {
+        t.session
+            .as_ref()
+            .expect("session")
+            .borrow()
+            .project()
+            .assets
+            .get(asset)
+            .and_then(|asset| asset.probe.clone())
+    }
+
+    /// A pending worker must schedule its own next poll; an arriving result must repaint at once;
+    /// a disconnected worker must stop the timer.
+    #[test]
+    fn pending_demo_probes_schedule_polls_and_stop_after_completion() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let mut t = probeless_audio_timeline();
+        // Settle fonts, the synthetic worker and one-shot media failures.
+        for _ in 0..3 {
+            frame(&ctx, &mut t, screen, Vec::new());
+        }
+
+        let asset = t
+            .session
+            .as_ref()
+            .expect("session")
+            .borrow()
+            .project()
+            .assets
+            .keys()
+            .next()
+            .cloned()
+            .expect("asset");
+        let (tx, rx) = std::sync::mpsc::channel();
+        t.session
+            .as_ref()
+            .expect("session")
+            .borrow_mut()
+            .set_probe_receiver(rx);
+        let requested = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Duration>::new()));
+        ctx.set_repaint_observer({
+            let requested = requested.clone();
+            move |info: egui::RequestRepaintInfo| {
+                requested.lock().expect("observer").push(info.delay);
+            }
+        });
+
+        // 1) Pending with no result yet: schedule the next poll, install nothing.
+        requested.lock().expect("observer").clear();
+        let _ = frame_mod(&ctx, &mut t, screen, Vec::new(), egui::Modifiers::NONE);
+        assert!(
+            requested
+                .lock()
+                .expect("observer")
+                .contains(&PROBE_POLL_INTERVAL),
+            "a pending worker must schedule the next poll"
+        );
+        assert!(probe_of(&t, &asset).is_none());
+
+        // 2) A result arrives: install it and request an immediate repaint.
+        requested.lock().expect("observer").clear();
+        tx.send((
+            asset.clone(),
+            arc_core::model::Probe {
+                duration: Time::secs(30),
+                video: None,
+                audio: None,
+            },
+        ))
+        .expect("send probe");
+        let _ = frame_mod(&ctx, &mut t, screen, Vec::new(), egui::Modifiers::NONE);
+        let frame_requests = requested.lock().expect("observer").clone();
+        assert!(
+            frame_requests.contains(&Duration::ZERO),
+            "a received probe must request an immediate repaint: {frame_requests:?}"
+        );
+        assert!(
+            frame_requests.contains(&PROBE_POLL_INTERVAL),
+            "the still-open worker keeps its poll scheduled"
+        );
+        assert!(
+            probe_of(&t, &asset).is_some(),
+            "the probe must be installed into the Engine"
+        );
+
+        // 3) The worker disconnects: no further polls, and a settled idle frame schedules nothing.
+        drop(tx);
+        requested.lock().expect("observer").clear();
+        let _ = frame_mod(&ctx, &mut t, screen, Vec::new(), egui::Modifiers::NONE);
+        assert!(
+            !requested
+                .lock()
+                .expect("observer")
+                .contains(&PROBE_POLL_INTERVAL),
+            "a finished worker must not schedule another poll"
+        );
+        assert!(!t
+            .session
+            .as_ref()
+            .expect("session")
+            .borrow()
+            .asset_probes_pending());
+        requested.lock().expect("observer").clear();
+        let _ = frame_mod(&ctx, &mut t, screen, Vec::new(), egui::Modifiers::NONE);
+        assert!(
+            !requested
+                .lock()
+                .expect("observer")
+                .contains(&PROBE_POLL_INTERVAL),
+            "an idle timeline must return to on-demand repaint"
+        );
+    }
+
+    /// A timeline with no media assets has no probe jobs and must never start the poll timer.
+    #[test]
+    fn timeline_without_demo_probe_jobs_never_schedules_polls() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let mut timeline_model = model::TimelineModel::empty();
+        timeline_model.duration = 2.0;
+        let mut track = model::Track::new("Title");
+        track.core_kind = arc_core::model::TrackKind::Subtitle;
+        track.add_clip(model::Clip::new(model::TrackKind::Text, "title", 0.0, 2.0));
+        timeline_model.tracks.push(track);
+        let mut t = Timeline::from_model(timeline_model);
+        let requested = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Duration>::new()));
+        ctx.set_repaint_observer({
+            let requested = requested.clone();
+            move |info: egui::RequestRepaintInfo| {
+                requested.lock().expect("observer").push(info.delay);
+            }
+        });
+        for _ in 0..3 {
+            requested.lock().expect("observer").clear();
+            let _ = frame_mod(&ctx, &mut t, screen, Vec::new(), egui::Modifiers::NONE);
+            assert!(
+                !requested
+                    .lock()
+                    .expect("observer")
+                    .contains(&PROBE_POLL_INTERVAL),
+                "a job-less demo must not poll"
+            );
+        }
+        assert!(!t
+            .session
+            .as_ref()
+            .expect("session")
+            .borrow()
+            .asset_probes_pending());
+        requested.lock().expect("observer").clear();
+        let _ = frame_mod(&ctx, &mut t, screen, Vec::new(), egui::Modifiers::NONE);
+        assert!(
+            !requested
+                .lock()
+                .expect("observer")
+                .contains(&PROBE_POLL_INTERVAL),
+            "a job-less demo must not restart the poll timer"
+        );
+    }
+
+    /// A worker that exits before delivering anything disconnects the channel; the UI must not
+    /// keep polling an empty, closed channel.
+    #[test]
+    fn disconnected_demo_probe_worker_stops_polling() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let mut t = probeless_audio_timeline();
+        for _ in 0..3 {
+            frame(&ctx, &mut t, screen, Vec::new());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(tx);
+        t.session
+            .as_ref()
+            .expect("session")
+            .borrow_mut()
+            .set_probe_receiver(rx);
+        let requested = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Duration>::new()));
+        ctx.set_repaint_observer({
+            let requested = requested.clone();
+            move |info: egui::RequestRepaintInfo| {
+                requested.lock().expect("observer").push(info.delay);
+            }
+        });
+        for _ in 0..2 {
+            requested.lock().expect("observer").clear();
+            let _ = frame_mod(&ctx, &mut t, screen, Vec::new(), egui::Modifiers::NONE);
+            assert!(
+                !requested
+                    .lock()
+                    .expect("observer")
+                    .contains(&PROBE_POLL_INTERVAL),
+                "a closed channel must not schedule polls"
+            );
+        }
+        assert!(!t
+            .session
+            .as_ref()
+            .expect("session")
+            .borrow()
+            .asset_probes_pending());
     }
 
     #[test]

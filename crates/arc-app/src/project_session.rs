@@ -10,6 +10,7 @@ use arc_core::time::Ratio;
 use arc_core::{Command, Engine, Source, TimeInput};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
 
 #[derive(Debug)]
@@ -36,6 +37,26 @@ pub struct ProjectSession {
     dirty: bool,
     /// Results of the demo media probe worker; `None` once it has finished.
     probe_rx: Option<mpsc::Receiver<(AssetId, Probe)>>,
+    /// Signals the demo probe worker to stop reading headers when the session is dropped.
+    probe_cancel: Option<Arc<AtomicBool>>,
+}
+
+/// One non-blocking drain of the demo media probe worker.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProbePoll {
+    /// Probes installed into the Engine by this drain.
+    pub applied: usize,
+    /// True while the worker is still running and may deliver more results.
+    pub pending: bool,
+}
+
+impl Drop for ProjectSession {
+    fn drop(&mut self) {
+        // The UI is closing: let a running worker stop before opening the next media header.
+        if let Some(cancel) = &self.probe_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 impl ProjectSession {
@@ -50,6 +71,7 @@ impl ProjectSession {
             engine,
             dirty: false,
             probe_rx: None,
+            probe_cancel: None,
         })
     }
 
@@ -59,7 +81,7 @@ impl ProjectSession {
     /// real media headers and [`ProjectSession::poll_asset_probes`] installs them without a
     /// revision, history entry or dirty flag.
     pub fn demo(project: Project, media_root: &Path) -> Result<ProjectSession, String> {
-        let probe_rx = Some(spawn_demo_probe_worker(&project, media_root));
+        let (probe_rx, probe_cancel) = spawn_demo_probe_worker(&project, media_root);
         let engine = Engine::new(project, 0, arc_render::builtin::catalog())
             .map_err(|e| format!("engine: {e}"))?;
         Ok(ProjectSession {
@@ -67,15 +89,16 @@ impl ProjectSession {
             media_root: media_root.to_path_buf(),
             engine,
             dirty: false,
-            probe_rx,
+            probe_rx: Some(probe_rx),
+            probe_cancel: Some(probe_cancel),
         })
     }
 
     /// Apply media-header probes produced by the demo worker. Never blocks; returns the number of
-    /// assets whose probe was installed.
-    pub fn poll_asset_probes(&mut self) -> usize {
+    /// assets whose probe was installed and whether the worker is still pending.
+    pub fn poll_asset_probes(&mut self) -> ProbePoll {
         let Some(rx) = self.probe_rx.take() else {
-            return 0;
+            return ProbePoll::default();
         };
         let mut applied = 0;
         let mut finished = false;
@@ -99,13 +122,22 @@ impl ProjectSession {
         if !finished {
             self.probe_rx = Some(rx);
         }
-        applied
+        ProbePoll {
+            applied,
+            pending: !finished,
+        }
     }
 
     /// True while the demo media probe worker has not finished delivering its results.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn asset_probes_pending(&self) -> bool {
         self.probe_rx.is_some()
+    }
+
+    /// Replace the demo probe worker with a controlled channel (tests only).
+    #[cfg(test)]
+    pub(crate) fn set_probe_receiver(&mut self, rx: mpsc::Receiver<(AssetId, Probe)>) {
+        self.probe_rx = Some(rx);
     }
 
     pub fn project(&self) -> Arc<Project> {
@@ -321,7 +353,7 @@ struct ProbeJob {
 fn spawn_demo_probe_worker(
     project: &Project,
     media_root: &Path,
-) -> mpsc::Receiver<(AssetId, Probe)> {
+) -> (mpsc::Receiver<(AssetId, Probe)>, Arc<AtomicBool>) {
     let jobs: Vec<ProbeJob> = project
         .assets
         .iter()
@@ -333,31 +365,42 @@ fn spawn_demo_probe_worker(
         })
         .collect();
     let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
     if jobs.is_empty() {
         // Nothing to probe (synthetic or fully cached demo): an already disconnected receiver keeps
         // `poll_asset_probes` a single cheap call.
         drop(tx);
-        return rx;
+        return (rx, cancel);
     }
+    let worker_cancel = cancel.clone();
     // A thread may fail to spawn; its closure (and the sender) is then dropped, so the receiver
     // disconnects and `poll_asset_probes` sees an empty finished worker instead of blocking.
     let _ = std::thread::Builder::new()
         .name("arcline-demo-probe".into())
-        .spawn(move || {
-            for job in jobs {
-                if !job.path.is_file() {
-                    continue;
-                }
-                let Some(probe) = probe_media_header(&job.path, job.kind) else {
-                    continue;
-                };
-                if tx.send((job.asset, probe)).is_err() {
-                    // The session is gone; nobody is waiting for the remaining headers.
-                    return;
-                }
-            }
-        });
-    rx
+        .spawn(move || run_probe_jobs(jobs, &worker_cancel, tx));
+    (rx, cancel)
+}
+
+/// Read headers until the job list ends, the session goes away or the worker is cancelled.
+///
+/// A missing file, an unopenable decoder and a rejected probe all simply produce no result; the
+/// channel then disconnects and the UI stops polling. Nothing here can leave the UI pending.
+fn run_probe_jobs(jobs: Vec<ProbeJob>, cancel: &AtomicBool, tx: mpsc::Sender<(AssetId, Probe)>) {
+    for job in jobs {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        if !job.path.is_file() {
+            continue;
+        }
+        let Some(probe) = probe_media_header(&job.path, job.kind) else {
+            continue;
+        };
+        if tx.send((job.asset, probe)).is_err() {
+            // The session is gone; nobody is waiting for the remaining headers.
+            return;
+        }
+    }
 }
 
 /// Read one asset's real duration and stream metadata. No frame is decoded.
@@ -605,6 +648,141 @@ mod tests {
                 clip.id
             );
         }
+    }
+
+    #[test]
+    fn failed_probe_install_finishes_without_keeping_the_session_pending() {
+        let mut timeline_model = crate::timeline::model::TimelineModel::empty();
+        timeline_model.duration = 2.0;
+        let mut track = crate::timeline::model::Track::new("Audio");
+        track.add_clip(crate::timeline::model::Clip::new(
+            crate::timeline::model::TrackKind::Audio,
+            "tone.wav",
+            0.0,
+            2.0,
+        ));
+        timeline_model.tracks.push(track);
+        let (project, _) = timeline_model.to_project();
+        let mut session = ProjectSession::demo(project, Path::new(".")).expect("demo session");
+        let asset = session
+            .project()
+            .assets
+            .keys()
+            .next()
+            .cloned()
+            .expect("asset");
+        let (tx, rx) = std::sync::mpsc::channel();
+        session.set_probe_receiver(rx);
+        let revision = session.engine.revision();
+
+        // A one-second probe cannot cover the two-second clip, so the install is rejected.
+        tx.send((
+            asset.clone(),
+            Probe {
+                duration: Time::new(1, 1).expect("1s"),
+                video: None,
+                audio: None,
+            },
+        ))
+        .expect("send probe");
+        let poll = session.poll_asset_probes();
+        assert_eq!(poll.applied, 0);
+        assert!(poll.pending, "the sender is still open");
+        assert!(
+            session
+                .project()
+                .assets
+                .get(&asset)
+                .and_then(|asset| asset.probe.as_ref())
+                .is_none(),
+            "a rejected probe must not be installed"
+        );
+
+        drop(tx);
+        let poll = session.poll_asset_probes();
+        assert_eq!(poll.applied, 0);
+        assert!(
+            !poll.pending,
+            "a failed install followed by disconnect must not stay pending"
+        );
+        assert_eq!(
+            session.engine.revision(),
+            revision,
+            "probe polls must not change the revision"
+        );
+        assert!(
+            !session.can_undo(),
+            "probe polls must not create history entries"
+        );
+        assert!(!session.dirty(), "probe polls must not mark the session dirty");
+    }
+
+    #[test]
+    fn cancelled_probe_worker_stops_before_reading_media() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let jobs = vec![ProbeJob {
+            asset: AssetId::generate(),
+            path: crate::timeline::model::demo_media("city_street.mp4"),
+            kind: AssetKind::Video,
+        }];
+        run_probe_jobs(jobs, &cancel, tx);
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+            ),
+            "a cancelled worker must exit without decoding"
+        );
+    }
+
+    #[test]
+    fn unreadable_demo_media_finishes_without_results() {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let missing = std::env::temp_dir().join(format!(
+            "arcline-probe-missing-{}.mp4",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing);
+        let (tx, rx) = std::sync::mpsc::channel();
+        run_probe_jobs(
+            vec![ProbeJob {
+                asset: AssetId::generate(),
+                path: missing,
+                kind: AssetKind::Video,
+            }],
+            &cancel,
+            tx,
+        );
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+            ),
+            "a missing file must not leave the worker alive"
+        );
+
+        let invalid =
+            std::env::temp_dir().join(format!("arcline-probe-invalid-{}.mp4", std::process::id()));
+        std::fs::write(&invalid, b"not media").expect("write invalid media");
+        let (tx, rx) = std::sync::mpsc::channel();
+        run_probe_jobs(
+            vec![ProbeJob {
+                asset: AssetId::generate(),
+                path: invalid.clone(),
+                kind: AssetKind::Video,
+            }],
+            &cancel,
+            tx,
+        );
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+            ),
+            "an unopenable decoder must not leave the worker alive"
+        );
+        let _ = std::fs::remove_file(invalid);
     }
 
     #[test]

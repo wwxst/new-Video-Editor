@@ -743,7 +743,7 @@ impl Timeline {
             .add_enabled_ui(can_undo, |ui| tb(ui, &mut x, y, ToolbarIcon::Undo, false))
             .inner;
         if undo_response
-            .on_hover_text(if can_undo { "Undo (Ctrl+Z)" } else { "Nothing to undo" })
+            .on_hover_text(if can_undo { "Undo (Ctrl/Cmd+Z)" } else { "Nothing to undo" })
             .clicked()
         {
             self.undo_history();
@@ -758,7 +758,7 @@ impl Timeline {
             .add_enabled_ui(can_redo, |ui| tb(ui, &mut x, y, ToolbarIcon::Redo, false))
             .inner;
         if redo_response
-            .on_hover_text(if can_redo { "Redo (Ctrl+Shift+Z)" } else { "Nothing to redo" })
+            .on_hover_text(if can_redo { "Redo (Ctrl/Cmd+Shift+Z)" } else { "Nothing to redo" })
             .clicked()
         {
             self.redo_history();

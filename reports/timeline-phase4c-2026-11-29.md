@@ -66,7 +66,8 @@ cargo check -p arc-app      pass, no warnings
 - Engine 的 `TrimClip` 增加规则：**没有 probe 的视频/音频素材不允许向外延长**（`SourceRangeExceeded`，`reason: unknown_media_duration`）；向内裁剪、左裁剪（受 `source_in >= 0` 约束）不受影响。
 - 静态图片与文字没有源时长，明确豁免。
 - 校验顺序保留原语义：先检查轨道锁定，再判断源边界。
-- 演示工程不再使用 `probe: None` 的模拟素材：`ProjectSession::demo` 用真实媒体文件头读取时长（5 个视频 + 2 个录音），演示片段因此拥有真实可延长范围，图片保持无 probe。打开工程仍只读容器中缓存的 probe，不重新探测。
+- 演示工程不再使用 `probe: None` 的模拟素材：`ProjectSession::demo` 在**工作线程**读取真实媒体文件头（5 个视频 + 2 个录音），主线程只创建不含 probe 的 Engine；探针结果由 `poll_asset_probes` 在每帧输入前非阻塞安装，不产生 revision、撤销记录或 dirty。演示片段因此拥有真实可延长范围，图片保持无 probe。打开工程仍只读容器中缓存的 probe，不重新探测。
+- 新增 `Engine::install_asset_probes`：只安装缓存元数据并先做完整工程校验；若 probe 会让已有片段越界则拒绝并保持原状态；过期的重复结果不覆盖已有 probe。
 
 ### 5.3 状态恢复
 
@@ -77,9 +78,10 @@ cargo check -p arc-app      pass, no warnings
 ### 5.4 测试
 
 ```text
-cargo test -p arc-core                                      56 passed; 0 failed
-cargo test -p arc-app                                       107 passed; 0 failed; 11 ignored
+cargo test -p arc-core                                      57 passed; 0 failed
+cargo test -p arc-app                                       107 passed; 0 failed; 12 ignored
 cargo clippy -p arc-core -p arc-app --all-targets           exit 0（既有 warning 策略）
+cargo test -p arc-app timeline_frames_install_demo_media_probes -- --ignored     1 passed
 cargo test -p arc-app trimmed_real_cfr_media -- --ignored   1 passed
 cargo test -p arc-app trimmed_real_vfr_media -- --ignored   1 passed
 ```
@@ -89,4 +91,6 @@ cargo test -p arc-app trimmed_real_vfr_media -- --ignored   1 passed
 - 24 / 25 / 30 / 29.97 / 59.94 fps 下的两帧和一帧左右裁剪（含 `source_in` 同步）；
 - 无 probe 时向外裁剪被拒、向内恢复，图片/文字仍可延长；
 - 指针离开/重新进入、外部释放、`Esc`、`Ctrl+Z` 取消；
+- 演示 probe 由工作线程返回（构造返回时仍 pending），安装后 revision/撤销/dirty 不变；Engine 元数据刷新的越界拒绝与重复结果保护；
+- 实际绘制时间线时由 `ui` 每帧安装工作线程结果，演示工程 5 个视频 + 2 个录音的 probe 全部就位；
 - 真实 CFR 素材（五种帧率）与真实 VFR 素材：左裁剪后逐帧断言缩略图采样时间、`source_in`、`viewer/export plan`（`plan_frame`）一致，并将计划帧实际编码为 FFV1 后再解码，确认导出帧与裁剪后的源帧一致。

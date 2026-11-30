@@ -273,6 +273,61 @@ fn outward_trim_requires_a_known_media_duration() {
     .expect("title extension");
 }
 
+/// Async media probing is cached metadata: installing a probe must not create a revision, journal
+/// entry or undo step, and a probe that would make an existing clip illegal must be rejected.
+#[test]
+fn install_asset_probes_is_metadata_only_and_validated() {
+    let mut e = engine_with_media();
+    let asset = arc_core::ids::AssetId::parse("as_u").expect("asset id");
+    e.apply(req(vec![Command::AssetImport {
+        id: Some(asset.clone()),
+        path: "unknown.mov".into(),
+        kind: arc_core::model::AssetKind::Video,
+        probe: None,
+        status: Default::default(),
+    }]))
+    .expect("unprobed asset");
+    e.apply(req(cmds(json!([
+        {"op":"timeline.add_clip","id":"cl_u","track":"tr_v1","asset":"as_u","start":{"num":0,"den":1},"duration":{"num":4,"den":1}}
+    ]))))
+    .expect("clip");
+
+    let revision = e.revision();
+    let confirmed = e.confirmed_revision();
+    let before = e.snapshot().canonical_hash();
+    let error = e
+        .install_asset_probes([(asset.clone(), video_probe(2))])
+        .expect_err("a two-second probe cannot cover a four-second clip");
+    assert_eq!(error.kind, ErrorKind::SourceRangeExceeded);
+    assert_eq!(
+        e.snapshot().canonical_hash(),
+        before,
+        "a rejected probe must leave the project unchanged"
+    );
+    assert_eq!(e.revision(), revision);
+
+    assert!(
+        e.install_asset_probes([(asset.clone(), video_probe(10))])
+            .expect("install"),
+        "a fitting probe is installed"
+    );
+    assert_eq!(e.revision(), revision, "metadata refresh is not a revision");
+    assert_eq!(e.confirmed_revision(), confirmed);
+    let probe = e
+        .snapshot()
+        .assets
+        .get(&asset)
+        .and_then(|asset| asset.probe.clone())
+        .expect("probe");
+    assert_eq!(probe.duration, Time::secs(10));
+
+    assert!(
+        !e.install_asset_probes([(asset, video_probe(20))])
+            .expect("duplicate"),
+        "a late duplicate must not overwrite the cached probe"
+    );
+}
+
 #[test]
 fn effects_validate_against_manifest() {
     let mut e = engine_with_media();

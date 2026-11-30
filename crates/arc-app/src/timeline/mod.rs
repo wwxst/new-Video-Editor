@@ -401,6 +401,15 @@ impl Timeline {
         self.save()
     }
 
+    /// Drain media-header probes from the demo worker. Probe refresh is cached metadata, so the
+    /// view does not need rebuilding; the next validation simply sees the real source duration.
+    fn poll_asset_probes(&mut self) -> bool {
+        let Some(session) = self.session.clone() else {
+            return false;
+        };
+        session.borrow_mut().poll_asset_probes() > 0
+    }
+
     fn clip_ref(&self, id: &ClipId) -> Option<ClipRef> {
         self.model.tracks.iter().enumerate().find_map(|(track, t)| {
             t.clips
@@ -616,6 +625,11 @@ impl Timeline {
         let l = layout(rect);
         if l.toolbar.width() < 40.0 || l.canvas.height() < 20.0 {
             return;
+        }
+        // Demo media headers are read on a worker thread; install any finished result before input
+        // so a trim candidate in this frame sees the real source duration.
+        if self.poll_asset_probes() {
+            ui.ctx().request_repaint();
         }
         // Media workers are created on the first painted frame, so a timeline that is never drawn
         // (tests, headless tools) does not start decode threads.
@@ -3072,6 +3086,27 @@ mod tests {
         }
     }
 
+    /// Wait for the demo media probe worker and install its results.
+    fn settle_demo_probes(t: &mut Timeline) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let pending = {
+                let session = t.session.as_ref().expect("session").clone();
+                let mut session = session.borrow_mut();
+                session.poll_asset_probes();
+                session.asset_probes_pending()
+            };
+            if !pending {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the demo media probe worker did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     fn audio_controls_at(
         t: &Timeline,
         screen: Rect,
@@ -3913,6 +3948,7 @@ mod tests {
             let mut t = Timeline::from_model(timeline_model);
             // A higher zoom keeps a five-frame drag above egui's drag threshold at 59.94 fps.
             t.zoom = 240.0;
+            settle_demo_probes(&mut t);
             let id = cid(&t, 0, 0);
             t.selection.select_only(id.clone());
             frame(&ctx, &mut t, screen, Vec::new());
@@ -4080,6 +4116,7 @@ mod tests {
 
         let mut t = Timeline::from_model(timeline_model);
         t.zoom = 240.0;
+        settle_demo_probes(&mut t);
         let id = cid(&t, 0, 0);
         t.selection.select_only(id.clone());
         frame(&ctx, &mut t, screen, Vec::new());
@@ -4176,6 +4213,58 @@ mod tests {
         drop(exported);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&output);
+    }
+
+    /// The demo session returns before any media header is read; the first painted frames install
+    /// the worker's results. This is the UI-level check of the asynchronous probe path.
+    #[test]
+    #[ignore = "needs the pinned FFmpeg DLLs and assets/demo (run with --ignored)"]
+    fn timeline_frames_install_demo_media_probes() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let mut t = Timeline::from_model(model::TimelineModel::mock());
+        assert!(
+            t.session
+                .as_ref()
+                .expect("session")
+                .borrow()
+                .asset_probes_pending(),
+            "the demo session must return before reading media headers"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            frame(&ctx, &mut t, screen, Vec::new());
+            let pending = t
+                .session
+                .as_ref()
+                .expect("session")
+                .borrow()
+                .asset_probes_pending();
+            if !pending {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the painted timeline never installed the demo probe results"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let project = t.session.as_ref().expect("session").borrow().project();
+        let (mut videos, mut audios) = (0, 0);
+        for asset in project.assets.values() {
+            match asset.kind {
+                arc_core::model::AssetKind::Video => {
+                    assert!(asset.probe.as_ref().is_some_and(|probe| probe.video.is_some()));
+                    videos += 1;
+                }
+                arc_core::model::AssetKind::Audio => {
+                    assert!(asset.probe.as_ref().is_some_and(|probe| probe.audio.is_some()));
+                    audios += 1;
+                }
+                arc_core::model::AssetKind::Image => assert!(asset.probe.is_none()),
+            }
+        }
+        assert_eq!((videos, audios), (5, 2));
     }
 
     #[test]

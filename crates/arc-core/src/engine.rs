@@ -6,8 +6,8 @@
 use crate::command::{Command, apply_command, inverse_of, validate_project};
 use crate::effects::EffectCatalog;
 use crate::error::{CmdResult, CommandError, ErrorKind};
-use crate::ids::{ClipId, TrackId};
-use crate::model::Project;
+use crate::ids::{AssetId, ClipId, TrackId};
+use crate::model::{Probe, Project};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -164,6 +164,44 @@ impl Engine {
     }
     pub fn can_redo(&self) -> bool {
         !self.state.redo.is_empty()
+    }
+
+    /// Install cached asset metadata that an importer/prober produced asynchronously.
+    ///
+    /// `asset.probe` is derived, cached data (docs/02 §3.1, docs/04 §1.2), not a user edit, so
+    /// installing it must not create a revision, a journal entry or an undo step: this
+    /// deliberately bypasses [`Engine::apply`]. The resulting project is validated first; a probe
+    /// that would make an existing clip's source range illegal is rejected and the state is left
+    /// unchanged, so the asset simply stays "duration unknown". Only assets without a probe are
+    /// filled in (a cached value is authoritative). Returns whether the snapshot changed;
+    /// `Ok(false)` also means the asset is unknown or already carries a probe.
+    ///
+    /// The install targets the current snapshot only. An unacknowledged revision that is rolled
+    /// back after an install loses the probe with it, which is harmless for derived metadata: the
+    /// media can be probed again, and no document edit depends on the cached value.
+    pub fn install_asset_probes(
+        &mut self,
+        probes: impl IntoIterator<Item = (AssetId, Probe)>,
+    ) -> CmdResult<bool> {
+        let mut work = (*self.state.current).clone();
+        let mut changed = false;
+        for (asset_id, probe) in probes {
+            let Some(asset) = work.assets.get_mut(&asset_id) else {
+                continue;
+            };
+            // The cached probe is authoritative once present; a late duplicate must not rewrite it.
+            if asset.probe.is_some() {
+                continue;
+            }
+            asset.probe = Some(probe);
+            changed = true;
+        }
+        if !changed {
+            return Ok(false);
+        }
+        validate_project(&work, self.catalog.as_ref())?;
+        self.state.current = Arc::new(work);
+        Ok(true)
     }
 
     pub fn set_control(&mut self, c: Control) {

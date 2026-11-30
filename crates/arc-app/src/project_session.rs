@@ -4,12 +4,13 @@
 //! every accepted command and after every undo/redo.
 
 use arc_core::engine::{ApplyRequest, Committed};
-use arc_core::ids::{ClipId, TrackId};
+use arc_core::ids::{AssetId, ClipId, TrackId};
 use arc_core::model::{AssetKind, AudioInfo, ClipAudio, Probe, Project, VideoInfo};
 use arc_core::time::Ratio;
 use arc_core::{Command, Engine, Source, TimeInput};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::{self, TryRecvError};
 
 #[derive(Debug)]
 pub enum SessionError {
@@ -33,6 +34,8 @@ pub struct ProjectSession {
     media_root: PathBuf,
     engine: Engine,
     dirty: bool,
+    /// Results of the demo media probe worker; `None` once it has finished.
+    probe_rx: Option<mpsc::Receiver<(AssetId, Probe)>>,
 }
 
 impl ProjectSession {
@@ -46,12 +49,17 @@ impl ProjectSession {
             media_root: path.parent().unwrap_or(Path::new(".")).to_path_buf(),
             engine,
             dirty: false,
+            probe_rx: None,
         })
     }
 
     /// In-memory demo session: real Project + Engine, no file until the user opens one.
-    pub fn demo(mut project: Project, media_root: &Path) -> Result<ProjectSession, String> {
-        fill_demo_probes(&mut project, media_root);
+    ///
+    /// The engine starts from the project as-is (fast, no media I/O); a worker thread reads the
+    /// real media headers and [`ProjectSession::poll_asset_probes`] installs them without a
+    /// revision, history entry or dirty flag.
+    pub fn demo(project: Project, media_root: &Path) -> Result<ProjectSession, String> {
+        let probe_rx = Some(spawn_demo_probe_worker(&project, media_root));
         let engine = Engine::new(project, 0, arc_render::builtin::catalog())
             .map_err(|e| format!("engine: {e}"))?;
         Ok(ProjectSession {
@@ -59,7 +67,45 @@ impl ProjectSession {
             media_root: media_root.to_path_buf(),
             engine,
             dirty: false,
+            probe_rx,
         })
+    }
+
+    /// Apply media-header probes produced by the demo worker. Never blocks; returns the number of
+    /// assets whose probe was installed.
+    pub fn poll_asset_probes(&mut self) -> usize {
+        let Some(rx) = self.probe_rx.take() else {
+            return 0;
+        };
+        let mut applied = 0;
+        let mut finished = false;
+        loop {
+            match rx.try_recv() {
+                Ok((asset, probe)) => {
+                    // A probe is derived metadata; the Engine validates it first and installs it
+                    // without touching the revision or undo stacks. A probe that would make an
+                    // existing clip illegal is discarded and the asset stays "duration unknown".
+                    if let Ok(true) = self.engine.install_asset_probes([(asset, probe)]) {
+                        applied += 1;
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    finished = true;
+                    break;
+                }
+            }
+        }
+        if !finished {
+            self.probe_rx = Some(rx);
+        }
+        applied
+    }
+
+    /// True while the demo media probe worker has not finished delivering its results.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn asset_probes_pending(&self) -> bool {
+        self.probe_rx.is_some()
     }
 
     pub fn project(&self) -> Arc<Project> {
@@ -258,66 +304,96 @@ impl ProjectSession {
     }
 }
 
-/// Demo projects have no container to cache `asset.probe` in, so read the real media headers once.
+/// One media header to read for the demo project.
+struct ProbeJob {
+    asset: AssetId,
+    path: PathBuf,
+    kind: AssetKind,
+}
+
+/// Read real media headers for the demo project on a worker thread.
 ///
 /// The Engine bounds a clip's source range against `asset.probe.duration`; a missing probe means an
 /// unknown duration, and outward trims are refused rather than treating the media as infinite.
-/// Reading the header keeps the demo's clips on real media facts (the same files the timeline
-/// decodes); synthetic names with no file stay unknown on purpose.
-fn fill_demo_probes(project: &mut Project, media_root: &Path) {
-    let ids: Vec<_> = project.assets.iter().map(|(id, _)| id.clone()).collect();
-    for id in ids {
-        let Some(asset) = project.assets.get(&id) else {
-            continue;
-        };
-        // Stills have no source duration and their clips are exempt from the source bound.
-        if asset.probe.is_some() || asset.kind == AssetKind::Image {
-            continue;
-        }
-        let path = resolve_media_path(media_root, &asset.path);
-        if !path.is_file() {
-            continue;
-        }
-        let probe = match asset.kind {
-            AssetKind::Video => arc_media::VideoDecoder::open(&path)
-                .ok()
-                .and_then(|decoder| {
-                    let info = decoder.info();
-                    info.duration.map(|duration| Probe {
-                        duration,
-                        video: Some(VideoInfo {
-                            width: info.width,
-                            height: info.height,
-                            frame_rate: info.frame_rate.unwrap_or(Ratio::ONE),
-                            vfr: info.vfr,
-                            codec: info.codec.clone(),
-                            pix_fmt: info.format.clone(),
-                            rotation: 0,
-                        }),
-                        audio: None,
-                    })
-                }),
-            AssetKind::Audio => arc_media::AudioDecoder::open(&path, 48_000)
-                .ok()
-                .and_then(|decoder| {
-                    let info = decoder.info();
-                    info.duration.map(|duration| Probe {
-                        duration,
-                        video: None,
-                        audio: Some(AudioInfo {
-                            sample_rate: info.sample_rate.max(1),
-                            channels: info.channels.max(1),
-                            codec: info.codec.clone(),
-                        }),
-                    })
-                }),
-            AssetKind::Image => None,
-        };
-        if let Some(probe) = probe {
-            if let Some(asset) = project.assets.get_mut(&id) {
-                asset.probe = Some(probe);
+/// Reading a header opens a decoder, which must not happen on the UI thread that builds the demo
+/// session, so the worker reports `(AssetId, Probe)` results through a channel. Synthetic names
+/// (and offline media) produce no result and stay unknown on purpose; stills are exempt.
+fn spawn_demo_probe_worker(
+    project: &Project,
+    media_root: &Path,
+) -> mpsc::Receiver<(AssetId, Probe)> {
+    let jobs: Vec<ProbeJob> = project
+        .assets
+        .iter()
+        .filter(|(_, asset)| asset.probe.is_none() && asset.kind != AssetKind::Image)
+        .map(|(asset, media)| ProbeJob {
+            asset: asset.clone(),
+            path: resolve_media_path(media_root, &media.path),
+            kind: media.kind,
+        })
+        .collect();
+    let (tx, rx) = mpsc::channel();
+    if jobs.is_empty() {
+        // Nothing to probe (synthetic or fully cached demo): an already disconnected receiver keeps
+        // `poll_asset_probes` a single cheap call.
+        drop(tx);
+        return rx;
+    }
+    // A thread may fail to spawn; its closure (and the sender) is then dropped, so the receiver
+    // disconnects and `poll_asset_probes` sees an empty finished worker instead of blocking.
+    let _ = std::thread::Builder::new()
+        .name("arcline-demo-probe".into())
+        .spawn(move || {
+            for job in jobs {
+                if !job.path.is_file() {
+                    continue;
+                }
+                let Some(probe) = probe_media_header(&job.path, job.kind) else {
+                    continue;
+                };
+                if tx.send((job.asset, probe)).is_err() {
+                    // The session is gone; nobody is waiting for the remaining headers.
+                    return;
+                }
             }
-        }
+        });
+    rx
+}
+
+/// Read one asset's real duration and stream metadata. No frame is decoded.
+fn probe_media_header(path: &Path, kind: AssetKind) -> Option<Probe> {
+    match kind {
+        AssetKind::Video => arc_media::VideoDecoder::open(path).ok().and_then(|decoder| {
+            let info = decoder.info();
+            info.duration.map(|duration| Probe {
+                duration,
+                video: Some(VideoInfo {
+                    width: info.width,
+                    height: info.height,
+                    frame_rate: info.frame_rate.unwrap_or(Ratio::ONE),
+                    vfr: info.vfr,
+                    codec: info.codec.clone(),
+                    pix_fmt: info.format.clone(),
+                    rotation: 0,
+                }),
+                audio: None,
+            })
+        }),
+        AssetKind::Audio => arc_media::AudioDecoder::open(path, 48_000)
+            .ok()
+            .and_then(|decoder| {
+                let info = decoder.info();
+                info.duration.map(|duration| Probe {
+                    duration,
+                    video: None,
+                    audio: Some(AudioInfo {
+                        sample_rate: info.sample_rate.max(1),
+                        channels: info.channels.max(1),
+                        codec: info.codec.clone(),
+                    }),
+                })
+            }),
+        AssetKind::Image => None,
     }
 }
 
@@ -447,10 +523,38 @@ mod tests {
     }
 
     #[test]
-    fn demo_session_reads_real_media_durations_into_probes() {
+    fn demo_session_reads_media_headers_on_a_worker_without_history() {
         let model = crate::timeline::model::TimelineModel::mock();
         let (project, _) = model.to_project();
-        let session = ProjectSession::demo(project, Path::new(".")).expect("demo session");
+        let mut session = ProjectSession::demo(project, Path::new(".")).expect("demo session");
+        let revision = session.engine.revision();
+        assert!(
+            session.asset_probes_pending(),
+            "the demo must not read media headers on the constructing thread"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while session.asset_probes_pending() {
+            session.poll_asset_probes();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the demo probe worker did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(
+            session.engine.revision(),
+            revision,
+            "probes are cached metadata, not a revision"
+        );
+        assert!(
+            !session.can_undo(),
+            "installing a probe must not create an undo entry"
+        );
+        assert!(
+            !session.dirty(),
+            "installing a probe must not mark the demo dirty"
+        );
+
         let p = session.project();
         let (mut videos, mut audios) = (0, 0);
         for (id, asset) in p.assets.iter() {

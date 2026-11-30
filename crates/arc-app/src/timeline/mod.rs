@@ -446,10 +446,6 @@ impl Timeline {
             .and_then(|clip| clip.id.clone())
     }
 
-    fn sync_audio_from_project(&mut self) {
-        self.refresh_from_project();
-    }
-
     /// Rebuild the complete view from the current Engine snapshot, preserving view state and
     /// selection by stable `ClipId` rather than by array position.
     fn refresh_from_project(&mut self) {
@@ -739,14 +735,35 @@ impl Timeline {
         {
             self.select_mode = !self.select_mode;
         }
-        if tb(ui, &mut x, y, ToolbarIcon::Undo, false)
-            .on_hover_text("Undo (mock)")
+        let can_undo = self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.borrow().can_undo());
+        let undo_response = ui
+            .add_enabled_ui(can_undo, |ui| tb(ui, &mut x, y, ToolbarIcon::Undo, false))
+            .inner;
+        if undo_response
+            .on_hover_text(if can_undo { "Undo (Ctrl+Z)" } else { "Nothing to undo" })
             .clicked()
-        {}
-        if tb(ui, &mut x, y, ToolbarIcon::Redo, false)
-            .on_hover_text("Redo (mock)")
+        {
+            self.undo_history();
+            ui.ctx().request_repaint();
+        }
+
+        let can_redo = self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.borrow().can_redo());
+        let redo_response = ui
+            .add_enabled_ui(can_redo, |ui| tb(ui, &mut x, y, ToolbarIcon::Redo, false))
+            .inner;
+        if redo_response
+            .on_hover_text(if can_redo { "Redo (Ctrl+Shift+Z)" } else { "Nothing to redo" })
             .clicked()
-        {}
+        {
+            self.redo_history();
+            ui.ctx().request_repaint();
+        }
         x += 6.0;
         if tb(ui, &mut x, y, ToolbarIcon::Split, false)
             .on_hover_text("Split selected clips at the playhead")
@@ -1173,7 +1190,7 @@ impl Timeline {
             } else {
                 self.project_error = None;
             }
-            self.sync_audio_from_project();
+            self.refresh_from_project();
             return;
         }
         self.restore_audio(drag);
@@ -1190,28 +1207,62 @@ impl Timeline {
         }
     }
 
-    fn undo_audio(&mut self) {
-        if let Some(session) = self.session.clone() {
-            if let Err(error) = session.borrow_mut().undo() {
-                self.project_error = Some(error.to_string());
-            } else {
-                self.project_error = None;
-            }
-            self.sync_audio_from_project();
-            return;
+    /// Cancel transient previews before changing the project history. A preview must never be
+    /// committed against a snapshot that has just been undone or redone.
+    fn cancel_active_gestures(&mut self) -> bool {
+        let mut cancelled = false;
+        if self.move_drag.take().is_some() {
+            cancelled = true;
         }
+        if let Some(drag) = self.trim_drag.take() {
+            self.restore_trim(&drag);
+            cancelled = true;
+        }
+        if let Some(drag) = self.audio_drag.take() {
+            self.restore_audio(drag);
+            cancelled = true;
+        }
+        if let Some(marquee) = self.marquee.take() {
+            self.selection = marquee.before;
+            cancelled = true;
+        }
+        cancelled
     }
 
-    fn redo_audio(&mut self) {
-        if let Some(session) = self.session.clone() {
-            if let Err(error) = session.borrow_mut().redo() {
-                self.project_error = Some(error.to_string());
-            } else {
-                self.project_error = None;
-            }
-            self.sync_audio_from_project();
+    fn undo_history(&mut self) {
+        if self.cancel_active_gestures() {
             return;
         }
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        if !session.borrow().can_undo() {
+            return;
+        }
+        if let Err(error) = session.borrow_mut().undo() {
+            self.project_error = Some(error.to_string());
+        } else {
+            self.project_error = None;
+        }
+        self.refresh_from_project();
+    }
+
+    fn redo_history(&mut self) {
+        if self.cancel_active_gestures() {
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        if !session.borrow().can_redo() {
+            return;
+        }
+        if let Err(error) = session.borrow_mut().redo() {
+            self.project_error = Some(error.to_string());
+        } else {
+            self.project_error = None;
+        }
+        self.refresh_from_project();
     }
 
     fn begin_trim_drag(&mut self, hit: ClipHit, start: egui::Pos2) {
@@ -1672,39 +1723,24 @@ impl Timeline {
         let modifiers = ui.input(|i| i.modifiers);
         let additive = modifiers.shift || modifiers.ctrl || modifiers.command;
 
-        // Escape cancels an audio gesture or marquee and restores the pre-drag state.
+        // Escape cancels any in-progress preview; with no gesture it clears the selection.
         if ui.input(|i| i.key_pressed(Key::Escape)) {
-            if self.move_drag.take().is_some() {
-                // The project and the view were never mutated during a move preview.
-            } else if let Some(d) = self.trim_drag.take() {
-                self.restore_trim(&d);
-            } else if let Some(d) = self.audio_drag.take() {
-                self.restore_audio(d);
-            } else if let Some(m) = self.marquee.take() {
-                self.selection = m.before;
-            } else {
+            if !self.cancel_active_gestures() {
                 self.selection.clear();
             }
             ui.ctx().request_repaint();
         }
 
-        // Audio undo/redo is local to this timeline prototype; project-level history remains the
-        // engine's job once the editor is wired to a live project.
+        // Keyboard shortcuts and toolbar buttons share the same project-wide Engine history.
         if modifiers.command || modifiers.ctrl {
             let undo_key = ui.input(|i| i.key_pressed(Key::Z)) && !modifiers.shift;
             let redo_key = (ui.input(|i| i.key_pressed(Key::Z)) && modifiers.shift)
                 || ui.input(|i| i.key_pressed(Key::Y));
-            if (undo_key || redo_key) && (self.move_drag.is_some() || self.trim_drag.is_some()) {
-                // Never undo/redo underneath a live drag preview.
-                self.move_drag = None;
-                if let Some(trim) = self.trim_drag.take() {
-                    self.restore_trim(&trim);
-                }
-            } else if undo_key {
-                self.undo_audio();
+            if undo_key {
+                self.undo_history();
                 ui.ctx().request_repaint();
             } else if redo_key {
-                self.redo_audio();
+                self.redo_history();
                 ui.ctx().request_repaint();
             }
         }
@@ -5019,6 +5055,63 @@ mod tests {
             1,
             "the Delete toolbar button removes the selected clip"
         );
+    }
+
+    #[test]
+    fn toolbar_undo_redo_buttons_follow_engine_history() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let mut t = edit_timeline();
+        let toolbar = layout(screen).toolbar;
+        let y = toolbar.center().y;
+        let undo = egui::pos2(toolbar.left() + 46.0, y);
+        let redo = egui::pos2(toolbar.left() + 72.0, y);
+
+        // No history: Undo is disabled and the click is ignored.
+        click(&ctx, &mut t, screen, undo);
+        assert_eq!(t.model.tracks[0].clips.len(), 1);
+        assert!(!t.session.as_ref().expect("session").borrow().can_undo());
+
+        let original = cid(&t, 0, 0);
+        t.model.playhead = 1.0;
+        t.selection.select_only(original.clone());
+        click(
+            &ctx,
+            &mut t,
+            screen,
+            egui::pos2(toolbar.left() + 104.0, y),
+        );
+        assert_eq!(t.model.tracks[0].clips.len(), 2);
+        assert!(t.session.as_ref().expect("session").borrow().can_undo());
+        assert!(!t.session.as_ref().expect("session").borrow().can_redo());
+
+        click(&ctx, &mut t, screen, undo);
+        assert_eq!(t.model.tracks[0].clips.len(), 1);
+        assert_eq!(t.selection.primary(), Some(&original));
+        assert!(!t.session.as_ref().expect("session").borrow().can_undo());
+        assert!(t.session.as_ref().expect("session").borrow().can_redo());
+
+        click(&ctx, &mut t, screen, redo);
+        assert_eq!(t.model.tracks[0].clips.len(), 2);
+        assert!(t.session.as_ref().expect("session").borrow().can_undo());
+        assert!(!t.session.as_ref().expect("session").borrow().can_redo());
+    }
+
+    #[test]
+    fn keyboard_undo_redo_apply_to_clip_edits() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let mut t = edit_timeline();
+        let original = cid(&t, 0, 0);
+        t.model.playhead = 1.0;
+        t.selection.select_only(original);
+        t.split_selection();
+        assert_eq!(t.model.tracks[0].clips.len(), 2);
+
+        ctrl_z(&ctx, &mut t, screen, false);
+        assert_eq!(t.model.tracks[0].clips.len(), 1);
+        ctrl_z(&ctx, &mut t, screen, true);
+        assert_eq!(t.model.tracks[0].clips.len(), 2);
     }
 
     #[test]

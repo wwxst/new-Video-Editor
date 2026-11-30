@@ -247,6 +247,56 @@ impl ProjectSession {
         Ok(committed)
     }
 
+    /// One atomic batch split at `at`; the Engine generates the new `ClipId`/`EffectId`s.
+    pub fn split_clips(
+        &mut self,
+        clips: Vec<ClipId>,
+        at: arc_core::Time,
+    ) -> Result<Committed, SessionError> {
+        let commands = clips
+            .into_iter()
+            .map(|clip| Command::SplitClip {
+                clip,
+                at: TimeInput::Exact(at),
+                new_id: None,
+                new_effect_ids: None,
+            })
+            .collect();
+        self.commit_commands(commands, "split")
+    }
+
+    /// One atomic batch delete with `Ripple::None`: later clips keep their positions.
+    pub fn remove_clips(&mut self, clips: Vec<ClipId>) -> Result<Committed, SessionError> {
+        let commands = clips
+            .into_iter()
+            .map(|clip| Command::RemoveClip {
+                clip,
+                ripple: arc_core::Ripple::None,
+            })
+            .collect();
+        self.commit_commands(commands, "delete")
+    }
+
+    /// Apply one command batch, confirm it and save. A rejected batch leaves the Engine untouched.
+    fn commit_commands(
+        &mut self,
+        commands: Vec<Command>,
+        what: &str,
+    ) -> Result<Committed, SessionError> {
+        let committed = self
+            .engine
+            .apply(ApplyRequest {
+                commands,
+                source: Some(Source::Human),
+                ..Default::default()
+            })
+            .map_err(|e| SessionError::Command(format!("{what}: {e}")))?;
+        self.engine.confirm(committed.result.revision);
+        self.dirty = true;
+        self.save().map_err(SessionError::Save)?;
+        Ok(committed)
+    }
+
     pub fn check_trim(
         &mut self,
         clip: ClipId,
@@ -913,6 +963,68 @@ mod tests {
         drop(s);
         let reopened = ProjectSession::open(&path).expect("reopen");
         assert_eq!(duration(&reopened), Some(Time::new(3, 1).unwrap()));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn split_and_delete_survive_save_reopen_and_undo_redo() {
+        let (path, clip_id) = fixture();
+        let mut s = ProjectSession::open(&path).expect("open");
+        let clips = |s: &ProjectSession| -> Vec<(ClipId, Time, Time, Time)> {
+            s.project()
+                .sequence()
+                .map(|seq| {
+                    seq.tracks
+                        .iter()
+                        .flat_map(|track| track.clips.iter())
+                        .map(|c| (c.id.clone(), c.start, c.duration, c.source_in))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        s.split_clips(vec![clip_id.clone()], Time::secs(2))
+            .expect("split");
+        let total_after_split = clips(&s).len();
+        assert_eq!(total_after_split, 3, "fixture has two clips, split adds one");
+        let split = clips(&s);
+        let left = split
+            .iter()
+            .find(|(id, ..)| id == &clip_id)
+            .expect("left part");
+        assert_eq!(left.2, Time::secs(2));
+        let right = split
+            .iter()
+            .find(|(id, start, ..)| id != &clip_id && *start == Time::secs(2))
+            .expect("right part")
+            .clone();
+        assert_eq!(right.1, Time::secs(2));
+        assert_eq!(right.2, Time::secs(2));
+        assert_eq!(right.3, Time::secs(2), "source_in advances by the left duration");
+
+        s.undo().expect("undo split");
+        assert_eq!(clips(&s).len(), 2);
+        s.redo().expect("redo split");
+        assert_eq!(clips(&s).len(), 3);
+
+        let assets = s.project().assets.len();
+        s.remove_clips(vec![right.0.clone()]).expect("delete");
+        assert_eq!(clips(&s).len(), 2);
+        assert_eq!(
+            s.project().assets.len(),
+            assets,
+            "deleting a clip never deletes its media asset"
+        );
+        s.undo().expect("undo delete");
+        assert_eq!(clips(&s).len(), 3);
+        s.redo().expect("redo delete");
+        assert_eq!(clips(&s).len(), 2);
+
+        drop(s);
+        let reopened = ProjectSession::open(&path).expect("reopen");
+        assert_eq!(clips(&reopened).len(), 2);
+        assert!(clips(&reopened).iter().any(|(id, ..)| id == &clip_id));
+        assert_eq!(reopened.project().assets.len(), assets);
         let _ = std::fs::remove_file(path);
     }
 

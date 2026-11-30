@@ -935,6 +935,18 @@ pub fn apply_command(
                 .zip(fx_ids)
                 .map(|(e, id)| EffectInstance { id, ..e.clone() })
                 .collect();
+            // Keyframe times are clip-local. The right part starts `left_dur` later in the source
+            // clip, so shift its curves back by that amount; negative keyframe times are the
+            // documented pre-roll form and keep the curve identical across the cut.
+            for effect in right.effects.iter_mut() {
+                for param in effect.params.values_mut() {
+                    if let Param::Curve { curve } = param {
+                        for keyframe in curve.iter_mut() {
+                            keyframe.t = keyframe.t.checked_sub(left_dur)?;
+                        }
+                    }
+                }
+            }
             right.audio.fade_in = Time::ZERO;
             c.duration = left_dur;
             c.audio.fade_out = Time::ZERO;

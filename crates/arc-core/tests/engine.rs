@@ -328,6 +328,196 @@ fn install_asset_probes_is_metadata_only_and_validated() {
     );
 }
 
+/// Phase 4D: splitting must preserve source/speed/audio metadata, rebase keyframes onto the new
+/// clip start, keep fade ownership on the correct side and move an outgoing transition.
+#[test]
+fn split_preserves_media_audio_keyframes_and_transitions() {
+    let mut e = engine_with_media();
+    e.apply(req(cmds(json!([
+        {"op":"timeline.add_clip","id":"cl_prev","track":"tr_v1","asset":"as_a","start":{"num":0,"den":1},"duration":{"num":5,"den":1},"source_in":{"num":10,"den":1}},
+        {"op":"timeline.add_clip","id":"cl_mid","track":"tr_v1","asset":"as_a","start":{"num":5,"den":1},"duration":{"num":10,"den":1},"source_in":{"num":2,"den":1},"speed":{"num":2,"den":1}},
+        {"op":"timeline.add_clip","id":"cl_next","track":"tr_v1","asset":"as_a","start":{"num":15,"den":1},"duration":{"num":5,"den":1},"source_in":{"num":30,"den":1}}
+    ]))))
+    .expect("clips");
+    e.apply(req(cmds(json!([
+        {"op":"timeline.add_transition","id":"tx_in","a":"cl_prev","b":"cl_mid","duration":{"num":1,"den":1}},
+        {"op":"timeline.add_transition","id":"tx_out","a":"cl_mid","b":"cl_next","duration":{"num":1,"den":1}}
+    ]))))
+    .expect("transitions");
+    e.apply(req(cmds(json!([
+        {"op":"audio.set_gain","clip":"cl_mid","gain_db":-6.0},
+        {"op":"audio.set_pan","clip":"cl_mid","pan":0.25},
+        {"op":"audio.set_fades","clip":"cl_mid","fade_in":{"num":2,"den":1},"fade_out":{"num":2,"den":1}},
+        {"op":"effect.add","id":"fx_mid","clip":"cl_mid","effect":"core.color.correct"},
+        {"op":"effect.set_params","clip":"cl_mid","effect":"fx_mid","params":{"exposure":{"curve":[
+            {"t":{"num":0,"den":1},"v":0.0,"interp":"linear"},
+            {"t":{"num":4,"den":1},"v":1.0,"interp":"linear"},
+            {"t":{"num":8,"den":1},"v":0.0,"interp":"linear"}]}}}
+    ]))))
+    .expect("audio and effect");
+
+    let split = e
+        .apply(req(cmds(json!([
+            {"op":"timeline.split_clip","clip":"cl_mid","at":{"num":8,"den":1}}
+        ]))))
+        .expect("split");
+    let new_id = split.result.resulting[0]["new_id"]
+        .as_str()
+        .expect("new id")
+        .to_string();
+    let new_id = arc_core::ids::ClipId::parse(&new_id).expect("clip id");
+    let split_id = "cl_mid".parse_clip();
+
+    let p = e.snapshot();
+    let track = &p.sequence().expect("seq").tracks[0];
+    let find = |id: &arc_core::ids::ClipId| track.clips.iter().find(|clip| &clip.id == id);
+    let left = find(&split_id).expect("left");
+    let right = find(&new_id).expect("right");
+    assert_eq!(left.start, Time::secs(5));
+    assert_eq!(left.duration, Time::secs(3));
+    assert_eq!(left.source_in, Time::secs(2));
+    assert_eq!(right.start, Time::secs(8));
+    assert_eq!(right.duration, Time::secs(7));
+    assert_eq!(right.source_in, Time::secs(8), "source_in advances by left_dur × speed");
+    assert_eq!(right.speed, arc_core::Ratio::new(2, 1).expect("2x"));
+
+    for side in [left, right] {
+        assert_eq!(side.audio.gain_db, -6.0);
+        assert_eq!(side.audio.pan, 0.25);
+    }
+    assert_eq!(left.audio.fade_in, Time::secs(2));
+    assert_eq!(left.audio.fade_out, Time::ZERO, "fade-out belongs to the right part");
+    assert_eq!(right.audio.fade_in, Time::ZERO, "fade-in belongs to the left part");
+    assert_eq!(right.audio.fade_out, Time::secs(2));
+
+    let fx_id = arc_core::ids::EffectId::parse("fx_mid").expect("effect id");
+    assert_eq!(left.effects.len(), 1);
+    assert_eq!(right.effects.len(), 1);
+    assert_eq!(left.effects[0].id, fx_id);
+    assert_ne!(right.effects[0].id, fx_id, "the right part gets a new EffectId");
+    let left_param = &left.effects[0].params["exposure"];
+    let right_param = &right.effects[0].params["exposure"];
+    let arc_core::model::Param::Curve { curve: left_curve } = left_param else {
+        panic!("left curve");
+    };
+    let arc_core::model::Param::Curve { curve: right_curve } = right_param else {
+        panic!("right curve");
+    };
+    assert_eq!(
+        left_curve.iter().map(|k| k.t).collect::<Vec<_>>(),
+        vec![Time::ZERO, Time::secs(4), Time::secs(8)]
+    );
+    assert_eq!(
+        right_curve.iter().map(|k| k.t).collect::<Vec<_>>(),
+        vec![Time::new(-3, 1).expect("-3"), Time::secs(1), Time::secs(5)],
+        "right keyframes are rebased onto the new clip start"
+    );
+    assert!(
+        (left_param.eval(left.duration) - right_param.eval(Time::ZERO)).abs() < 1e-9,
+        "the curve value must be continuous across the cut"
+    );
+
+    let tx_in = track
+        .transitions
+        .iter()
+        .find(|x| x.b == split_id)
+        .expect("incoming transition stays on the left");
+    assert_eq!(tx_in.a, "cl_prev".parse_clip());
+    let tx_out = track
+        .transitions
+        .iter()
+        .find(|x| x.a == new_id)
+        .expect("outgoing transition moves to the right part");
+    assert_eq!(tx_out.b, "cl_next".parse_clip());
+    assert!(track.transitions.iter().all(|x| x.a != split_id));
+
+    // One split batch is one undo step.
+    e.undo(Source::Human).expect("undo split");
+    let p = e.snapshot();
+    let track = &p.sequence().expect("seq").tracks[0];
+    let find = |id: &arc_core::ids::ClipId| track.clips.iter().find(|clip| &clip.id == id);
+    let original = find(&split_id).expect("original clip");
+    assert_eq!(original.duration, Time::secs(10));
+    assert!(find(&new_id).is_none());
+    e.redo(Source::Human).expect("redo split");
+    assert_eq!(
+        e.snapshot()
+            .sequence()
+            .expect("seq")
+            .clip(&new_id)
+            .expect("right")
+            .duration,
+        Time::secs(7)
+    );
+}
+
+/// Splitting at an edge, inside a fade or on a locked track is refused; a batch containing an
+/// invalid split and a deletion batch with an unknown clip leave the project untouched.
+#[test]
+fn split_and_delete_reject_invalid_batches_atomically() {
+    let mut e = engine_with_media();
+    e.apply(req(cmds(json!([
+        {"op":"timeline.add_clip","id":"cl_a","track":"tr_v1","asset":"as_a","start":{"num":0,"den":1},"duration":{"num":4,"den":1}},
+        {"op":"timeline.add_clip","id":"cl_b","track":"tr_v2","asset":"as_a","start":{"num":0,"den":1},"duration":{"num":4,"den":1}}
+    ]))))
+    .expect("clips");
+    for at in [0, 4] {
+        let bad = cmds(json!([
+            {"op":"timeline.split_clip","clip":"cl_a","at":{"num":at,"den":1}}
+        ]));
+        assert_eq!(kind_of(e.apply(req(bad))), ErrorKind::OutOfRange);
+    }
+    e.apply(req(cmds(json!([
+        {"op":"audio.set_fades","clip":"cl_a","fade_in":{"num":2,"den":1},"fade_out":{"num":2,"den":1}}
+    ]))))
+    .expect("fades");
+
+    let before = e.snapshot().canonical_hash();
+    // Inside the fade-in: the left part would be shorter than its fade.
+    let in_fade = cmds(json!([
+        {"op":"timeline.split_clip","clip":"cl_a","at":{"num":1,"den":1}}
+    ]));
+    assert_eq!(kind_of(e.apply(req(in_fade))), ErrorKind::OutOfRange);
+    assert_eq!(e.snapshot().canonical_hash(), before);
+
+    // A valid candidate and an invalid one in one batch: nothing is applied.
+    let batch = cmds(json!([
+        {"op":"timeline.split_clip","clip":"cl_a","at":{"num":2,"den":1}},
+        {"op":"timeline.split_clip","clip":"cl_b","at":{"num":0,"den":1}}
+    ]));
+    assert_eq!(kind_of(e.apply(req(batch))), ErrorKind::OutOfRange);
+    assert_eq!(e.snapshot().canonical_hash(), before, "batch rollback");
+
+    // A valid split still works after the rejected batch.
+    let ok = cmds(json!([
+        {"op":"timeline.split_clip","clip":"cl_a","at":{"num":2,"den":1}}
+    ]));
+    e.apply(req(ok)).expect("valid split");
+
+    // Deletion: a missing ID fails the whole batch and keeps both clips.
+    let before = e.snapshot().canonical_hash();
+    let mut missing = cmds(json!([
+        {"op":"timeline.remove_clip","clip":"cl_b","ripple":"none"}
+    ]));
+    let mut unknown = cmds(json!([
+        {"op":"timeline.remove_clip","clip":"cl_nope","ripple":"none"}
+    ]));
+    missing.append(&mut unknown);
+    assert_eq!(kind_of(e.apply(req(missing))), ErrorKind::UnknownClip);
+    assert_eq!(e.snapshot().canonical_hash(), before);
+    assert!(e.snapshot().sequence().expect("seq").tracks[1].clips.len() == 1);
+
+    // Locked tracks refuse the split before touching anything.
+    e.apply(req(cmds(json!([
+        {"op":"track.set_properties","track":"tr_v2","locked":true}
+    ]))))
+    .expect("lock");
+    let locked = cmds(json!([
+        {"op":"timeline.split_clip","clip":"cl_b","at":{"num":2,"den":1}}
+    ]));
+    assert_eq!(kind_of(e.apply(req(locked))), ErrorKind::TrackLocked);
+}
+
 #[test]
 fn effects_validate_against_manifest() {
     let mut e = engine_with_media();

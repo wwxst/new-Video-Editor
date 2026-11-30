@@ -749,13 +749,19 @@ impl Timeline {
         {}
         x += 6.0;
         if tb(ui, &mut x, y, ToolbarIcon::Split, false)
-            .on_hover_text("Split (mock)")
+            .on_hover_text("Split selected clips at the playhead")
             .clicked()
-        {}
+        {
+            self.split_selection();
+            ui.ctx().request_repaint();
+        }
         if tb(ui, &mut x, y, ToolbarIcon::Delete, false)
-            .on_hover_text("Delete (mock)")
+            .on_hover_text("Delete selected clips")
             .clicked()
-        {}
+        {
+            self.delete_selection();
+            ui.ctx().request_repaint();
+        }
         x += 6.0;
         if tb(ui, &mut x, y, ToolbarIcon::Link, self.link)
             .on_hover_text("Link clips (mock)")
@@ -1398,6 +1404,106 @@ impl Timeline {
         self.refresh_from_project();
     }
 
+    /// Playhead snapped to the nearest project frame, as the exact time the Engine needs.
+    fn playhead_frame_time(&self) -> Option<Time> {
+        let micros = (self.model.playhead.max(0.0) * 1_000_000.0).round() as i64;
+        let at = Time::new(micros, 1_000_000).ok()?;
+        let frame = self
+            .model
+            .frame_rate
+            .frame_at(at, arc_core::Round::Nearest)
+            .ok()?;
+        Some(self.model.frame_rate.time_of_frame(frame))
+    }
+
+    /// True when the clip may be edited from the timeline: its track is a live, unlocked, visible
+    /// core track and the clip itself is enabled. Effect/Sticker lanes stay read-only.
+    fn clip_editable(&self, r: ClipRef) -> bool {
+        let Some(track) = self.model.tracks.get(r.track) else {
+            return false;
+        };
+        if track.locked || !track.visible || track.id.is_none() {
+            return false;
+        }
+        if matches!(
+            track.kind(),
+            Some(model::TrackKind::Effect | model::TrackKind::Sticker)
+        ) {
+            return false;
+        }
+        let Some(clip) = track.clips.get(r.clip) else {
+            return false;
+        };
+        clip.enabled && clip.id.is_some()
+    }
+
+    /// Split every editable selected clip whose interior contains the playhead. Clips not under
+    /// the playhead are skipped, so a multi-selection never produces zero-length parts.
+    fn split_selection(&mut self) {
+        let Some(at) = self.playhead_frame_time() else {
+            return;
+        };
+        let mut clips = Vec::new();
+        for id in self.selection.items().iter() {
+            let Some(r) = self.clip_ref(id) else {
+                continue;
+            };
+            if !self.clip_editable(r) {
+                continue;
+            }
+            let Some(clip) = self
+                .model
+                .tracks
+                .get(r.track)
+                .and_then(|track| track.clips.get(r.clip))
+            else {
+                continue;
+            };
+            let Some(end) = clip.start_time.checked_add(clip.duration_time).ok() else {
+                continue;
+            };
+            if at > clip.start_time && at < end {
+                clips.push(id.clone());
+            }
+        }
+        if clips.is_empty() {
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        if let Err(error) = session.borrow_mut().split_clips(clips, at) {
+            self.project_error = Some(error.to_string());
+        } else {
+            self.project_error = None;
+        }
+        self.refresh_from_project();
+    }
+
+    /// Delete every editable selected clip in one batch. `Ripple::None` keeps later clips and the
+    /// empty track in place; the refresh drops deleted IDs from the selection.
+    fn delete_selection(&mut self) {
+        let clips: Vec<ClipId> = self
+            .selection
+            .items()
+            .iter()
+            .filter(|id| self.clip_ref(id).is_some_and(|r| self.clip_editable(r)))
+            .cloned()
+            .collect();
+        if clips.is_empty() {
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        if let Err(error) = session.borrow_mut().remove_clips(clips) {
+            self.project_error = Some(error.to_string());
+        } else {
+            self.project_error = None;
+        }
+        self.refresh_from_project();
+    }
+
     fn begin_move_drag(&mut self, hit: ClipHit, start: egui::Pos2) {
         let Some(id) = self.clip_id(hit.r) else {
             return;
@@ -1601,6 +1707,17 @@ impl Timeline {
                 self.redo_audio();
                 ui.ctx().request_repaint();
             }
+        }
+
+        // Delete removes the selected editable clips without moving later clips. It is ignored
+        // while a drag/marquee owns the gesture so a key cannot land mid-edit.
+        let gesture_active = self.move_drag.is_some()
+            || self.trim_drag.is_some()
+            || self.audio_drag.is_some()
+            || self.marquee.is_some();
+        if !gesture_active && ui.input(|i| i.key_pressed(Key::Delete)) {
+            self.delete_selection();
+            ui.ctx().request_repaint();
         }
 
         let hit = pointer
@@ -3006,6 +3123,20 @@ mod tests {
         Timeline::from_model(model)
     }
 
+    /// Three audio tracks: two clips under the default 1 s playhead and one far clip for gap and
+    /// no-ripple checks.
+    fn edit_timeline() -> Timeline {
+        let mut timeline_model = model::TimelineModel::empty();
+        timeline_model.frame_rate = FrameRate::Fps24;
+        timeline_model.duration = 5.0;
+        for (name, start) in [("a.wav", 0.0), ("b.wav", 0.0), ("c.wav", 3.0)] {
+            let mut track = model::Track::new(name);
+            track.add_clip(model::Clip::new(model::TrackKind::Audio, name, start, 2.0));
+            timeline_model.tracks.push(track);
+        }
+        Timeline::from_model(timeline_model)
+    }
+
     /// One audio clip at the exact frame grid of `rate`: `frames` long, starting at `start_frame`.
     ///
     /// The asset carries a probe far beyond the clip, so these tests exercise the trim frame math
@@ -4234,6 +4365,170 @@ mod tests {
         let _ = std::fs::remove_file(&output);
     }
 
+    /// Source time the viewer/export plan selects for one timeline frame.
+    fn media_plan_time(project: &arc_core::model::Project, frame: i64) -> Time {
+        plan_frame(project, frame)
+            .iter()
+            .flat_map(|layer| layer.items.iter())
+            .find_map(|item| match &item.source {
+                SourcePlan::Media { time, .. } => Some(*time),
+                SourcePlan::Title { .. } => None,
+            })
+            .expect("media plan")
+    }
+
+    fn real_video_timeline(path: &Path, rate: FrameRate, frames: i64) -> Timeline {
+        let duration = rate.time_of_frame(frames);
+        let mut clip = model::Clip::new(
+            model::TrackKind::Video,
+            "counter",
+            0.0,
+            duration.to_f64_lossy(),
+        )
+        .with_source(path.to_path_buf());
+        clip.duration_time = duration;
+        let mut track = model::Track::new("Video");
+        track.core_kind = arc_core::model::TrackKind::Video;
+        track.add_clip(clip);
+        let mut timeline_model = model::TimelineModel::empty();
+        timeline_model.frame_rate = rate;
+        timeline_model.duration = duration.to_f64_lossy() + 1.0;
+        timeline_model.tracks.push(track);
+        Timeline::from_model(timeline_model)
+    }
+
+    /// Real CFR and VFR media: splitting must not change the source time selected for any project
+    /// frame, on either side of the cut. That mapping is shared by video sampling and the mixer's
+    /// audio sampling, so the continuity check covers both.
+    #[test]
+    #[ignore = "needs the pinned FFmpeg DLLs and generated fixtures (run with --ignored)"]
+    fn split_real_cfr_and_vfr_keeps_source_sampling_continuous() {
+        let ctx = egui::Context::default();
+
+        // CFR 29.97 with an audio tone; split at frame 15 of 60.
+        let rate = FrameRate::Fps29_97;
+        let frames = 60i64;
+        let cfr = std::env::temp_dir().join(format!(
+            "arcline-split-cfr-{}.mkv",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&cfr);
+        write_counter_video(&cfr, frames as u32, rate.rate(), 320, 180, true)
+            .expect("CFR fixture");
+        let mut t = real_video_timeline(&cfr, rate, frames);
+        t.zoom = 240.0;
+        settle_demo_probes(&mut t);
+        let before = t.session.as_ref().expect("session").borrow().project();
+        let expected: Vec<Time> = (0..frames).map(|f| media_plan_time(&before, f)).collect();
+        t.model.playhead = rate.time_of_frame(15).to_f64_lossy();
+        t.selection.select_only(cid(&t, 0, 0));
+        t.split_selection();
+        let after = t.session.as_ref().expect("session").borrow().project();
+        for frame in 0..frames {
+            assert_eq!(
+                media_plan_time(&after, frame),
+                expected[frame as usize],
+                "CFR frame {frame} must sample the same source time after the split"
+            );
+        }
+        let right = &t.model.tracks[0].clips[1];
+        assert_eq!(right.start_time, rate.time_of_frame(15));
+        assert_eq!(right.source_in, rate.time_of_frame(15));
+        let seq = after.sequence().expect("seq");
+        let left_core = seq
+            .tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .find(|clip| clip.start == Time::ZERO)
+            .expect("left core clip");
+        let right_core = seq
+            .tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .find(|clip| clip.start == rate.time_of_frame(15))
+            .expect("right core clip");
+        assert_eq!(
+            left_core
+                .source_time_at(rate.time_of_frame(14))
+                .expect("left source time"),
+            expected[14]
+        );
+        assert_eq!(
+            right_core
+                .source_time_at(rate.time_of_frame(15))
+                .expect("right source time"),
+            expected[15]
+        );
+
+        // Thumbnail PTS still matches the decoded source frame at the cut.
+        let mut hub = MediaHub::new();
+        let mut source = SourceDecoder::open(&cfr).expect("CFR source");
+        for frame in [14, 15, 16] {
+            let time = rate.time_of_frame(frame);
+            let decoded = source.frame_displayed_at(time).expect("CFR frame");
+            let pts = (decoded.time.to_f64_lossy() * 1_000_000.0).round() as u64;
+            assert_eq!(
+                settle_thumbnail(&mut hub, &ctx, &cfr, time, rate, false),
+                pts,
+                "CFR thumbnail frame {frame}"
+            );
+        }
+        drop(hub);
+        drop(source);
+        let _ = std::fs::remove_file(&cfr);
+
+        // VFR 30 fps with a repeated-frame gap; split at frame 10 of 30.
+        let rate = FrameRate::Fps30;
+        let frames = 30i64;
+        let vfr = std::env::temp_dir().join(format!("arcline-split-vfr-{}.mp4", std::process::id()));
+        let _ = std::fs::remove_file(&vfr);
+        write_vfr_counter_video(
+            &vfr,
+            frames as u32,
+            arc_core::Ratio::new(30, 1).expect("30 fps"),
+            320,
+            180,
+            10,
+            0.2,
+        )
+        .expect("VFR fixture");
+        let mut t = real_video_timeline(&vfr, rate, frames);
+        t.zoom = 240.0;
+        settle_demo_probes(&mut t);
+        let before = t.session.as_ref().expect("session").borrow().project();
+        let expected: Vec<Time> = (0..frames).map(|f| media_plan_time(&before, f)).collect();
+        t.model.playhead = rate.time_of_frame(10).to_f64_lossy();
+        t.selection.select_only(cid(&t, 0, 0));
+        t.split_selection();
+        let after = t.session.as_ref().expect("session").borrow().project();
+        for frame in 0..frames {
+            assert_eq!(
+                media_plan_time(&after, frame),
+                expected[frame as usize],
+                "VFR frame {frame} must sample the same source time after the split"
+            );
+        }
+        assert_eq!(
+            t.model.tracks[0].clips[1].source_in,
+            rate.time_of_frame(10)
+        );
+        let mut hub = MediaHub::new();
+        let mut source = SourceDecoder::open(&vfr).expect("VFR source");
+        for frame in [9, 10, 11, 16] {
+            let time = rate.time_of_frame(frame);
+            let decoded = source.frame_displayed_at(time).expect("VFR frame");
+            let pts = (decoded.time.to_f64_lossy() * 1_000_000.0).round() as u64;
+            assert_eq!(
+                settle_thumbnail(&mut hub, &ctx, &vfr, time, rate, true),
+                pts,
+                "VFR thumbnail frame {frame}"
+            );
+        }
+        drop(hub);
+        drop(source);
+        let _ = std::fs::remove_file(&vfr);
+    }
+
     /// The demo session returns before any media header is read; the first painted frames install
     /// the worker's results. This is the UI-level check of the asynchronous probe path.
     #[test]
@@ -4506,6 +4801,250 @@ mod tests {
             .expect("session")
             .borrow()
             .asset_probes_pending());
+    }
+
+    #[test]
+    fn split_selected_clips_at_playhead_is_one_undo_entry() {
+        let mut t = edit_timeline();
+        t.model.playhead = 1.0;
+        let a = cid(&t, 0, 0);
+        let b = cid(&t, 1, 0);
+        let far = cid(&t, 2, 0);
+        t.selection
+            .replace(vec![a.clone(), b.clone(), far], Some(a.clone()));
+        t.split_selection();
+
+        assert_eq!(t.model.tracks[0].clips.len(), 2);
+        assert_eq!(t.model.tracks[1].clips.len(), 2);
+        assert_eq!(
+            t.model.tracks[2].clips.len(),
+            1,
+            "a selected clip that does not contain the playhead is left alone"
+        );
+        for track in [0, 1] {
+            let left = &t.model.tracks[track].clips[0];
+            let right = &t.model.tracks[track].clips[1];
+            assert_eq!(left.id.as_ref(), Some(&[a.clone(), b.clone()][track]));
+            assert_eq!(left.duration_time, Time::secs(1));
+            assert_eq!(right.start_time, Time::secs(1));
+            assert_eq!(right.duration_time, Time::secs(1));
+            assert_eq!(right.source_in, Time::secs(1));
+            assert!(right.id.is_some());
+            assert_ne!(right.id.as_ref(), left.id.as_ref());
+        }
+        assert_eq!(
+            t.model.tracks[2].clips[0].start_time,
+            Time::secs(3),
+            "a clip not under the playhead keeps its position"
+        );
+
+        // One batch = one undo step; a second undo would have nothing left. The selection keeps
+        // only the surviving left halves.
+        assert!(t.session.as_ref().expect("session").borrow().can_undo());
+        t.session
+            .as_ref()
+            .expect("session")
+            .borrow_mut()
+            .undo()
+            .expect("undo split");
+        t.refresh_from_project();
+        assert_eq!(t.model.tracks[0].clips.len(), 1);
+        assert_eq!(t.model.tracks[1].clips.len(), 1);
+        assert!(!t.session.as_ref().expect("session").borrow().can_undo());
+        t.session
+            .as_ref()
+            .expect("session")
+            .borrow_mut()
+            .redo()
+            .expect("redo split");
+        t.refresh_from_project();
+        assert_eq!(t.model.tracks[0].clips.len(), 2);
+        assert_eq!(t.model.tracks[1].clips.len(), 2);
+    }
+
+    #[test]
+    fn split_and_delete_are_frame_exact_at_every_rate() {
+        for rate in TRIM_RATES {
+            let mut t = frame_exact_timeline(rate, 0, 10);
+            let id = cid(&t, 0, 0);
+            t.selection.select_only(id);
+
+            // Both edges are outside the strict interior: no split, no history.
+            for frame in [0, 10] {
+                t.model.playhead = rate.time_of_frame(frame).to_f64_lossy();
+                t.split_selection();
+                assert_eq!(
+                    t.model.tracks[0].clips.len(),
+                    1,
+                    "{rate:?}: split at frame {frame} must be ignored"
+                );
+                assert!(!t.session.as_ref().expect("session").borrow().can_undo());
+            }
+
+            t.model.playhead = rate.time_of_frame(4).to_f64_lossy();
+            t.split_selection();
+            assert_eq!(t.model.tracks[0].clips.len(), 2, "{rate:?}");
+            assert_eq!(
+                t.model.tracks[0].clips[0].duration_time,
+                rate.time_of_frame(4)
+            );
+            assert_eq!(
+                t.model.tracks[0].clips[1].start_time,
+                rate.time_of_frame(4)
+            );
+            assert_eq!(
+                t.model.tracks[0].clips[1].source_in,
+                rate.time_of_frame(4)
+            );
+
+            let right = cid(&t, 0, 1);
+            t.selection.select_only(right);
+            t.delete_selection();
+            assert_eq!(t.model.tracks[0].clips.len(), 1, "{rate:?}");
+            assert_eq!(
+                t.model.tracks[0].clips[0].duration_time,
+                rate.time_of_frame(4)
+            );
+            assert_eq!(t.model.tracks.len(), 1, "the track survives deletion");
+
+            // Undo delete, then undo split; redo both.
+            t.session
+                .as_ref()
+                .expect("session")
+                .borrow_mut()
+                .undo()
+                .expect("undo delete");
+            t.refresh_from_project();
+            assert_eq!(t.model.tracks[0].clips.len(), 2);
+            t.session
+                .as_ref()
+                .expect("session")
+                .borrow_mut()
+                .undo()
+                .expect("undo split");
+            t.refresh_from_project();
+            assert_eq!(t.model.tracks[0].clips.len(), 1);
+            assert_eq!(
+                t.model.tracks[0].clips[0].duration_time,
+                rate.time_of_frame(10)
+            );
+            t.session
+                .as_ref()
+                .expect("session")
+                .borrow_mut()
+                .redo()
+                .expect("redo split");
+            t.refresh_from_project();
+            assert_eq!(t.model.tracks[0].clips.len(), 2);
+        }
+    }
+
+    #[test]
+    fn delete_key_keeps_gap_tracks_and_assets_and_is_one_undo_entry() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let mut t = edit_timeline();
+        let a = cid(&t, 0, 0);
+        let b = cid(&t, 1, 0);
+        t.selection.replace(vec![a, b], None);
+        frame(
+            &ctx,
+            &mut t,
+            screen,
+            vec![egui::Event::Key {
+                key: Key::Delete,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+
+        assert!(t.model.tracks[0].clips.is_empty());
+        assert!(t.model.tracks[1].clips.is_empty());
+        assert_eq!(t.model.tracks[2].clips.len(), 1);
+        assert_eq!(
+            t.model.tracks[2].clips[0].start_time,
+            Time::secs(3),
+            "Ripple::None leaves the later clip in place"
+        );
+        assert_eq!(t.model.tracks.len(), 3, "empty tracks stay");
+        assert!(t.selection.is_empty(), "deleted IDs leave the selection");
+        let project = t.session.as_ref().expect("session").borrow().project();
+        assert_eq!(project.assets.len(), 3, "media assets are never removed");
+
+        t.session
+            .as_ref()
+            .expect("session")
+            .borrow_mut()
+            .undo()
+            .expect("undo delete");
+        t.refresh_from_project();
+        assert_eq!(t.model.tracks[0].clips.len(), 1);
+        assert_eq!(t.model.tracks[1].clips.len(), 1);
+        assert!(!t.session.as_ref().expect("session").borrow().can_undo());
+    }
+
+    #[test]
+    fn toolbar_split_and_delete_buttons_edit_the_selection() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let mut t = edit_timeline();
+        t.model.playhead = 1.0;
+        t.selection.select_only(cid(&t, 0, 0));
+        let toolbar = layout(screen).toolbar;
+        let y = toolbar.center().y;
+        // Toolbar order: Select, Undo, Redo, gap, Split, Delete. Both buttons are 24 pt wide.
+        click(
+            &ctx,
+            &mut t,
+            screen,
+            egui::pos2(toolbar.left() + 104.0, y),
+        );
+        assert_eq!(
+            t.model.tracks[0].clips.len(),
+            2,
+            "the Split toolbar button splits at the playhead"
+        );
+
+        t.selection.select_only(cid(&t, 0, 1));
+        click(
+            &ctx,
+            &mut t,
+            screen,
+            egui::pos2(toolbar.left() + 130.0, y),
+        );
+        assert_eq!(
+            t.model.tracks[0].clips.len(),
+            1,
+            "the Delete toolbar button removes the selected clip"
+        );
+    }
+
+    #[test]
+    fn locked_hidden_and_disabled_clips_cannot_be_split_or_deleted() {
+        for mode in 0..3 {
+            let mut t = edit_timeline();
+            let id = cid(&t, 0, 0);
+            t.selection.select_only(id);
+            t.model.playhead = 1.0;
+            match mode {
+                0 => t.model.tracks[0].locked = true,
+                1 => t.model.tracks[0].visible = false,
+                _ => t.model.tracks[0].clips[0].enabled = false,
+            }
+            t.split_selection();
+            t.delete_selection();
+            assert_eq!(
+                t.model.tracks[0].clips.len(),
+                1,
+                "mode {mode}: read-only clips must not change"
+            );
+            assert!(
+                !t.session.as_ref().expect("session").borrow().can_undo(),
+                "mode {mode}: a refused edit must not create history"
+            );
+        }
     }
 
     #[test]

@@ -48,6 +48,10 @@ const TOOLBAR_TOOLS_W: f32 = 212.0;
 /// itself, so the timeline schedules a bounded repaint until the channel disconnects.
 pub(crate) const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(33);
 
+/// Snap radius in logical points. Deliberately independent of zoom: a constant screen-space
+/// tolerance keeps the gesture feeling the same at every zoom level.
+pub(crate) const SNAP_DISTANCE_PX: f32 = 8.0;
+
 fn tb(ui: &mut Ui, x: &mut f32, y: f32, icon: ToolbarIcon, active: bool) -> egui::Response {
     let r = Rect::from_center_size(egui::pos2(*x + 12.0, y), Vec2::new(24.0, 24.0));
     *x += 26.0;
@@ -175,6 +179,7 @@ struct MoveItem {
     id: ClipId,
     kind: model::TrackKind,
     start: Time,
+    end: Time,
 }
 
 #[derive(Debug, Clone)]
@@ -185,7 +190,7 @@ struct MoveDrag {
     delta_frames: i64,
     target_track: usize,
     valid: bool,
-    validated: Option<(usize, i64)>,
+    validated: Option<(usize, i64, bool)>,
     validation_error: Option<String>,
 }
 
@@ -210,8 +215,16 @@ struct TrimDrag {
     start_pointer_x: f32,
     delta_frames: i64,
     valid: bool,
-    validated: Option<i64>,
+    validated: Option<(i64, bool)>,
     error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TrimPreview {
+    start: Time,
+    duration: Time,
+    source_in: Time,
+    to: Time,
 }
 
 pub struct Timeline {
@@ -234,6 +247,8 @@ pub struct Timeline {
     move_drag: Option<MoveDrag>,
     /// Preview-only edge trim; committed on release.
     trim_drag: Option<TrimDrag>,
+    /// Time of the active snap guide; only set while a move/trim drag is snapped.
+    snap_guide: Option<Time>,
     /// Last save/apply error, shown in the Inspector rather than silently swallowed.
     project_error: Option<String>,
     pub select_mode: bool,
@@ -255,6 +270,7 @@ impl std::fmt::Debug for Timeline {
             .field("audio_drag", &self.audio_drag)
             .field("move_drag", &self.move_drag)
             .field("trim_drag", &self.trim_drag)
+            .field("snap_guide", &self.snap_guide)
             .field("session", &self.session)
             .field("media", &self.media)
             .finish()
@@ -273,6 +289,7 @@ impl Clone for Timeline {
             audio_drag: self.audio_drag,
             move_drag: self.move_drag.clone(),
             trim_drag: self.trim_drag.clone(),
+            snap_guide: self.snap_guide,
             session: self.session.clone(),
             project_error: self.project_error.clone(),
             select_mode: self.select_mode,
@@ -298,6 +315,7 @@ impl Default for Timeline {
             audio_drag: None,
             move_drag: None,
             trim_drag: None,
+            snap_guide: None,
             session: None,
             project_error: None,
             select_mode: true,
@@ -1211,6 +1229,7 @@ impl Timeline {
     /// committed against a snapshot that has just been undone or redone.
     fn cancel_active_gestures(&mut self) -> bool {
         let mut cancelled = false;
+        self.snap_guide = None;
         if self.move_drag.take().is_some() {
             cancelled = true;
         }
@@ -1285,6 +1304,7 @@ impl Timeline {
         } else {
             arc_core::Edge::Out
         };
+        self.snap_guide = None;
         self.trim_drag = Some(TrimDrag {
             r: hit.r,
             edge,
@@ -1319,108 +1339,84 @@ impl Timeline {
             drag.valid = false;
             drag.error = Some("Pointer outside the timeline".into());
             drag.validated = None;
+            self.snap_guide = None;
             self.restore_trim(&drag);
             self.trim_drag = Some(drag);
             return;
         }
         let rate = self.model.frame_rate;
         let fps = rate.rate().to_f64_lossy();
-        let delta_frames = (((pointer.x - drag.start_pointer_x) / self.zoom) as f64 * fps).round()
+        let raw_delta = (((pointer.x - drag.start_pointer_x) / self.zoom) as f64 * fps).round()
             as i64;
-        if drag.validated == Some(delta_frames) {
+        let snap_key = (raw_delta, self.snap);
+        if drag.validated == Some(snap_key) {
             self.trim_drag = Some(drag);
             return;
         }
-        drag.delta_frames = delta_frames;
 
-        let orig_start_frame = rate
-            .frame_at(drag.original.start_time, arc_core::Round::Nearest)
-            .unwrap_or(0);
-        let orig_end_frame = rate
-            .frame_at(
-                drag.original.start_time.checked_add(drag.original.duration_time).unwrap_or(drag.original.start_time),
-                arc_core::Round::Nearest,
-            )
+        let orig_start_frame = self.frame_of(drag.original.start_time).unwrap_or(0);
+        let orig_end_frame = drag
+            .original
+            .start_time
+            .checked_add(drag.original.duration_time)
+            .ok()
+            .and_then(|end| self.frame_of(end))
             .unwrap_or(orig_start_frame + 1);
-        // Clamp to the smallest legal clip (one frame). Both edges keep every intermediate frame
-        // count: an earlier `end - 2`/`start + 2` guard collapsed a two-frame clip into one, so a
-        // trim jumped 3 → 1 frames instead of stopping at 2.
-        let (start_frame, end_frame) = match drag.edge {
-            arc_core::Edge::In => (
-                (orig_start_frame + delta_frames).min(orig_end_frame - 1),
-                orig_end_frame,
-            ),
-            arc_core::Edge::Out => (
-                orig_start_frame,
-                (orig_end_frame + delta_frames).max(orig_start_frame + 1),
-            ),
-        };
-        let new_start = rate.time_of_frame(start_frame);
-        let new_end = rate.time_of_frame(end_frame);
-        let Some(new_duration) = new_end.checked_sub(new_start).ok() else {
-            drag.valid = false;
-            drag.error = Some("Duration must be positive".into());
-            drag.validated = Some(delta_frames);
-            self.restore_trim(&drag);
-            return;
-        };
-        let new_source_in = if drag.edge == arc_core::Edge::In {
-            let shift = new_start
-                .checked_sub(drag.original.start_time)
-                .unwrap_or(Time::ZERO);
-            shift
-                .checked_mul(drag.original.speed)
-                .ok()
-                .and_then(|delta| drag.original.source_in.checked_add(delta).ok())
-        } else {
-            Some(drag.original.source_in)
-        };
-        let Some(new_source_in) = new_source_in else {
-            drag.valid = false;
-            drag.error = Some("Source range is invalid".into());
-            drag.validated = Some(delta_frames);
-            self.restore_trim(&drag);
-            return;
-        };
-        let to = if drag.edge == arc_core::Edge::In {
-            new_start
-        } else {
-            new_end
-        };
-        drag.valid = true;
-        drag.error = None;
-        drag.validated = Some(delta_frames);
-        if let Some(session) = self.session.clone() {
-            if let Some(id) = self.clip_id(drag.r) {
-                if let Err(error) = session.borrow_mut().check_trim(id, drag.edge, to) {
-                    drag.valid = false;
-                    drag.error = Some(error);
+        let candidates =
+            self.trim_snap_candidates(&drag, raw_delta, orig_start_frame, orig_end_frame);
+        let mut chosen = None;
+        for (delta, guide) in candidates {
+            let result = self
+                .trim_preview(&drag, delta)
+                .and_then(|preview| self.check_trim_preview(&drag, &preview).map(|_| preview));
+            if let Ok(preview) = result {
+                chosen = Some((delta, Some(guide), preview));
+                break;
+            }
+        }
+        let (final_delta, guide, preview) = match chosen {
+            Some(chosen) => chosen,
+            None => {
+                let result = self.trim_preview(&drag, raw_delta).and_then(|preview| {
+                    self.check_trim_preview(&drag, &preview).map(|_| preview)
+                });
+                match result {
+                    Ok(preview) => (raw_delta, None, preview),
+                    Err(error) => {
+                        drag.valid = false;
+                        drag.error = Some(error);
+                        drag.validated = Some(snap_key);
+                        drag.delta_frames = raw_delta;
+                        self.snap_guide = None;
+                        self.restore_trim(&drag);
+                        self.trim_drag = Some(drag);
+                        return;
+                    }
                 }
             }
-        } else {
-            drag.valid = false;
-            drag.error = Some("No live project session".into());
-        }
-        if drag.valid {
-            if let Some(clip) = self
-                .model
-                .tracks
-                .get_mut(drag.r.track)
-                .and_then(|t| t.clips.get_mut(drag.r.clip))
-            {
-                clip.start = new_start.to_f64_lossy();
-                clip.start_time = new_start;
-                clip.duration = new_duration.to_f64_lossy();
-                clip.duration_time = new_duration;
-                clip.source_in = new_source_in;
-            }
-        } else {
-            self.restore_trim(&drag);
+        };
+        drag.delta_frames = final_delta;
+        drag.valid = true;
+        drag.error = None;
+        drag.validated = Some(snap_key);
+        self.snap_guide = guide;
+        if let Some(clip) = self
+            .model
+            .tracks
+            .get_mut(drag.r.track)
+            .and_then(|t| t.clips.get_mut(drag.r.clip))
+        {
+            clip.start = preview.start.to_f64_lossy();
+            clip.start_time = preview.start;
+            clip.duration = preview.duration.to_f64_lossy();
+            clip.duration_time = preview.duration;
+            clip.source_in = preview.source_in;
         }
         self.trim_drag = Some(drag);
     }
 
     fn finish_trim_drag(&mut self) {
+        self.snap_guide = None;
         let Some(drag) = self.trim_drag.take() else {
             return;
         };
@@ -1465,6 +1461,226 @@ impl Timeline {
             .frame_at(at, arc_core::Round::Nearest)
             .ok()?;
         Some(self.model.frame_rate.time_of_frame(frame))
+    }
+
+    fn frame_of(&self, time: Time) -> Option<i64> {
+        self.model
+            .frame_rate
+            .frame_at(time, arc_core::Round::Nearest)
+            .ok()
+    }
+
+    /// Times a drag may snap to: the playhead plus the edges of real clips that are not part of
+    /// the current gesture. Main-track edges are included like every other visible track.
+    fn snap_targets(&self, exclude: &[ClipId]) -> Vec<Time> {
+        let mut targets = Vec::new();
+        if let Some(playhead) = self.playhead_frame_time() {
+            targets.push(playhead);
+        }
+        for track in &self.model.tracks {
+            if track.id.is_none() || !track.visible {
+                continue;
+            }
+            if matches!(
+                track.kind(),
+                Some(model::TrackKind::Effect | model::TrackKind::Sticker)
+            ) {
+                continue;
+            }
+            for clip in &track.clips {
+                let Some(id) = &clip.id else {
+                    continue;
+                };
+                if exclude.iter().any(|excluded| excluded == id) {
+                    continue;
+                }
+                targets.push(clip.start_time);
+                if let Ok(end) = clip.start_time.checked_add(clip.duration_time) {
+                    targets.push(end);
+                }
+            }
+        }
+        targets
+    }
+
+    /// Snap candidates for the given moving edges, sorted by screen distance. The threshold is a
+    /// constant number of logical pixels, so zoom changes how many frames are reachable, not how
+    /// close the pointer must be in screen space.
+    fn snap_candidates(
+        &self,
+        edges: &[i64],
+        raw_delta: i64,
+        exclude: &[ClipId],
+    ) -> Vec<(i64, Time)> {
+        if !self.snap || edges.is_empty() {
+            return Vec::new();
+        }
+        let pixels_per_frame =
+            self.zoom as f64 / self.model.frame_rate.rate().to_f64_lossy();
+        if !pixels_per_frame.is_finite() || pixels_per_frame <= 0.0 {
+            return Vec::new();
+        }
+        let mut candidates: Vec<(i64, Time, f32)> = Vec::new();
+        for &edge in edges {
+            for target in self.snap_targets(exclude) {
+                let Some(target_frame) = self.frame_of(target) else {
+                    continue;
+                };
+                let delta = target_frame - edge;
+                let distance_px =
+                    ((delta - raw_delta).unsigned_abs() as f64 * pixels_per_frame) as f32;
+                if distance_px <= SNAP_DISTANCE_PX {
+                    candidates.push((delta, target, distance_px));
+                }
+            }
+        }
+        candidates.sort_by(|a, b| {
+            a.2.total_cmp(&b.2)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        candidates.dedup_by_key(|candidate| candidate.0);
+        candidates
+            .into_iter()
+            .map(|(delta, target, _)| (delta, target))
+            .collect()
+    }
+
+    fn move_snap_candidates(&self, drag: &MoveDrag, raw_delta: i64) -> Vec<(i64, Time)> {
+        let exclude: Vec<ClipId> = drag.items.iter().map(|item| item.id.clone()).collect();
+        let mut edges = Vec::with_capacity(drag.items.len() * 2);
+        for item in &drag.items {
+            if let Some(frame) = self.frame_of(item.start) {
+                edges.push(frame);
+            }
+            if let Some(frame) = self.frame_of(item.end) {
+                edges.push(frame);
+            }
+        }
+        self.snap_candidates(&edges, raw_delta, &exclude)
+    }
+
+    fn trim_snap_candidates(
+        &self,
+        drag: &TrimDrag,
+        raw_delta: i64,
+        orig_start: i64,
+        orig_end: i64,
+    ) -> Vec<(i64, Time)> {
+        let edge = match drag.edge {
+            arc_core::Edge::In => orig_start,
+            arc_core::Edge::Out => orig_end,
+        };
+        let exclude: Vec<ClipId> = drag.original.id.clone().into_iter().collect();
+        self.snap_candidates(&[edge], raw_delta, &exclude)
+            .into_iter()
+            .filter(|(delta, _)| match drag.edge {
+                arc_core::Edge::In => {
+                    let start = orig_start + delta;
+                    start >= 0 && start <= orig_end - 1
+                }
+                arc_core::Edge::Out => orig_end + delta >= orig_start + 1,
+            })
+            .collect()
+    }
+
+    fn validate_move_candidate(
+        &self,
+        drag: &MoveDrag,
+        delta_frames: i64,
+        target_track: usize,
+    ) -> Result<(), String> {
+        let shift = target_track as isize - drag.base_track as isize;
+        let delta = self.model.frame_rate.time_of_frame(delta_frames);
+        let mut moves = Vec::with_capacity(drag.items.len());
+        for item in &drag.items {
+            let target_index = item.r.track as isize + shift;
+            if target_index < 0 || target_index as usize >= self.model.tracks.len() {
+                return Err("Target track is outside the timeline".into());
+            }
+            let track = &self.model.tracks[target_index as usize];
+            if !track.visible || track.locked || !track.can_accept_persisted(item.kind) {
+                return Err("Target track is not compatible".into());
+            }
+            let (Some(track_id), Some(start)) =
+                (track.id.clone(), item.start.checked_add(delta).ok())
+            else {
+                return Err("Target time is invalid".into());
+            };
+            moves.push((item.id.clone(), track_id, start));
+        }
+        order_moves(&mut moves, delta_frames >= 0);
+        let Some(session) = &self.session else {
+            return Err("No live project session".into());
+        };
+        session.borrow_mut().check_moves(moves)
+    }
+
+    fn trim_preview(&self, drag: &TrimDrag, delta_frames: i64) -> Result<TrimPreview, String> {
+        let rate = self.model.frame_rate;
+        let orig_start_frame = self
+            .frame_of(drag.original.start_time)
+            .ok_or_else(|| "Source range is invalid".to_string())?;
+        let origin_end = drag
+            .original
+            .start_time
+            .checked_add(drag.original.duration_time)
+            .map_err(|_| "Source range is invalid".to_string())?;
+        let orig_end_frame = self
+            .frame_of(origin_end)
+            .ok_or_else(|| "Source range is invalid".to_string())?;
+        let (start_frame, end_frame) = match drag.edge {
+            arc_core::Edge::In => (
+                (orig_start_frame + delta_frames).min(orig_end_frame - 1),
+                orig_end_frame,
+            ),
+            arc_core::Edge::Out => (
+                orig_start_frame,
+                (orig_end_frame + delta_frames).max(orig_start_frame + 1),
+            ),
+        };
+        let new_start = rate.time_of_frame(start_frame);
+        let new_end = rate.time_of_frame(end_frame);
+        let new_duration = new_end
+            .checked_sub(new_start)
+            .map_err(|_| "Duration must be positive".to_string())?;
+        let new_source_in = if drag.edge == arc_core::Edge::In {
+            let shift = new_start
+                .checked_sub(drag.original.start_time)
+                .map_err(|_| "Source range is invalid".to_string())?;
+            shift
+                .checked_mul(drag.original.speed)
+                .ok()
+                .and_then(|delta| drag.original.source_in.checked_add(delta).ok())
+                .ok_or_else(|| "Source range is invalid".to_string())?
+        } else {
+            drag.original.source_in
+        };
+        let to = if drag.edge == arc_core::Edge::In {
+            new_start
+        } else {
+            new_end
+        };
+        Ok(TrimPreview {
+            start: new_start,
+            duration: new_duration,
+            source_in: new_source_in,
+            to,
+        })
+    }
+
+    fn check_trim_preview(
+        &self,
+        drag: &TrimDrag,
+        preview: &TrimPreview,
+    ) -> Result<(), String> {
+        let Some(session) = &self.session else {
+            return Err("No live project session".into());
+        };
+        let Some(id) = self.clip_id(drag.r) else {
+            return Err("Source range is invalid".into());
+        };
+        session.borrow_mut().check_trim(id, drag.edge, preview.to)
     }
 
     /// True when the clip may be edited from the timeline: its track is a live, unlocked, visible
@@ -1579,16 +1795,21 @@ impl Timeline {
             if track.id.is_none() {
                 continue;
             }
+            let Some(end) = clip.start_time.checked_add(clip.duration_time).ok() else {
+                continue;
+            };
             items.push(MoveItem {
                 r,
                 id: clip_id,
                 kind: clip.kind,
                 start: clip.start_time,
+                end,
             });
         }
         if items.is_empty() {
             return;
         }
+        self.snap_guide = None;
         self.move_drag = Some(MoveDrag {
             items,
             base_track: hit.r.track,
@@ -1609,6 +1830,7 @@ impl Timeline {
             drag.valid = false;
             drag.validation_error = Some("Pointer outside the timeline".into());
             drag.validated = None;
+            self.snap_guide = None;
             self.move_drag = Some(drag);
             return;
         }
@@ -1620,65 +1842,53 @@ impl Timeline {
             drag.valid = false;
             drag.validation_error = Some("Pointer outside a track".into());
             drag.validated = None;
+            self.snap_guide = None;
             self.move_drag = Some(drag);
             return;
         };
-        let shift = target as isize - drag.base_track as isize;
         drag.target_track = target;
-        drag.delta_frames = (((pointer.x - drag.start_pointer.x) / self.zoom) as f64
+        let raw_delta = (((pointer.x - drag.start_pointer.x) / self.zoom) as f64
             * self.model.frame_rate.rate().to_f64_lossy())
         .round() as i64;
-        let delta = self.model.frame_rate.time_of_frame(drag.delta_frames);
-        let candidate = (target, drag.delta_frames);
-        if drag.validated == Some(candidate) {
+        let key = (target, raw_delta, self.snap);
+        if drag.validated == Some(key) {
             self.move_drag = Some(drag);
             return;
         }
-        drag.valid = !drag.items.is_empty();
-        drag.validation_error = None;
-        let mut moves = Vec::with_capacity(drag.items.len());
-        for item in &drag.items {
-            let target_index = item.r.track as isize + shift;
-            if target_index < 0 || target_index as usize >= self.model.tracks.len() {
-                drag.valid = false;
-                drag.validation_error = Some("Target track is outside the timeline".into());
+
+        let candidates = self.move_snap_candidates(&drag, raw_delta);
+        let mut chosen = None;
+        for (delta, guide) in candidates {
+            if self.validate_move_candidate(&drag, delta, target).is_ok() {
+                chosen = Some((delta, Some(guide)));
                 break;
             }
-            let track = &self.model.tracks[target_index as usize];
-            if !track.visible || track.locked || !track.can_accept_persisted(item.kind) {
-                drag.valid = false;
-                drag.validation_error = Some("Target track is not compatible".into());
-                break;
-            }
-            let (Some(track_id), Some(start)) =
-                (track.id.clone(), item.start.checked_add(delta).ok())
-            else {
-                drag.valid = false;
-                drag.validation_error = Some("Target time is invalid".into());
-                break;
-            };
-            moves.push((item.id.clone(), track_id, start));
         }
-        if drag.valid {
-            order_moves(&mut moves, drag.delta_frames >= 0);
-            if let Some(session) = self.session.clone() {
-                match session.borrow_mut().check_moves(moves) {
-                    Ok(()) => {}
-                    Err(error) => {
-                        drag.valid = false;
-                        drag.validation_error = Some(error);
-                    }
+        let (final_delta, guide) = match chosen {
+            Some(chosen) => chosen,
+            None => match self.validate_move_candidate(&drag, raw_delta, target) {
+                Ok(()) => (raw_delta, None),
+                Err(error) => {
+                    drag.valid = false;
+                    drag.validation_error = Some(error);
+                    drag.validated = Some(key);
+                    drag.delta_frames = raw_delta;
+                    self.snap_guide = None;
+                    self.move_drag = Some(drag);
+                    return;
                 }
-            } else {
-                drag.valid = false;
-                drag.validation_error = Some("No live project session".into());
-            }
-        }
-        drag.validated = Some(candidate);
+            },
+        };
+        drag.delta_frames = final_delta;
+        drag.valid = true;
+        drag.validation_error = None;
+        drag.validated = Some(key);
+        self.snap_guide = guide;
         self.move_drag = Some(drag);
     }
 
     fn finish_move_drag(&mut self) {
+        self.snap_guide = None;
         let Some(drag) = self.move_drag.take() else {
             return;
         };
@@ -1954,6 +2164,17 @@ impl Timeline {
             );
             painter.rect_filled(clipped, CornerRadius::ZERO, draw::lane_bg(index));
             self.lane_content(ui, body, content, *lane, index, origin, view_start);
+        }
+
+        // Snap guide: a light accent line shown only while a move/trim drag is snapped.
+        if let Some(guide) = self.snap_guide {
+            let x = origin + ((guide.to_f64_lossy() - view_start) as f32 * self.zoom);
+            if x >= body.left() && x <= body.right() {
+                painter.line_segment(
+                    [egui::pos2(x, body.top()), egui::pos2(x, body.bottom())],
+                    Stroke::new(1.0, draw::SNAP_GUIDE),
+                );
+            }
         }
 
         // Playhead across every lane; the foreground column covers the part scrolled beneath it.
@@ -3141,6 +3362,40 @@ mod tests {
         );
     }
 
+    fn press_at(ctx: &egui::Context, t: &mut Timeline, screen: Rect, pos: egui::Pos2) {
+        frame(ctx, t, screen, Vec::new());
+        frame(ctx, t, screen, vec![egui::Event::PointerMoved(pos)]);
+        frame(
+            ctx,
+            t,
+            screen,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+    }
+
+    fn move_pointer(ctx: &egui::Context, t: &mut Timeline, screen: Rect, pos: egui::Pos2) {
+        frame(ctx, t, screen, vec![egui::Event::PointerMoved(pos)]);
+    }
+
+    fn release_at(ctx: &egui::Context, t: &mut Timeline, screen: Rect, pos: egui::Pos2) {
+        frame(
+            ctx,
+            t,
+            screen,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+    }
+
     fn cid(t: &Timeline, track: usize, clip: usize) -> ClipId {
         t.model.tracks[track].clips[clip]
             .id
@@ -3171,6 +3426,52 @@ mod tests {
             timeline_model.tracks.push(track);
         }
         Timeline::from_model(timeline_model)
+    }
+
+    /// Exact-frame trim fixture: track 0 is a clip at 1 s with a 1 s source handle; track 1 holds a
+    /// 0.5 s clip whose end is a snap target for the left edge.
+    fn snap_trim_timeline() -> Timeline {
+        let rate = FrameRate::Fps24;
+        let mut timeline_model = model::TimelineModel::empty();
+        timeline_model.frame_rate = rate;
+        timeline_model.duration = 5.0;
+
+        let mut edit_track = model::Track::new("Audio");
+        let mut edit = model::Clip::new(
+            model::TrackKind::Audio,
+            "edit.wav",
+            rate.time_of_frame(24).to_f64_lossy(),
+            rate.time_of_frame(48).to_f64_lossy(),
+        );
+        edit.start_time = rate.time_of_frame(24);
+        edit.duration_time = rate.time_of_frame(48);
+        edit.source_in = rate.time_of_frame(24);
+        edit_track.add_clip(edit);
+
+        let mut target_track = model::Track::new("Target");
+        let mut target = model::Clip::new(
+            model::TrackKind::Audio,
+            "target.wav",
+            0.0,
+            rate.time_of_frame(12).to_f64_lossy(),
+        );
+        target.duration_time = rate.time_of_frame(12);
+        target_track.add_clip(target);
+        timeline_model.tracks.push(edit_track);
+        timeline_model.tracks.push(target_track);
+
+        let (mut project, ids) = timeline_model.to_project();
+        let asset_ids: Vec<_> = project.assets.keys().cloned().collect();
+        for id in asset_ids {
+            if let Some(asset) = project.assets.get_mut(&id) {
+                asset.probe = Some(arc_core::model::Probe {
+                    duration: rate.time_of_frame(1000),
+                    video: None,
+                    audio: None,
+                });
+            }
+        }
+        Timeline::from_project_parts(timeline_model, project, ids)
     }
 
     /// One audio clip at the exact frame grid of `rate`: `frames` long, starting at `start_frame`.
@@ -5153,6 +5454,342 @@ mod tests {
     }
 
     #[test]
+    fn snap_move_to_playhead_previews_commits_and_undoes() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let mut t = frame_exact_timeline(FrameRate::Fps24, 0, 24);
+        let target = t.model.frame_rate.time_of_frame(48);
+        t.model.playhead = target.to_f64_lossy();
+        let from = clip_body_pos(&t, screen, 0, 0, 20.0);
+        let to = egui::pos2(from.x + frame_dx(&t, 46), from.y);
+        press_at(&ctx, &mut t, screen, from);
+        move_pointer(&ctx, &mut t, screen, to);
+
+        assert_eq!(t.snap_guide, Some(target), "the guide follows the snapped frame");
+        let drag = t.move_drag.as_ref().expect("move drag");
+        assert!(drag.valid);
+        assert_eq!(drag.delta_frames, 48, "two frames away snaps to the playhead");
+
+        release_at(&ctx, &mut t, screen, to);
+        assert_eq!(t.snap_guide, None, "the guide disappears on release");
+        assert_eq!(t.model.tracks[0].clips[0].start_time, target);
+        assert!(t.session.as_ref().expect("session").borrow().can_undo());
+
+        t.session
+            .as_ref()
+            .expect("session")
+            .borrow_mut()
+            .undo()
+            .expect("undo");
+        t.refresh_from_project();
+        assert_eq!(
+            t.model.tracks[0].clips[0].start_time,
+            Time::ZERO,
+            "the snapped move is one undo step"
+        );
+        t.session
+            .as_ref()
+            .expect("session")
+            .borrow_mut()
+            .redo()
+            .expect("redo");
+        t.refresh_from_project();
+        assert_eq!(t.model.tracks[0].clips[0].start_time, target);
+    }
+
+    #[test]
+    fn snap_move_targets_other_clip_edges() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let mut t = edit_timeline();
+        let from = clip_body_pos(&t, screen, 0, 0, 20.0);
+        let to = egui::pos2(from.x + frame_dx(&t, 23), from.y);
+        press_at(&ctx, &mut t, screen, from);
+        move_pointer(&ctx, &mut t, screen, to);
+        assert_eq!(t.snap_guide, Some(Time::secs(3)));
+        assert_eq!(
+            t.move_drag.as_ref().expect("move drag").delta_frames,
+            24,
+            "the trailing edge snaps to the third clip's left edge"
+        );
+        release_at(&ctx, &mut t, screen, to);
+        assert_eq!(t.model.tracks[0].clips[0].start_time, Time::secs(1));
+        assert_eq!(t.snap_guide, None);
+    }
+
+    #[test]
+    fn multi_select_snap_keeps_relative_offsets() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let mut timeline_model = model::TimelineModel::empty();
+        timeline_model.frame_rate = FrameRate::Fps24;
+        timeline_model.duration = 10.0;
+        let mut track = model::Track::new("Audio");
+        track.add_clip(model::Clip::new(model::TrackKind::Audio, "a.wav", 0.0, 1.0));
+        track.add_clip(model::Clip::new(model::TrackKind::Audio, "b.wav", 3.0, 1.0));
+        timeline_model.tracks.push(track);
+        let mut t = Timeline::from_model(timeline_model);
+        let target = t.model.frame_rate.time_of_frame(120);
+        t.model.playhead = target.to_f64_lossy();
+        let a = cid(&t, 0, 0);
+        let b = cid(&t, 0, 1);
+        t.selection.replace(vec![a, b], None);
+        let from = clip_body_pos(&t, screen, 0, 0, 10.0);
+        let to = egui::pos2(from.x + frame_dx(&t, 95), from.y);
+        press_at(&ctx, &mut t, screen, from);
+        move_pointer(&ctx, &mut t, screen, to);
+        assert_eq!(t.snap_guide, Some(target));
+        release_at(&ctx, &mut t, screen, to);
+
+        let clips = &t.model.tracks[0].clips;
+        assert_eq!(clips[0].start_time, Time::secs(4));
+        assert_eq!(clips[1].start_time, Time::secs(7));
+        assert_eq!(
+            clips[1].start_time.checked_sub(clips[0].start_time).expect("offset"),
+            Time::secs(3),
+            "the selected clips keep their three-second spacing"
+        );
+    }
+
+    #[test]
+    fn trim_snaps_to_playhead_and_other_clip_edges() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+
+        // Right edge: one frame short of the playhead snaps to it.
+        let mut t = frame_exact_timeline(FrameRate::Fps24, 0, 48);
+        let target = t.model.frame_rate.time_of_frame(71);
+        t.model.playhead = target.to_f64_lossy();
+        let id = cid(&t, 0, 0);
+        t.selection.select_only(id);
+        frame(&ctx, &mut t, screen, Vec::new());
+        let from = trim_edge_pos(&t, screen, 0, 0, false);
+        let to = egui::pos2(from.x + frame_dx(&t, 22), from.y);
+        press_at(&ctx, &mut t, screen, from);
+        move_pointer(&ctx, &mut t, screen, to);
+        assert_eq!(t.snap_guide, Some(target));
+        assert_eq!(
+            t.trim_drag.as_ref().expect("trim drag").delta_frames,
+            23
+        );
+        assert_eq!(
+            t.model.tracks[0].clips[0].duration_time,
+            target,
+            "trim preview snaps to the exact playhead frame"
+        );
+        release_at(&ctx, &mut t, screen, to);
+        assert_eq!(t.model.tracks[0].clips[0].duration_time, target);
+        assert_eq!(t.snap_guide, None);
+
+        // Left edge: snaps to another clip's end, adjusting source_in with the same shift.
+        let mut t = snap_trim_timeline();
+        let target = t.model.frame_rate.time_of_frame(12);
+        let id = cid(&t, 0, 0);
+        t.selection.select_only(id);
+        frame(&ctx, &mut t, screen, Vec::new());
+        let from = trim_edge_pos(&t, screen, 0, 0, true);
+        let to = egui::pos2(from.x + frame_dx(&t, -11), from.y);
+        press_at(&ctx, &mut t, screen, from);
+        move_pointer(&ctx, &mut t, screen, to);
+        assert_eq!(t.snap_guide, Some(target));
+        let clip = &t.model.tracks[0].clips[0];
+        assert_eq!(clip.start_time, target);
+        assert_eq!(clip.duration_time, Time::new(5, 2).expect("2.5 s"));
+        assert_eq!(clip.source_in, target);
+        release_at(&ctx, &mut t, screen, to);
+        assert_eq!(t.model.tracks[0].clips[0].start_time, target);
+        assert_eq!(t.snap_guide, None);
+    }
+
+    #[test]
+    fn snap_radius_is_constant_in_screen_space_across_zoom() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        for (zoom, should_snap) in [(12.0f32, true), (240.0, false)] {
+            let mut t = frame_exact_timeline(FrameRate::Fps24, 0, 24);
+            t.zoom = zoom;
+            let target = t.model.frame_rate.time_of_frame(48);
+            t.model.playhead = target.to_f64_lossy();
+            let dx = if zoom < 20.0 { 6.0 } else { 20.0 };
+            let from = clip_body_pos(&t, screen, 0, 0, dx);
+            let to = egui::pos2(from.x + frame_dx(&t, 47), from.y);
+            press_at(&ctx, &mut t, screen, from);
+            move_pointer(&ctx, &mut t, screen, to);
+            if should_snap {
+                assert_eq!(t.snap_guide, Some(target), "zoom {zoom}");
+            } else {
+                assert_eq!(t.snap_guide, None, "zoom {zoom}: 10 px is outside the radius");
+                assert_eq!(t.move_drag.as_ref().expect("move").delta_frames, 47);
+            }
+            release_at(&ctx, &mut t, screen, to);
+            let expected = if should_snap { 48 } else { 47 };
+            assert_eq!(
+                t.model.tracks[0].clips[0].start_time,
+                t.model.frame_rate.time_of_frame(expected),
+                "zoom {zoom}"
+            );
+        }
+    }
+
+    #[test]
+    fn snap_move_works_at_every_project_rate() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        for rate in TRIM_RATES {
+            let nominal = rate.nominal();
+            let mut t = frame_exact_timeline(rate, 0, nominal);
+            let target = rate.time_of_frame(2 * nominal);
+            t.model.playhead = target.to_f64_lossy();
+            let from = clip_body_pos(&t, screen, 0, 0, 20.0);
+            let to = egui::pos2(from.x + frame_dx(&t, 2 * nominal - 2), from.y);
+            press_at(&ctx, &mut t, screen, from);
+            move_pointer(&ctx, &mut t, screen, to);
+            assert_eq!(t.snap_guide, Some(target), "{rate:?}");
+            release_at(&ctx, &mut t, screen, to);
+            assert_eq!(t.model.tracks[0].clips[0].start_time, target, "{rate:?}");
+            assert_eq!(t.snap_guide, None, "{rate:?}");
+        }
+    }
+
+    #[test]
+    fn snap_off_restores_free_move_and_escape_clears_the_guide() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+
+        let mut t = frame_exact_timeline(FrameRate::Fps24, 0, 24);
+        assert!(t.snap);
+        let toolbar = layout(screen).toolbar;
+        click(
+            &ctx,
+            &mut t,
+            screen,
+            egui::pos2(toolbar.left() + 188.0, toolbar.center().y),
+        );
+        assert!(!t.snap, "the existing toolbar Snap button toggles snapping");
+        t.model.playhead = t.model.frame_rate.time_of_frame(48).to_f64_lossy();
+        let from = clip_body_pos(&t, screen, 0, 0, 20.0);
+        let to = egui::pos2(from.x + frame_dx(&t, 46), from.y);
+        press_at(&ctx, &mut t, screen, from);
+        move_pointer(&ctx, &mut t, screen, to);
+        assert_eq!(t.snap_guide, None);
+        assert_eq!(t.move_drag.as_ref().expect("move").delta_frames, 46);
+        release_at(&ctx, &mut t, screen, to);
+        assert_eq!(
+            t.model.tracks[0].clips[0].start_time,
+            t.model.frame_rate.time_of_frame(46)
+        );
+
+        let mut t = frame_exact_timeline(FrameRate::Fps24, 0, 24);
+        t.model.playhead = t.model.frame_rate.time_of_frame(48).to_f64_lossy();
+        let from = clip_body_pos(&t, screen, 0, 0, 20.0);
+        let to = egui::pos2(from.x + frame_dx(&t, 46), from.y);
+        press_at(&ctx, &mut t, screen, from);
+        move_pointer(&ctx, &mut t, screen, to);
+        assert!(t.snap_guide.is_some());
+        frame(
+            &ctx,
+            &mut t,
+            screen,
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(t.move_drag.is_none());
+        assert_eq!(t.snap_guide, None);
+        release_at(&ctx, &mut t, screen, to);
+        assert_eq!(t.model.tracks[0].clips[0].start_time, Time::ZERO);
+        assert!(!t.session.as_ref().expect("session").borrow().can_undo());
+    }
+
+    #[test]
+    fn snap_to_an_illegal_position_does_not_commit() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let mut timeline_model = model::TimelineModel::empty();
+        timeline_model.frame_rate = FrameRate::Fps24;
+        timeline_model.duration = 10.0;
+        let mut track = model::Track::new("Audio");
+        track.add_clip(model::Clip::new(model::TrackKind::Audio, "a.wav", 0.0, 1.0));
+        track.add_clip(model::Clip::new(model::TrackKind::Audio, "b.wav", 2.0, 1.0));
+        timeline_model.tracks.push(track);
+        let mut t = Timeline::from_model(timeline_model);
+        t.model.playhead = 10.0;
+        let from = clip_body_pos(&t, screen, 0, 0, 10.0);
+        let to = egui::pos2(from.x + frame_dx(&t, 46), from.y);
+        press_at(&ctx, &mut t, screen, from);
+        move_pointer(&ctx, &mut t, screen, to);
+        let drag = t.move_drag.as_ref().expect("move");
+        assert!(!drag.valid, "the snapped target overlaps the next clip");
+        assert_eq!(t.snap_guide, None, "an illegal target gets no guide");
+        release_at(&ctx, &mut t, screen, to);
+        assert_eq!(t.model.tracks[0].clips[0].start_time, Time::ZERO);
+        assert!(!t.session.as_ref().expect("session").borrow().can_undo());
+    }
+
+    #[test]
+    fn snap_skips_an_illegal_nearest_target_for_the_next_legal_one() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let rate = FrameRate::Fps24;
+        let mut timeline_model = model::TimelineModel::empty();
+        timeline_model.frame_rate = rate;
+        timeline_model.duration = 6.0;
+
+        // The edit clip has a 1.55 s fade-out, so trimming to 1.5 s is invalid while 1.583 s is
+        // valid. Both targets are one frame from the raw pointer position.
+        let mut edit_track = model::Track::new("Audio");
+        let mut edit = model::Clip::new(
+            model::TrackKind::Audio,
+            "edit.wav",
+            0.0,
+            rate.time_of_frame(96).to_f64_lossy(),
+        );
+        edit.duration_time = rate.time_of_frame(96);
+        edit.audio = ClipAudio {
+            fade_out: Time::new(31, 20).expect("1.55 s"),
+            ..ClipAudio::default()
+        };
+        edit_track.add_clip(edit);
+        let mut target_track = model::Track::new("Target");
+        let mut target = model::Clip::new(
+            model::TrackKind::Audio,
+            "target.wav",
+            rate.time_of_frame(38).to_f64_lossy(),
+            rate.time_of_frame(24).to_f64_lossy(),
+        );
+        target.start_time = rate.time_of_frame(38);
+        target.duration_time = rate.time_of_frame(24);
+        target_track.add_clip(target);
+        timeline_model.tracks.push(edit_track);
+        timeline_model.tracks.push(target_track);
+
+        let mut t = Timeline::from_model(timeline_model);
+        t.model.playhead = rate.time_of_frame(36).to_f64_lossy();
+        let id = cid(&t, 0, 0);
+        t.selection.select_only(id);
+        frame(&ctx, &mut t, screen, Vec::new());
+        let from = trim_edge_pos(&t, screen, 0, 0, false);
+        let to = egui::pos2(from.x + frame_dx(&t, -59), from.y);
+        press_at(&ctx, &mut t, screen, from);
+        move_pointer(&ctx, &mut t, screen, to);
+
+        let drag = t.trim_drag.as_ref().expect("trim drag");
+        assert_eq!(
+            drag.delta_frames, -58,
+            "the nearer playhead target is rejected by the fade validation"
+        );
+        assert_eq!(t.snap_guide, Some(rate.time_of_frame(38)));
+        assert_eq!(
+            t.model.tracks[0].clips[0].duration_time,
+            rate.time_of_frame(38)
+        );
+    }
+
+    #[test]
     fn escape_restores_trim_preview() {
         let ctx = egui::Context::default();
         let mut t = audio_timeline(ClipAudio::default());
@@ -5414,6 +6051,24 @@ mod tests {
             l.canvas.left() + ((secs - t.view_start()) as f32 * t.zoom)
                 + if left { 1.0 } else { -1.0 },
             lane.center().y,
+        )
+    }
+
+    /// Pointer position in the lower clip body, below audio volume/fade controls.
+    fn clip_body_pos(
+        t: &Timeline,
+        screen: Rect,
+        track: usize,
+        clip: usize,
+        dx: f32,
+    ) -> egui::Pos2 {
+        let l = layout(screen);
+        let body = t.body_rect(l.underlay);
+        let lane = t.lane_rows(body)[track];
+        let c = &t.model.tracks[track].clips[clip];
+        egui::pos2(
+            l.canvas.left() + ((c.start - t.view_start()) as f32 * t.zoom) + dx,
+            lane.bottom() - 3.0,
         )
     }
 

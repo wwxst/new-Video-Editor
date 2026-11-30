@@ -20,6 +20,8 @@ pub const DIM: Color32 = Color32::from_rgb(0x86, 0x8c, 0x95);
 pub const FAINT: Color32 = Color32::from_rgb(0x3a, 0x3e, 0x46);
 pub const ACCENT: Color32 = Color32::from_rgb(0x4c, 0x8d, 0xff);
 pub const PLAYHEAD: Color32 = Color32::from_rgb(0xe8, 0x5d, 0x5d);
+/// Light accent line shown while a move/trim drag is snapped to a target.
+pub const SNAP_GUIDE: Color32 = Color32::from_rgb(0x6a, 0xa0, 0xff);
 pub const TICK: Color32 = Color32::from_rgb(0x4a, 0x4f, 0x58);
 
 /// Internal regions of a 72 pt video clip: header, thumbnails and embedded audio.

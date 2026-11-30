@@ -151,9 +151,12 @@ impl ProjectSession {
         &self.media_root
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn can_undo(&self) -> bool {
         self.engine.can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.engine.can_redo()
     }
 
     #[cfg_attr(not(test), allow(dead_code))]

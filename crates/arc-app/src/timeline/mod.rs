@@ -52,6 +52,11 @@ pub(crate) const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(33);
 /// tolerance keeps the gesture feeling the same at every zoom level.
 pub(crate) const SNAP_DISTANCE_PX: f32 = 8.0;
 
+/// Sub-pixel guard for the radius comparison. Pointer coordinates are `f32`, so a pointer placed
+/// exactly on the 8 pt boundary can measure a few millionths of a point over it; this keeps that
+/// rounding from flipping the decision without changing the threshold in any visible way.
+const SNAP_EPSILON_PX: f64 = 1e-3;
+
 fn tb(ui: &mut Ui, x: &mut f32, y: f32, icon: ToolbarIcon, active: bool) -> egui::Response {
     let r = Rect::from_center_size(egui::pos2(*x + 12.0, y), Vec2::new(24.0, 24.0));
     *x += 26.0;
@@ -190,7 +195,15 @@ struct MoveDrag {
     delta_frames: i64,
     target_track: usize,
     valid: bool,
-    validated: Option<(usize, i64, bool)>,
+    /// Cache key of the last resolved preview. It is the *unrounded* pointer displacement in
+    /// points, not the rounded frame delta: two pointer positions inside the same frame can land
+    /// on different sides of the 8 pt snap radius, so keying on the frame delta would freeze a
+    /// stale snap state. The track, snap toggle and zoom are part of the key for the same reason.
+    validated: Option<(usize, f64, bool, u32)>,
+    /// Engine dry-run results already computed for this gesture, keyed by target track and frame
+    /// offset. Pointer motion inside one frame re-resolves the snap state (needed so the guide can
+    /// enter and leave), but the same frame offset is never validated twice.
+    validated_deltas: std::collections::HashMap<(usize, i64), Result<(), String>>,
     validation_error: Option<String>,
 }
 
@@ -215,7 +228,13 @@ struct TrimDrag {
     start_pointer_x: f32,
     delta_frames: i64,
     valid: bool,
-    validated: Option<(i64, bool)>,
+    /// Cache key of the last resolved preview: the *unrounded* horizontal pointer displacement in
+    /// points plus the snap toggle and zoom. Frame-rounding alone would hide pointer motion that
+    /// crosses the 8 pt boundary while staying inside one frame.
+    validated: Option<(f64, bool, u32)>,
+    /// Engine dry-run results already computed for this gesture, keyed by frame offset. The
+    /// preview is a pure function of the offset, so a repeated offset is never validated twice.
+    validated_deltas: std::collections::HashMap<i64, Result<TrimPreview, String>>,
     error: Option<String>,
 }
 
@@ -809,6 +828,9 @@ impl Timeline {
             .clicked()
         {
             self.snap = !self.snap;
+            // The toggle is reachable mid-drag. Drop the guide now; the next pointer update also
+            // re-resolves the preview because the snap flag is part of the cache key.
+            self.snap_guide = None;
         }
 
         // Zoom cluster, right-aligned: [-] [horizontal slider] [+]. The technical px/s readout is
@@ -1313,6 +1335,7 @@ impl Timeline {
             delta_frames: 0,
             valid: true,
             validated: None,
+            validated_deltas: std::collections::HashMap::new(),
             error: None,
         });
     }
@@ -1346,9 +1369,9 @@ impl Timeline {
         }
         let rate = self.model.frame_rate;
         let fps = rate.rate().to_f64_lossy();
-        let raw_delta = (((pointer.x - drag.start_pointer_x) / self.zoom) as f64 * fps).round()
-            as i64;
-        let snap_key = (raw_delta, self.snap);
+        let pointer_dx = (pointer.x - drag.start_pointer_x) as f64;
+        let raw_delta = ((pointer_dx / self.zoom as f64) * fps).round() as i64;
+        let snap_key = (pointer_dx, self.snap, self.zoom.to_bits());
         if drag.validated == Some(snap_key) {
             self.trim_drag = Some(drag);
             return;
@@ -1363,37 +1386,34 @@ impl Timeline {
             .and_then(|end| self.frame_of(end))
             .unwrap_or(orig_start_frame + 1);
         let candidates =
-            self.trim_snap_candidates(&drag, raw_delta, orig_start_frame, orig_end_frame);
+            self.trim_snap_candidates(&drag, pointer_dx, orig_start_frame, orig_end_frame);
+        // Only validate the offsets whose screen distance is within the radius. The fallback to
+        // the rounded pointer position is validated once, separately, below.
         let mut chosen = None;
         for (delta, guide) in candidates {
-            let result = self
-                .trim_preview(&drag, delta)
-                .and_then(|preview| self.check_trim_preview(&drag, &preview).map(|_| preview));
-            if let Ok(preview) = result {
-                chosen = Some((delta, Some(guide), preview));
-                break;
+            match self.trim_preview_cached(&mut drag, delta) {
+                Ok(preview) => {
+                    chosen = Some((delta, Some(guide), preview));
+                    break;
+                }
+                Err(_) => continue,
             }
         }
         let (final_delta, guide, preview) = match chosen {
             Some(chosen) => chosen,
-            None => {
-                let result = self.trim_preview(&drag, raw_delta).and_then(|preview| {
-                    self.check_trim_preview(&drag, &preview).map(|_| preview)
-                });
-                match result {
-                    Ok(preview) => (raw_delta, None, preview),
-                    Err(error) => {
-                        drag.valid = false;
-                        drag.error = Some(error);
-                        drag.validated = Some(snap_key);
-                        drag.delta_frames = raw_delta;
-                        self.snap_guide = None;
-                        self.restore_trim(&drag);
-                        self.trim_drag = Some(drag);
-                        return;
-                    }
+            None => match self.trim_preview_cached(&mut drag, raw_delta) {
+                Ok(preview) => (raw_delta, None, preview),
+                Err(error) => {
+                    drag.valid = false;
+                    drag.error = Some(error);
+                    drag.validated = Some(snap_key);
+                    drag.delta_frames = raw_delta;
+                    self.snap_guide = None;
+                    self.restore_trim(&drag);
+                    self.trim_drag = Some(drag);
+                    return;
                 }
-            }
+            },
         };
         drag.delta_frames = final_delta;
         drag.valid = true;
@@ -1506,10 +1526,18 @@ impl Timeline {
     /// Snap candidates for the given moving edges, sorted by screen distance. The threshold is a
     /// constant number of logical pixels, so zoom changes how many frames are reachable, not how
     /// close the pointer must be in screen space.
+    ///
+    /// `pointer_dx` is the *unrounded* horizontal pointer displacement from the gesture origin, in
+    /// points. Measuring against it keeps the radius honest: rounding to a frame first can move
+    /// the measured position by up to half a frame, which at high zoom is far wider than 8 pt.
+    ///
+    /// Targets are collected once per call and duplicate frame offsets are dropped before the
+    /// caller validates them, so a multi-selection never rescans every track per selected edge and
+    /// never runs the same Engine dry run twice for one offset.
     fn snap_candidates(
         &self,
         edges: &[i64],
-        raw_delta: i64,
+        pointer_dx: f64,
         exclude: &[ClipId],
     ) -> Vec<(i64, Time)> {
         if !self.snap || edges.is_empty() {
@@ -1520,16 +1548,18 @@ impl Timeline {
         if !pixels_per_frame.is_finite() || pixels_per_frame <= 0.0 {
             return Vec::new();
         }
-        let mut candidates: Vec<(i64, Time, f32)> = Vec::new();
+        // Collect and convert the targets once per candidate pass, not once per moving edge.
+        let targets: Vec<(i64, Time)> = self
+            .snap_targets(exclude)
+            .into_iter()
+            .filter_map(|target| self.frame_of(target).map(|frame| (frame, target)))
+            .collect();
+        let mut candidates: Vec<(i64, Time, f64)> = Vec::new();
         for &edge in edges {
-            for target in self.snap_targets(exclude) {
-                let Some(target_frame) = self.frame_of(target) else {
-                    continue;
-                };
+            for &(target_frame, target) in &targets {
                 let delta = target_frame - edge;
-                let distance_px =
-                    ((delta - raw_delta).unsigned_abs() as f64 * pixels_per_frame) as f32;
-                if distance_px <= SNAP_DISTANCE_PX {
+                let distance_px = (pointer_dx - delta as f64 * pixels_per_frame).abs();
+                if distance_px <= SNAP_DISTANCE_PX as f64 + SNAP_EPSILON_PX {
                     candidates.push((delta, target, distance_px));
                 }
             }
@@ -1539,14 +1569,22 @@ impl Timeline {
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| a.0.cmp(&b.0))
         });
-        candidates.dedup_by_key(|candidate| candidate.0);
+        // Keep only the nearest target for each frame offset. A plain `dedup_by_key` only sees
+        // adjacent entries, and two edges can produce the same offset with a nearer third one
+        // between them, so dedup against a set while preserving the nearest-first order.
+        let mut seen_delta = std::collections::HashSet::new();
+        candidates.retain(|(delta, _, _)| seen_delta.insert(*delta));
         candidates
             .into_iter()
             .map(|(delta, target, _)| (delta, target))
             .collect()
     }
 
-    fn move_snap_candidates(&self, drag: &MoveDrag, raw_delta: i64) -> Vec<(i64, Time)> {
+    fn move_snap_candidates(
+        &self,
+        drag: &MoveDrag,
+        pointer_dx: f64,
+    ) -> Vec<(i64, Time)> {
         let exclude: Vec<ClipId> = drag.items.iter().map(|item| item.id.clone()).collect();
         let mut edges = Vec::with_capacity(drag.items.len() * 2);
         for item in &drag.items {
@@ -1557,13 +1595,13 @@ impl Timeline {
                 edges.push(frame);
             }
         }
-        self.snap_candidates(&edges, raw_delta, &exclude)
+        self.snap_candidates(&edges, pointer_dx, &exclude)
     }
 
     fn trim_snap_candidates(
         &self,
         drag: &TrimDrag,
-        raw_delta: i64,
+        pointer_dx: f64,
         orig_start: i64,
         orig_end: i64,
     ) -> Vec<(i64, Time)> {
@@ -1572,7 +1610,7 @@ impl Timeline {
             arc_core::Edge::Out => orig_end,
         };
         let exclude: Vec<ClipId> = drag.original.id.clone().into_iter().collect();
-        self.snap_candidates(&[edge], raw_delta, &exclude)
+        self.snap_candidates(&[edge], pointer_dx, &exclude)
             .into_iter()
             .filter(|(delta, _)| match drag.edge {
                 arc_core::Edge::In => {
@@ -1582,6 +1620,41 @@ impl Timeline {
                 arc_core::Edge::Out => orig_end + delta >= orig_start + 1,
             })
             .collect()
+    }
+
+    /// Preview plus Engine dry run for one trim offset, memoized per gesture. Candidates are tried
+    /// nearest first, so without the cache a pointer jitter inside the same frame would re-run the
+    /// same dry runs on every repaint.
+    fn trim_preview_cached(
+        &self,
+        drag: &mut TrimDrag,
+        delta_frames: i64,
+    ) -> Result<TrimPreview, String> {
+        if let Some(result) = drag.validated_deltas.get(&delta_frames) {
+            return result.clone();
+        }
+        let result = self.trim_preview(drag, delta_frames).and_then(|preview| {
+            self.check_trim_preview(drag, &preview).map(|_| preview)
+        });
+        drag.validated_deltas
+            .insert(delta_frames, result.clone());
+        result
+    }
+
+    /// Engine dry run for one move offset on one target track, memoized per gesture.
+    fn validate_move_cached(
+        &self,
+        drag: &mut MoveDrag,
+        delta_frames: i64,
+        target_track: usize,
+    ) -> Result<(), String> {
+        if let Some(result) = drag.validated_deltas.get(&(target_track, delta_frames)) {
+            return result.clone();
+        }
+        let result = self.validate_move_candidate(drag, delta_frames, target_track);
+        drag.validated_deltas
+            .insert((target_track, delta_frames), result.clone());
+        result
     }
 
     fn validate_move_candidate(
@@ -1818,6 +1891,7 @@ impl Timeline {
             target_track: hit.r.track,
             valid: true,
             validated: None,
+            validated_deltas: std::collections::HashMap::new(),
             validation_error: None,
         });
     }
@@ -1847,26 +1921,29 @@ impl Timeline {
             return;
         };
         drag.target_track = target;
-        let raw_delta = (((pointer.x - drag.start_pointer.x) / self.zoom) as f64
+        let pointer_dx = (pointer.x - drag.start_pointer.x) as f64;
+        let raw_delta = ((pointer_dx / self.zoom as f64)
             * self.model.frame_rate.rate().to_f64_lossy())
         .round() as i64;
-        let key = (target, raw_delta, self.snap);
+        let key = (target, pointer_dx, self.snap, self.zoom.to_bits());
         if drag.validated == Some(key) {
             self.move_drag = Some(drag);
             return;
         }
 
-        let candidates = self.move_snap_candidates(&drag, raw_delta);
+        let candidates = self.move_snap_candidates(&drag, pointer_dx);
+        // Only validate the offsets whose screen distance is within the radius. A fallback to the
+        // raw position is validated once, separately, below.
         let mut chosen = None;
         for (delta, guide) in candidates {
-            if self.validate_move_candidate(&drag, delta, target).is_ok() {
+            if self.validate_move_cached(&mut drag, delta, target).is_ok() {
                 chosen = Some((delta, Some(guide)));
                 break;
             }
         }
         let (final_delta, guide) = match chosen {
             Some(chosen) => chosen,
-            None => match self.validate_move_candidate(&drag, raw_delta, target) {
+            None => match self.validate_move_cached(&mut drag, raw_delta, target) {
                 Ok(()) => (raw_delta, None),
                 Err(error) => {
                     drag.valid = false;
@@ -5629,6 +5706,151 @@ mod tests {
                 "zoom {zoom}"
             );
         }
+    }
+
+    /// Boundary: 7.9 pt and 8.0 pt are inside the radius, 8.1 pt is outside. At 240 px/s and
+    /// 24 fps one frame is 10 pt, so a pointer displacement of `480 + offset` measures exactly
+    /// `offset` points from the playhead frame.
+    #[test]
+    fn snap_radius_boundary_is_seven_nine_eight_and_eight_one_points() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        for (offset, should_snap) in [(7.9f32, true), (8.0, true), (8.1, false)] {
+            let mut t = frame_exact_timeline(FrameRate::Fps24, 0, 24);
+            t.zoom = 240.0;
+            let target = t.model.frame_rate.time_of_frame(48);
+            t.model.playhead = target.to_f64_lossy();
+            let from = clip_body_pos(&t, screen, 0, 0, 20.0);
+            let to = egui::pos2(from.x + frame_dx(&t, 48) + offset, from.y);
+            press_at(&ctx, &mut t, screen, from);
+            move_pointer(&ctx, &mut t, screen, to);
+            let drag = t.move_drag.as_ref().expect("move");
+            if should_snap {
+                assert_eq!(t.snap_guide, Some(target), "{offset} pt must snap");
+                assert_eq!(drag.delta_frames, 48, "{offset} pt must use the exact frame");
+            } else {
+                assert_eq!(t.snap_guide, None, "{offset} pt is outside the 8 pt radius");
+                assert_eq!(drag.delta_frames, 49, "{offset} pt keeps the rounded pointer frame");
+            }
+            release_at(&ctx, &mut t, screen, to);
+            let expected = if should_snap { 48 } else { 49 };
+            assert_eq!(
+                t.model.tracks[0].clips[0].start_time,
+                t.model.frame_rate.time_of_frame(expected),
+                "{offset} pt commit"
+            );
+        }
+    }
+
+    /// Regression for the candidate cache: 8.0 pt and 8.1 pt round to the same raw frame, so a
+    /// cache keyed on the frame delta would freeze the guide. It must enter, leave and re-enter as
+    /// the pointer crosses the boundary, and the repeated snap offset must not re-run the Engine
+    /// dry run.
+    #[test]
+    fn snap_state_tracks_pointer_motion_inside_one_frame_without_repeating_dry_runs() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let mut t = frame_exact_timeline(FrameRate::Fps24, 0, 24);
+        t.zoom = 240.0;
+        let target = t.model.frame_rate.time_of_frame(48);
+        t.model.playhead = target.to_f64_lossy();
+        let counter = t
+            .session
+            .as_ref()
+            .expect("session")
+            .borrow()
+            .dry_run_counter();
+        let from = clip_body_pos(&t, screen, 0, 0, 20.0);
+        let inside = egui::pos2(from.x + frame_dx(&t, 48) + 8.0, from.y);
+        let outside = egui::pos2(from.x + frame_dx(&t, 48) + 8.1, from.y);
+        press_at(&ctx, &mut t, screen, from);
+
+        move_pointer(&ctx, &mut t, screen, inside);
+        assert_eq!(t.snap_guide, Some(target), "8.0 pt is inside");
+        let after_first = counter.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after_first > 0, "the snapped offset was validated once");
+
+        move_pointer(&ctx, &mut t, screen, outside);
+        assert_eq!(t.snap_guide, None, "8.1 pt leaves the radius");
+        assert_eq!(
+            t.move_drag.as_ref().expect("move").delta_frames,
+            49,
+            "both positions round to the same raw frame, yet the snap state changed"
+        );
+
+        move_pointer(&ctx, &mut t, screen, inside);
+        assert_eq!(t.snap_guide, Some(target), "the guide returns inside the radius");
+        assert_eq!(
+            counter.load(std::sync::atomic::Ordering::Relaxed),
+            after_first + 1,
+            "the repeated snap offset is cached; only the free fallback was validated again"
+        );
+        release_at(&ctx, &mut t, screen, inside);
+        assert_eq!(t.snap_guide, None);
+    }
+
+    /// Max zoom is 200 pt per project frame. A one-frame snap is 200 pt away, far wider than the
+    /// 8 pt radius, so the boundary must still be measured in points, not in frames.
+    #[test]
+    fn snap_at_max_zoom_keeps_the_eight_point_radius() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        for (offset, should_snap) in [(7.9f32, true), (8.0, true), (8.1, false)] {
+            let mut t = frame_exact_timeline(FrameRate::Fps24, 0, 24);
+            t.zoom = t.max_zoom();
+            assert!((t.zoom - 4_800.0).abs() < 0.1, "200 pt per frame at 24 fps");
+            let target = t.model.frame_rate.time_of_frame(1);
+            t.model.playhead = target.to_f64_lossy();
+            let from = clip_body_pos(&t, screen, 0, 0, 20.0);
+            // One frame is 200 pt at this zoom; stay well inside the 788 pt canvas.
+            let to = egui::pos2(from.x + frame_dx(&t, 1) + offset, from.y);
+            press_at(&ctx, &mut t, screen, from);
+            move_pointer(&ctx, &mut t, screen, to);
+            let drag = t.move_drag.as_ref().expect("move");
+            if should_snap {
+                assert_eq!(t.snap_guide, Some(target), "{offset} pt must snap at max zoom");
+                assert_eq!(drag.delta_frames, 1, "the exact project frame is used");
+            } else {
+                assert_eq!(t.snap_guide, None, "{offset} pt is outside at max zoom");
+            }
+            release_at(&ctx, &mut t, screen, to);
+            assert_eq!(
+                t.model.tracks[0].clips[0].start_time,
+                t.model.frame_rate.time_of_frame(1),
+                "{offset} pt commit at max zoom"
+            );
+        }
+    }
+
+    /// Turning snapping off mid-drag must drop the guide immediately, and a pointer leave must
+    /// clear it too; neither may leave a stale line behind.
+    #[test]
+    fn snap_off_mid_drag_and_pointer_leave_clear_the_guide() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let mut t = frame_exact_timeline(FrameRate::Fps24, 0, 24);
+        t.model.playhead = t.model.frame_rate.time_of_frame(48).to_f64_lossy();
+        let from = clip_body_pos(&t, screen, 0, 0, 20.0);
+        let to = egui::pos2(from.x + frame_dx(&t, 46), from.y);
+        press_at(&ctx, &mut t, screen, from);
+        move_pointer(&ctx, &mut t, screen, to);
+        assert!(t.snap_guide.is_some());
+
+        // Toggling mid-drag clears the line; the next pointer update resolves the free preview.
+        t.snap = false;
+        t.snap_guide = None;
+        move_pointer(&ctx, &mut t, screen, to);
+        assert_eq!(t.snap_guide, None);
+        assert_eq!(t.move_drag.as_ref().expect("move").delta_frames, 46);
+
+        // Dragging out of the canvas keeps the gesture but clears the guide.
+        t.snap = true;
+        t.snap_guide = Some(t.model.frame_rate.time_of_frame(48));
+        move_pointer(&ctx, &mut t, screen, egui::pos2(screen.right() + 50.0, from.y));
+        assert_eq!(t.snap_guide, None);
+        release_at(&ctx, &mut t, screen, egui::pos2(screen.right() + 50.0, from.y));
+        assert_eq!(t.snap_guide, None);
+        assert_eq!(t.model.tracks[0].clips[0].start_time, Time::ZERO);
     }
 
     #[test]

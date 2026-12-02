@@ -11,6 +11,8 @@ use arc_core::{Command, Engine, Source, TimeInput};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::{self, TryRecvError};
 
 #[derive(Debug)]
@@ -39,6 +41,10 @@ pub struct ProjectSession {
     probe_rx: Option<mpsc::Receiver<(AssetId, Probe)>>,
     /// Signals the demo probe worker to stop reading headers when the session is dropped.
     probe_cancel: Option<Arc<AtomicBool>>,
+    /// Test-only counter of Engine `dry_run` applies, so the timeline tests can prove that one
+    /// pointer position does not validate the same frame offset twice.
+    #[cfg(test)]
+    dry_run_calls: Arc<AtomicUsize>,
 }
 
 /// One non-blocking drain of the demo media probe worker.
@@ -60,6 +66,12 @@ impl Drop for ProjectSession {
 }
 
 impl ProjectSession {
+    /// Test hook: the shared counter of Engine dry-run applies for this session.
+    #[cfg(test)]
+    pub fn dry_run_counter(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.dry_run_calls)
+    }
+
     pub fn open(path: &Path) -> Result<ProjectSession, String> {
         let (project, manifest) = arc_core::store::load_container(path)
             .map_err(|e| format!("open {}: {e}", path.display()))?;
@@ -72,6 +84,8 @@ impl ProjectSession {
             dirty: false,
             probe_rx: None,
             probe_cancel: None,
+            #[cfg(test)]
+            dry_run_calls: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -94,6 +108,8 @@ impl ProjectSession {
             dirty: false,
             probe_rx: Some(probe_rx),
             probe_cancel: Some(probe_cancel),
+            #[cfg(test)]
+            dry_run_calls: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -205,6 +221,8 @@ impl ProjectSession {
         &mut self,
         moves: Vec<(ClipId, TrackId, arc_core::Time)>,
     ) -> Result<(), String> {
+        #[cfg(test)]
+        self.dry_run_calls.fetch_add(1, Ordering::Relaxed);
         let commands = moves
             .into_iter()
             .map(|(clip, track, start)| Command::MoveClip {
@@ -306,6 +324,8 @@ impl ProjectSession {
         edge: arc_core::Edge,
         to: arc_core::Time,
     ) -> Result<(), String> {
+        #[cfg(test)]
+        self.dry_run_calls.fetch_add(1, Ordering::Relaxed);
         self.engine
             .apply(ApplyRequest {
                 commands: vec![Command::TrimClip {

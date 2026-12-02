@@ -856,12 +856,30 @@ pub fn clamp_sample_to_media(time: Time, media_duration: Option<f64>) -> Time {
 /// which is representative of the frames it stands for. It never invents a frame and never changes
 /// clip timing.
 pub fn thumbnail_sample_time(frame_rate: FrameRate, tile: u64, step_frames: u64) -> Time {
+    thumbnail_sample_time_within(frame_rate, tile, step_frames, i64::MAX as u64)
+}
+
+/// [`thumbnail_sample_time`] bounded by the clip's real length in project frames.
+///
+/// The final tile of a clip is usually narrower than a full step: the clip ends part-way through
+/// it. Sampling the midpoint of the *whole* step would then show source time from the part of the
+/// tile the clip does not cover (and, after a trim, a source frame the clip already cut off).
+/// `clip_frames` limits the tile to the clip's effective interval `[tile_start, clip_frames)`, so
+/// the sample stays inside the visible part of the clip. Full tiles are unaffected; a 1-frame
+/// effective interval still samples its start.
+pub fn thumbnail_sample_time_within(
+    frame_rate: FrameRate,
+    tile: u64,
+    step_frames: u64,
+    clip_frames: u64,
+) -> Time {
     let step = step_frames.max(1);
     let start = tile.saturating_mul(step);
-    let frame = if step == 1 {
+    let effective = clip_frames.saturating_sub(start).clamp(1, step);
+    let frame = if effective == 1 {
         start
     } else {
-        start + step / 2
+        start + effective / 2
     };
     frame_rate.time_of_frame(frame.min(i64::MAX as u64) as i64)
 }
@@ -1299,6 +1317,33 @@ mod tests {
         assert_eq!(thumbnail_sample_time(rate, 1, 40), rate.time_of_frame(60));
         // A 1-frame tile still samples the frame start.
         assert_eq!(thumbnail_sample_time(rate, 7, 1), rate.time_of_frame(7));
+    }
+
+    /// The last, narrower tile samples the midpoint of the clip's effective interval, not of the
+    /// full step. A 50-frame clip with 40-frame tiles: tile 1 covers frames 40..80, but the clip
+    /// ends at 50, so it must sample frame 45 (not 60, which the clip does not cover).
+    #[test]
+    fn partial_last_tile_samples_within_the_clip() {
+        let rate = FrameRate::Fps24;
+        assert_eq!(
+            thumbnail_sample_time_within(rate, 1, 40, 50),
+            rate.time_of_frame(45)
+        );
+        // A full tile ignores the bound.
+        assert_eq!(
+            thumbnail_sample_time_within(rate, 0, 40, 50),
+            rate.time_of_frame(20)
+        );
+        // A clip one frame into a tile samples that frame's start.
+        assert_eq!(
+            thumbnail_sample_time_within(rate, 1, 40, 41),
+            rate.time_of_frame(40)
+        );
+        // Without a bound the helper matches the unconstrained sampling.
+        assert_eq!(
+            thumbnail_sample_time_within(rate, 1, 40, u64::MAX),
+            thumbnail_sample_time(rate, 1, 40)
+        );
     }
 
     #[test]

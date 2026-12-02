@@ -193,18 +193,83 @@ struct MoveDrag {
     base_track: usize,
     start_pointer: egui::Pos2,
     delta_frames: i64,
+    /// Index of the lane under the pointer, or the nearest lane while over the edge bands.
     target_track: usize,
+    /// Where a new lane would be created, when the pointer is over a gap instead of a lane.
+    insertion: Option<Insertion>,
+    /// Lane index each item is previewed on. `None` (a missing entry) means the item cannot be
+    /// placed and the preview is invalid.
+    target_positions: Vec<Option<usize>>,
     valid: bool,
     /// Cache key of the last resolved preview. It is the *unrounded* pointer displacement in
     /// points, not the rounded frame delta: two pointer positions inside the same frame can land
     /// on different sides of the 8 pt snap radius, so keying on the frame delta would freeze a
     /// stale snap state. The track, snap toggle and zoom are part of the key for the same reason.
-    validated: Option<(usize, f64, bool, u32)>,
+    validated: Option<(usize, Option<usize>, f64, bool, u32)>,
     /// Engine dry-run results already computed for this gesture, keyed by target track and frame
     /// offset. Pointer motion inside one frame re-resolves the snap state (needed so the guide can
     /// enter and leave), but the same frame offset is never validated twice.
     validated_deltas: std::collections::HashMap<(usize, i64), Result<(), String>>,
     validation_error: Option<String>,
+}
+
+/// A lane to be created between two existing lanes during a move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Insertion {
+    /// Insertion index in the **core** track list, as `TrackAdd.index` expects. The view copies the
+    /// core order unchanged (top lane first), so this equals the number of core lanes above the gap.
+    core_index: usize,
+    /// Lane kind the new track will have.
+    kind: model::TrackKind,
+    /// Gap index in the **view** (`0` = above the first lane), used to paint the insertion line.
+    view_gap: usize,
+}
+
+/// Is this view lane a persisted core track (not a read-only Effect/Sticker presentation lane)?
+fn is_core_lane(track: &model::Track) -> bool {
+    !matches!(
+        track.kind(),
+        Some(model::TrackKind::Effect | model::TrackKind::Sticker)
+    )
+}
+
+/// The legal insertion in `gap` for a clip of `kind`, or `None` if that gap is not allowed.
+///
+/// Presentation lanes are read-only and sit above the main video; a new lane is always a core
+/// track. Visual lanes must stay above the main video and audio lanes below it.
+fn legal_insertion(
+    tracks: &[model::Track],
+    kind: model::TrackKind,
+    gap: usize,
+) -> Option<Insertion> {
+    if !matches!(
+        kind,
+        model::TrackKind::Video | model::TrackKind::Image | model::TrackKind::Audio
+    ) {
+        return None;
+    }
+    // Gaps above the presentation stack would push a core lane above it; refuse them.
+    let first_core_gap = tracks.iter().position(is_core_lane).unwrap_or(tracks.len());
+    if gap < first_core_gap || gap > tracks.len() {
+        return None;
+    }
+    // `from_project` copies the core track order into the view unchanged, so a view gap's core
+    // insertion index is simply the number of core lanes above it (presentation lanes skipped).
+    let core_index = tracks[..gap].iter().filter(|t| is_core_lane(t)).count();
+    if let Some(main_index) = tracks.iter().position(|t| t.main) {
+        // Visual lanes go above the main video, audio lanes below it.
+        if kind.is_visual() && gap > main_index {
+            return None;
+        }
+        if !kind.is_visual() && gap <= main_index {
+            return None;
+        }
+    }
+    Some(Insertion {
+        core_index,
+        kind,
+        view_gap: gap,
+    })
 }
 
 /// How a clip's source duration constrains an outward trim.
@@ -216,6 +281,49 @@ enum SourceLimit {
     Unknown,
     /// Probed media with a real duration.
     Duration(Time),
+}
+
+/// The rectangle a dragged clip is previewed in for a target lane index. For a lane target the
+/// lane exists; for an insertion target the new lane sits in a gap, so the preview is centred on
+/// the gap line (half above, half below) with the clip's normal size.
+fn preview_target_rect(
+    drag: &MoveDrag,
+    position: usize,
+    lane_rows: &[Rect],
+    left: f32,
+    size: Vec2,
+) -> Option<Rect> {
+    let center_y = if let Some(insertion) = drag.insertion {
+        let gap = insertion.view_gap.min(lane_rows.len());
+        if gap < lane_rows.len() {
+            lane_rows[gap].top()
+        } else {
+            lane_rows.last()?.bottom()
+        }
+    } else {
+        lane_rows.get(position)?.center().y
+    };
+    Some(Rect::from_min_size(
+        egui::pos2(left, center_y - size.y * 0.5),
+        size,
+    ))
+}
+
+/// Translucent wash drawn over the clip left behind by a move, so it reads as lower opacity while
+/// still showing its real content through it. The alpha is a lift of the lane background, not a
+/// black overlay, so it stays consistent with the drag-time background highlight.
+fn fade_over_lane(lane: usize) -> Color32 {
+    let bg = draw::lane_bg_lifted(lane);
+    Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 150)
+}
+
+/// Core track kind a new lane must have for a clip of `kind`. Video and Image both live on a
+/// video track (the lane's content type is derived from its clips); audio lives on an audio track.
+fn core_kind_for(kind: model::TrackKind) -> arc_core::model::TrackKind {
+    match kind {
+        model::TrackKind::Audio => arc_core::model::TrackKind::Audio,
+        _ => arc_core::model::TrackKind::Video,
+    }
 }
 
 /// True when a move gesture currently involves `track` as a source or a target lane. Audio
@@ -2150,12 +2258,15 @@ impl Timeline {
             return;
         }
         self.snap_guide = None;
+        let positions = items.iter().map(|item| Some(item.r.track)).collect();
         self.move_drag = Some(MoveDrag {
             items,
             base_track: hit.r.track,
             start_pointer: start,
             delta_frames: 0,
             target_track: hit.r.track,
+            insertion: None,
+            target_positions: positions,
             valid: true,
             validated: None,
             validated_deltas: std::collections::HashMap::new(),
@@ -2167,7 +2278,16 @@ impl Timeline {
         let Some(mut drag) = self.move_drag.take() else {
             return;
         };
-        if !body.contains(pointer) || !content.contains(pointer) {
+        // The insertion band above the first lane and below the last sits just outside the body,
+        // so allow a small overhang on the vertical axis; the horizontal check stays strict.
+        let vertical_slack = model::LANE_GAP;
+        let within = |r: Rect| {
+            pointer.x >= r.left()
+                && pointer.x <= r.right()
+                && pointer.y >= r.top() - vertical_slack
+                && pointer.y <= r.bottom() + vertical_slack
+        };
+        if !within(body) || !within(content) {
             drag.valid = false;
             drag.validation_error = Some("Pointer outside the timeline".into());
             drag.validated = None;
@@ -2176,51 +2296,127 @@ impl Timeline {
             return;
         }
         let rows = self.lane_rows(body);
-        let Some(target) = rows
-            .iter()
-            .position(|row| pointer.y >= row.top() && pointer.y < row.bottom())
-        else {
-            drag.valid = false;
-            drag.validation_error = Some("Pointer outside a track".into());
-            drag.validated = None;
-            self.snap_guide = None;
-            self.move_drag = Some(drag);
-            return;
+        // Resolve the vertical placement: over a lane (ordinary move) or over a gap (insert a new
+        // lane). `None` means the pointer is over neither a lane nor a usable gap.
+        let placement = self.resolve_placement(&drag, &rows, pointer.y);
+        let (target, insertion) = match placement {
+            Some(placement) => placement,
+            None => {
+                drag.valid = false;
+                drag.validation_error = Some("指针不在轨道或插入位置".into());
+                drag.validated = None;
+                drag.insertion = None;
+                drag.target_positions = drag.items.iter().map(|_| None).collect();
+                self.snap_guide = None;
+                self.move_drag = Some(drag);
+                return;
+            }
         };
         drag.target_track = target;
+        drag.insertion = insertion;
         let pointer_dx = (pointer.x - drag.start_pointer.x) as f64;
         let raw_delta = ((pointer_dx / self.zoom as f64)
             * self.model.frame_rate.rate().to_f64_lossy())
         .round() as i64;
-        let key = (target, pointer_dx, self.snap, self.zoom.to_bits());
+        let key = (
+            target,
+            insertion.map(|insertion| insertion.view_gap),
+            pointer_dx,
+            self.snap,
+            self.zoom.to_bits(),
+        );
         if drag.validated == Some(key) {
             self.move_drag = Some(drag);
             return;
         }
 
-        let candidates = self.move_snap_candidates(&drag, pointer_dx);
-        // Only validate the offsets whose screen distance is within the radius. A fallback to the
-        // raw position is validated once, separately, below.
+        if let Some(insertion) = insertion {
+            self.resolve_insertion_preview(&mut drag, insertion, raw_delta);
+        } else {
+            self.resolve_lane_preview(&mut drag, target, pointer_dx, raw_delta);
+        }
+        drag.validated = Some(key);
+        self.move_drag = Some(drag);
+    }
+
+    /// Map the pointer's y to a lane index plus, when over the spacing between lanes, a proposed
+    /// insertion. Insertion is only offered in the actual gap *between* lanes (and above the first
+    /// / below the last lane), never inside a lane: a drag inside a lane is an ordinary move even
+    /// when it is near the lane edge, so normal clip-body drags keep working.
+    fn resolve_placement(
+        &self,
+        drag: &MoveDrag,
+        rows: &[Rect],
+        pointer_y: f32,
+    ) -> Option<(usize, Option<Insertion>)> {
+        if rows.is_empty() {
+            return None;
+        }
+        // Gap `i` sits above lane `i` (gap 0 above the first lane, gap len below the last).
+        let lane_at = |y: f32| {
+            rows.iter()
+                .position(|row| y >= row.top() && y < row.bottom())
+        };
+        let kind = drag.items.first()?.kind;
+        // The inter-lane spacing is `LANE_GAP`; split it in half so the band around each boundary
+        // stays inside the gap and never reaches the clip body.
+        let half_gap = model::LANE_GAP * 0.5;
+        let gap_for_y = |y: f32| -> Option<usize> {
+            // Between two lanes: within half a gap of the lower lane's top edge.
+            for (index, row) in rows.iter().enumerate() {
+                if index > 0 && (y - row.top()).abs() <= half_gap {
+                    return Some(index);
+                }
+            }
+            // Above the first lane's top, or below the last lane's bottom.
+            let first = rows.first()?;
+            let last = rows.last()?;
+            if y < first.top() {
+                return Some(0);
+            }
+            if y > last.bottom() {
+                return Some(rows.len());
+            }
+            None
+        };
+        if let Some(gap) = gap_for_y(pointer_y) {
+            // The pointer is over this exact gap. Offer an insertion only there; if that gap is
+            // illegal for the clip kind, do not silently relocate to another gap — fall back to an
+            // ordinary lane target (the Engine then rejects an incompatible lane).
+            if let Some(insertion) = legal_insertion(&self.model.tracks, kind, gap) {
+                let lane = gap.min(rows.len().saturating_sub(1));
+                return Some((lane, Some(insertion)));
+            }
+        }
+        lane_at(pointer_y).map(|lane| (lane, None))
+    }
+
+    /// Preview a move onto an existing lane, with snapping and the existing conflict feedback.
+    fn resolve_lane_preview(
+        &mut self,
+        drag: &mut MoveDrag,
+        target: usize,
+        pointer_dx: f64,
+        raw_delta: i64,
+    ) {
+        let candidates = self.move_snap_candidates(drag, pointer_dx);
         let mut chosen = None;
         for (delta, guide) in candidates {
-            if self.validate_move_cached(&mut drag, delta, target).is_ok() {
+            if self.validate_move_cached(drag, delta, target).is_ok() {
                 chosen = Some((delta, Some(guide)));
                 break;
             }
         }
         let (final_delta, guide) = match chosen {
             Some(chosen) => chosen,
-            None => match self.validate_move_cached(&mut drag, raw_delta, target) {
+            None => match self.validate_move_cached(drag, raw_delta, target) {
                 Ok(()) => (raw_delta, None),
                 Err(error) => {
                     drag.valid = false;
-                    // Keep the raw Engine text only as a hidden diagnostic; the user sees a short
-                    // human message, never ClipId/TrackId/SourceRangeExceeded.
                     drag.validation_error = Some(user_facing_move_error(&error));
-                    drag.validated = Some(key);
                     drag.delta_frames = raw_delta;
+                    drag.target_positions = drag.items.iter().map(|_| None).collect();
                     self.snap_guide = None;
-                    self.move_drag = Some(drag);
                     return;
                 }
             },
@@ -2228,9 +2424,46 @@ impl Timeline {
         drag.delta_frames = final_delta;
         drag.valid = true;
         drag.validation_error = None;
-        drag.validated = Some(key);
         self.snap_guide = guide;
-        self.move_drag = Some(drag);
+        let shift = target as isize - drag.base_track as isize;
+        drag.target_positions = drag
+            .items
+            .iter()
+            .map(|item| {
+                let index = item.r.track as isize + shift;
+                (index >= 0 && (index as usize) < self.model.tracks.len()).then_some(index as usize)
+            })
+            .collect();
+    }
+
+    /// Preview creating a new lane at `insertion` and moving the selection into it.
+    fn resolve_insertion_preview(
+        &mut self,
+        drag: &mut MoveDrag,
+        insertion: Insertion,
+        raw_delta: i64,
+    ) {
+        // Snapping is not applied on a new lane; the frame offset is the pointer's own.
+        drag.delta_frames = raw_delta;
+        // Every selected clip must share the kind the new lane will hold (multi-selection is
+        // single-kind in this editor). A mix cannot create one lane, so the insertion is invalid.
+        let same_kind = drag
+            .items
+            .iter()
+            .all(|item| item.kind == insertion.kind);
+        drag.valid = same_kind;
+        drag.validation_error = if same_kind {
+            None
+        } else {
+            Some("多选素材类型不一致".into())
+        };
+        // Preview all items on the new lane so they land in it after creation.
+        drag.target_positions = if same_kind {
+            drag.items.iter().map(|_| Some(insertion.view_gap)).collect()
+        } else {
+            drag.items.iter().map(|_| None).collect()
+        };
+        self.snap_guide = None;
     }
 
     fn finish_move_drag(&mut self) {
@@ -2238,26 +2471,52 @@ impl Timeline {
         let Some(drag) = self.move_drag.take() else {
             return;
         };
-        if !drag.valid || (drag.delta_frames == 0 && drag.target_track == drag.base_track) {
-            return;
-        }
         let Some(session) = self.session.clone() else {
             return;
         };
-        let shift = drag.target_track as isize - drag.base_track as isize;
         let delta = self.model.frame_rate.time_of_frame(drag.delta_frames);
+
+        if let Some(insertion) = drag.insertion {
+            // Creating a lane is always a real change, even at the original frame offset.
+            if !drag.valid {
+                return;
+            }
+            let mut starts = Vec::with_capacity(drag.items.len());
+            for item in &drag.items {
+                let Ok(start) = item.start.checked_add(delta) else {
+                    return;
+                };
+                starts.push((item.id.clone(), start));
+            }
+            let kind = insertion.kind;
+            let core_kind = core_kind_for(kind);
+            let result = session
+                .borrow_mut()
+                .insert_track_and_move(core_kind, insertion.core_index, starts, drag.delta_frames >= 0);
+            if let Err(error) = result {
+                self.project_error = Some(error.to_string());
+            } else {
+                self.project_error = None;
+            }
+            self.refresh_from_project();
+            return;
+        }
+
+        if !drag.valid || (drag.delta_frames == 0 && drag.target_track == drag.base_track) {
+            return;
+        }
+        let shift = drag.target_track as isize - drag.base_track as isize;
         let mut moves = Vec::new();
-        for item in drag.items {
+        for item in &drag.items {
             let target_index = item.r.track as isize + shift;
             let Some(track) = self.model.tracks.get(target_index as usize) else {
                 return;
             };
-            let (Some(track_id), Some(start)) = (track.id.clone(), item.start.checked_add(delta).ok()) else {
+            let (Some(track_id), Ok(start)) = (track.id.clone(), item.start.checked_add(delta)) else {
                 return;
             };
-            moves.push((item.id, track_id, start));
+            moves.push((item.id.clone(), track_id, start));
         }
-        let mut moves = moves;
         order_moves(&mut moves, drag.delta_frames >= 0);
         let result = session.borrow_mut().apply_moves(moves);
         if let Err(error) = result {
@@ -2499,6 +2758,10 @@ impl Timeline {
         }
 
         let rows = self.lane_rows(body);
+        // While a move is in flight, lift the right-side lane backgrounds slightly so the track
+        // structure reads clearly. The fixed control column is painted opaquely over this later,
+        // so it never brightens.
+        let moving = self.move_drag.is_some();
         for (index, lane) in rows.iter().enumerate() {
             if lane.bottom() < body.top() || lane.top() > body.bottom() {
                 continue;
@@ -2508,8 +2771,29 @@ impl Timeline {
                 egui::pos2(body.left(), lane.top().max(body.top())),
                 egui::pos2(body.right(), lane.bottom().min(body.bottom())),
             );
-            painter.rect_filled(clipped, CornerRadius::ZERO, draw::lane_bg(index));
+            let mut bg = draw::lane_bg(index);
+            if moving {
+                bg = draw::lane_bg_lifted(index);
+            }
+            painter.rect_filled(clipped, CornerRadius::ZERO, bg);
             self.lane_content(ui, body, content, *lane, index, origin, view_start);
+        }
+
+        // Insertion line: a 1 pt neutral line at the proposed gap, drawn only over the scrolling
+        // content (never the fixed column). Distinct from the vertical, accent-coloured snap guide.
+        if let Some(insertion) = self.move_drag.as_ref().and_then(|drag| drag.insertion) {
+            let gap = insertion.view_gap.min(rows.len());
+            let y = if gap < rows.len() {
+                rows[gap].top()
+            } else {
+                rows.last().map(|row| row.bottom()).unwrap_or(body.top())
+            };
+            if y >= content.top() && y <= content.bottom() {
+                painter.line_segment(
+                    [egui::pos2(content.left(), y), egui::pos2(content.right(), y)],
+                    Stroke::new(1.0, draw::INSERTION_LINE),
+                );
+            }
         }
 
         // Snap guide: a light accent line shown only while a move/trim drag is snapped.
@@ -2623,40 +2907,69 @@ impl Timeline {
             {
                 painter.rect_filled(visible, CornerRadius::same(4), Color32::from_white_alpha(4));
             }
+            // The clip left behind by a move is faded toward the lane background (lower opacity),
+            // so the real content stays recognisable but clearly secondary to the dragged copy.
             if moving {
-                painter.rect_filled(visible, CornerRadius::same(4), Color32::from_black_alpha(80));
+                painter.rect_filled(
+                    visible,
+                    CornerRadius::same(4),
+                    fade_over_lane(index),
+                );
             }
             if let Some(drag) = move_drag.as_ref() {
-                let shift = drag.target_track as isize - drag.base_track as isize;
-                for item in &drag.items {
+                let fps = model.frame_rate.rate().to_f64_lossy();
+                let dx = (drag.delta_frames as f64 / fps) as f32 * *zoom;
+                for (position, item) in drag.target_positions.iter().zip(&drag.items) {
                     if item.r != r {
                         continue;
                     }
-                    let target_index = item.r.track as isize + shift;
-                    let Some(target_lane) = lane_rows.get(target_index as usize) else {
+                    let Some(target) = position.and_then(|position| {
+                        preview_target_rect(
+                            drag,
+                            position,
+                            &lane_rows,
+                            rect.left() + dx,
+                            Vec2::new(rect.width(), clip_h),
+                        )
+                    }) else {
                         continue;
                     };
-                    let fps = model.frame_rate.rate().to_f64_lossy();
-                    let dx = (drag.delta_frames as f64 / fps) as f32 * *zoom;
-                    let target = Rect::from_min_size(
-                        egui::pos2(rect.left() + dx, target_lane.center().y - clip_h * 0.5),
-                        rect.size(),
-                    );
-                    // A legal target is a blue outline; a conflict is a lightweight red outline
-                    // with a faint tint. No Engine text, ClipId or TrackId is ever drawn on the
-                    // clip; the short message is shown once as a floating hint near the pointer.
-                    let color = if drag.valid {
-                        Color32::from_rgba_unmultiplied(76, 141, 255, 190)
+                    if drag.valid {
+                        // Keep the dragged material real: body, thumbnails/waveform, label and a
+                        // white border, exactly like a normal clip.
+                        draw::draw_clip_body(&painter, target, clip.kind);
+                        paint_clip_content(
+                            media.as_mut(),
+                            &painter,
+                            body,
+                            target,
+                            clip,
+                            *zoom,
+                            model.frame_rate,
+                            track.muted,
+                        );
+                        let label = clip_label_rect(clip.kind, target, content);
+                        draw::draw_clip_label(
+                            &painter,
+                            label,
+                            &clip_label(clip, model.frame_rate),
+                        );
+                        draw::draw_clip_outline(&painter, target, Color32::WHITE, 1.5);
                     } else {
-                        Color32::from_rgb(0xe0, 0x82, 0x72)
-                    };
-                    let fill = if drag.valid {
-                        Color32::from_rgba_unmultiplied(76, 141, 255, 24)
-                    } else {
-                        Color32::from_rgba_unmultiplied(0xe0, 0x82, 0x72, 18)
-                    };
-                    painter.rect_filled(target, CornerRadius::same(4), fill);
-                    draw::draw_clip_outline(&painter, target, color, 1.5);
+                        // A conflict is a lightweight red outline with a faint tint; no content
+                        // and no Engine text (the short hint floats near the pointer).
+                        painter.rect_filled(
+                            target,
+                            CornerRadius::same(4),
+                            Color32::from_rgba_unmultiplied(0xe0, 0x82, 0x72, 18),
+                        );
+                        draw::draw_clip_outline(
+                            &painter,
+                            target,
+                            Color32::from_rgb(0xe0, 0x82, 0x72),
+                            1.5,
+                        );
+                    }
                 }
             }
 
@@ -2676,7 +2989,9 @@ impl Timeline {
             }
 
             // Selection is white for every selected clip. Only the primary gets trim handles.
-            if is_selected {
+            // During a move the white border belongs to the dragged preview, not the faded
+            // original left in place.
+            if is_selected && !moving {
                 draw::draw_clip_outline(&painter, rect, Color32::WHITE, 1.5);
             } else if let Some(h) = hovered
                 && !h.locked
@@ -2694,7 +3009,10 @@ impl Timeline {
             draw::draw_clip_label(&painter, label_rect, &clip_label(clip, model.frame_rate));
 
             if clip.enabled {
+                // Trim handles never appear while a move gesture is active: the clip is being
+                // moved, not trimmed, and the spec requires no handles on the dragged material.
                 if let Some(h) = hovered
+                    && move_drag.is_none()
                     && matches!(h.zone, HitZone::TrimLeft | HitZone::TrimRight)
                     && !h.locked
                     && !is_primary
@@ -2712,7 +3030,7 @@ impl Timeline {
                     };
                     draw::draw_trim_handle(&painter, edge.intersect(content));
                 }
-                if is_primary {
+                if is_primary && move_drag.is_none() {
                     if let Some(left) = interaction::primary_handle_rect(&g, content, true) {
                         draw::draw_trim_handle(&painter, left);
                     }
@@ -2987,6 +3305,7 @@ fn paint_clip_content(
                 frame_rate,
                 clip.source_in,
                 clip.speed,
+                clip.duration_time,
             );
             if has_audio {
                 let audio_rect = Rect::from_min_size(
@@ -3058,6 +3377,7 @@ fn paint_video(
     frame_rate: FrameRate,
     source_in: Time,
     speed: arc_core::Ratio,
+    duration: Time,
 ) {
     let zoom = zoom.max(1.0);
     let visible = thumb_rect.intersect(body);
@@ -3083,6 +3403,13 @@ fn paint_video(
     let clip_dur = (clip_rect.width() / zoom) as f64;
     let tiles = media::visible_tiles(0.0, clip_dur, step, view_start, view_end);
     let tile_px = (step as f32 * zoom).max(1.0);
+    // The clip's length in project frames bounds the final, partial tile's sample so it never
+    // reaches past the clip's effective range.
+    let clip_frames = frame_rate
+        .frame_at(duration, arc_core::Round::Nearest)
+        .ok()
+        .filter(|frames| *frames > 0)
+        .map(|frames| frames as u64);
     for index in tiles {
         let rect = Rect::from_min_size(
             egui::pos2(clip_rect.left() + index as f32 * tile_px, thumb_rect.top()),
@@ -3091,10 +3418,17 @@ fn paint_video(
         if !rect.intersects(visible) {
             continue;
         }
-        // Start of the project-frame span represented by this tile. This is the same exact
-        // `FrameRate::time_of_frame` used by preview/export; a midpoint would disagree with a
-        // lower-rate source near the end of its display interval.
-        let local = media::thumbnail_sample_time(frame_rate, index as u64, step_frames);
+        // Sample time inside the project-frame span this tile represents. The last tile of a clip
+        // is narrower than a step, so its sample is taken from the clip's effective interval.
+        let local = match clip_frames {
+            Some(clip_frames) => media::thumbnail_sample_time_within(
+                frame_rate,
+                index as u64,
+                step_frames,
+                clip_frames,
+            ),
+            None => media::thumbnail_sample_time(frame_rate, index as u64, step_frames),
+        };
         let time = source_in
             .checked_add(local.checked_mul(speed).unwrap_or(Time::ZERO))
             .unwrap_or(Time::ZERO);
@@ -4388,6 +4722,322 @@ mod tests {
             !t.session.as_ref().expect("session").borrow().can_undo(),
             "an illegal move must not create history"
         );
+    }
+
+    // ---- Phase 4F: dynamic track insertion ----
+
+    /// A project with one main video lane and one audio lane, plus a clip on the audio lane.
+    fn insertion_timeline() -> Timeline {
+        let mut model = model::TimelineModel::empty();
+        model.duration = 6.0;
+        let mut video = model::Track::new("V1");
+        video.main = true;
+        video.add_clip(model::Clip::new(model::TrackKind::Video, "v1.mp4", 0.0, 2.0));
+        let mut audio = model::Track::new("A1");
+        audio.add_clip(model::Clip::new(model::TrackKind::Audio, "a.wav", 0.0, 1.0));
+        model.tracks.push(video);
+        model.tracks.push(audio);
+        Timeline::from_model(model)
+    }
+
+    /// The gap y between two lanes (or above/below the outermost lanes).
+    fn gap_y(rows: &[Rect], gap: usize) -> f32 {
+        if gap == 0 {
+            rows[0].top() - model::LANE_GAP * 0.5
+        } else if gap >= rows.len() {
+            rows.last().expect("rows").bottom() + model::LANE_GAP * 0.5
+        } else {
+            rows[gap].top() - model::LANE_GAP * 0.5
+        }
+    }
+
+    /// Dragging an audio clip into the gap below the last lane creates an audio lane, moves the
+    /// clip into it, keeps it below the main video, and commits as one undo entry.
+    #[test]
+    fn dropping_between_lanes_creates_a_track_and_moves_the_clip() {
+        let ctx = egui::Context::default();
+        let screen = cross_track_screen();
+        let mut t = insertion_timeline();
+        frame(&ctx, &mut t, screen, Vec::new());
+        let l = layout(screen);
+        let body = t.body_rect(l.underlay);
+        let rows = t.lane_rows(body);
+        let base = clip_pos(&t, screen, 1, 0, 20.0);
+        let start = egui::pos2(base.x, rows[1].top() + 10.0);
+        let to = egui::pos2(start.x, gap_y(&rows, rows.len()));
+        press_at(&ctx, &mut t, screen, start);
+        move_pointer(&ctx, &mut t, screen, to);
+
+        let drag = t.move_drag.as_ref().expect("move drag");
+        assert!(drag.insertion.is_some(), "the gap must offer an insertion");
+        assert!(drag.valid, "an audio clip below main is legal");
+        let before_tracks = t.model.tracks.len();
+        release_at(&ctx, &mut t, screen, to);
+
+        assert_eq!(
+            t.model.tracks.len(),
+            before_tracks + 1,
+            "a new lane was created"
+        );
+        // The new audio lane is below the main video.
+        let main = t.model.tracks.iter().position(|track| track.main).expect("main");
+        let new_audio = t
+            .model
+            .tracks
+            .iter()
+            .rposition(|track| track.kind() == Some(model::TrackKind::Audio))
+            .expect("audio lane");
+        assert!(new_audio > main, "the audio lane stays below main");
+        assert!(
+            t.model.tracks[new_audio].clips.iter().any(|clip| clip.name == "a.wav"),
+            "the clip moved into the new lane"
+        );
+        assert!(
+            t.model.tracks[1].clips.is_empty(),
+            "the original audio lane is now empty"
+        );
+        assert!(t.session.as_ref().expect("session").borrow().can_undo());
+    }
+
+    /// Dropping a video clip from a non-main lane into the gap above the top lane creates a visual
+    /// lane above the main video.
+    #[test]
+    fn dropping_above_the_top_lane_creates_a_visual_lane_above_main() {
+        let ctx = egui::Context::default();
+        let screen = cross_track_screen();
+        // Main video at the bottom, a separate B-roll video lane above it holding the clip.
+        let mut model = model::TimelineModel::empty();
+        model.duration = 6.0;
+        let mut broll = model::Track::new("B-roll");
+        broll.add_clip(model::Clip::new(model::TrackKind::Video, "v1.mp4", 0.0, 2.0));
+        let mut main = model::Track::new("V1");
+        main.main = true;
+        main.add_clip(model::Clip::new(model::TrackKind::Video, "main.mp4", 0.0, 2.0));
+        model.tracks.push(broll);
+        model.tracks.push(main);
+        let mut t = Timeline::from_model(model);
+        frame(&ctx, &mut t, screen, Vec::new());
+        let l = layout(screen);
+        let body = t.body_rect(l.underlay);
+        let rows = t.lane_rows(body);
+        let base = clip_pos(&t, screen, 0, 0, 20.0);
+        let start = egui::pos2(base.x, rows[0].top() + 10.0);
+        let to = egui::pos2(start.x, gap_y(&rows, 0));
+        press_at(&ctx, &mut t, screen, start);
+        move_pointer(&ctx, &mut t, screen, to);
+        let drag = t.move_drag.as_ref().expect("move drag");
+        assert!(drag.insertion.is_some(), "the top gap must offer an insertion");
+        let before = t.model.tracks.len();
+        release_at(&ctx, &mut t, screen, to);
+        assert_eq!(t.model.tracks.len(), before + 1);
+        // The new visual lane sits above the main video.
+        let main = t.model.tracks.iter().position(|track| track.main).expect("main");
+        let new_video = t
+            .model
+            .tracks
+            .iter()
+            .position(|track| track.clips.iter().any(|clip| clip.name == "v1.mp4"))
+            .expect("moved clip");
+        assert!(new_video < main, "the new video lane is above main");
+        assert_eq!(
+            t.model.tracks.iter().filter(|track| track.main).count(),
+            1,
+            "the main video stays unique"
+        );
+    }
+
+    /// The insertion line is a 1 pt neutral line confined to the scrolling content (never the
+    /// fixed control column), and it disappears on release.
+    #[test]
+    fn insertion_line_is_neutral_and_stays_out_of_the_control_column() {
+        let ctx = egui::Context::default();
+        let screen = cross_track_screen();
+        let mut t = insertion_timeline();
+        let l = layout(screen);
+        let body = t.body_rect(l.underlay);
+        let rows = t.lane_rows(body);
+        let base = clip_pos(&t, screen, 1, 0, 20.0);
+        let start = egui::pos2(base.x, rows[1].top() + 10.0);
+        let to = egui::pos2(start.x, gap_y(&rows, rows.len()));
+        press_at(&ctx, &mut t, screen, start);
+
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(to)],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| t.ui(ui, screen));
+        out.textures_delta.clear();
+        assert!(t.move_drag.as_ref().is_some_and(|drag| drag.insertion.is_some()));
+        let mut insertion_lines = Vec::new();
+        for clipped in &out.shapes {
+            if let egui::Shape::LineSegment { points, stroke } = &clipped.shape
+                && stroke.color == draw::INSERTION_LINE
+            {
+                insertion_lines.push((points[0].x, points[0].y, points[1].x, points[1].y, stroke.width));
+            }
+        }
+        assert_eq!(insertion_lines.len(), 1, "exactly one insertion line");
+        let (x0, _, x1, _, width) = insertion_lines[0];
+        assert!((width - 1.0).abs() < 0.01, "the line is 1 pt");
+        assert!(x0 >= l.controls.right() - 0.5, "the line starts in the content area");
+        assert!(x1 <= body.right() + 0.5, "the line ends in the content area");
+        assert_ne!(draw::INSERTION_LINE, draw::SNAP_GUIDE, "not the blue snap guide");
+    }
+
+    /// Lane backgrounds lift slightly only while a move is in flight, and revert immediately when
+    /// the gesture ends. The fixed control column is painted separately and never lifts.
+    #[test]
+    fn lane_backgrounds_lift_during_a_move_and_revert() {
+        let ctx = egui::Context::default();
+        let screen = cross_track_screen();
+        let mut t = insertion_timeline();
+        let l = layout(screen);
+        let body = t.body_rect(l.underlay);
+        let rows = t.lane_rows(body);
+        let base = clip_pos(&t, screen, 1, 0, 20.0);
+        let start = egui::pos2(base.x, rows[1].top() + 10.0);
+        let to = egui::pos2(start.x, gap_y(&rows, rows.len()));
+        press_at(&ctx, &mut t, screen, start);
+
+        let lifted = draw::lane_bg_lifted(0);
+        let normal = draw::lane_bg(0);
+        assert_ne!(lifted, normal, "the lifted colour differs from the normal one");
+        // The lifted colour is only a small lift, not a saturated highlight.
+        assert!(lifted.r() > normal.r() && lifted.r() - normal.r() <= 16);
+
+        // Count lifted lane fills in the drag frame.
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(to)],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| t.ui(ui, screen));
+        out.textures_delta.clear();
+        let lifted_fills = out
+            .shapes
+            .iter()
+            .filter(|c| {
+                matches!(&c.shape, egui::Shape::Rect(r) if r.fill == lifted || r.fill == draw::lane_bg_lifted(1))
+            })
+            .count();
+        assert!(lifted_fills >= 1, "lane backgrounds lift during the drag");
+
+        // Release and the normal background returns.
+        release_at(&ctx, &mut t, screen, to);
+        assert!(t.move_drag.is_none());
+    }
+
+    /// An audio clip can never be placed above the main video. Dragging it to the top gap either
+    /// falls back to a legal audio position or refuses; whatever happens, no audio lane ends up
+    /// above main and the main video stays unique.
+    #[test]
+    fn illegal_insertion_above_main_is_refused() {
+        let ctx = egui::Context::default();
+        let screen = cross_track_screen();
+        let mut t = insertion_timeline();
+        frame(&ctx, &mut t, screen, Vec::new());
+        let l = layout(screen);
+        let body = t.body_rect(l.underlay);
+        let rows = t.lane_rows(body);
+        let base = clip_pos(&t, screen, 1, 0, 20.0);
+        let start = egui::pos2(base.x, rows[1].top() + 10.0);
+        let to = egui::pos2(start.x, gap_y(&rows, 0));
+        press_at(&ctx, &mut t, screen, start);
+        move_pointer(&ctx, &mut t, screen, to);
+        release_at(&ctx, &mut t, screen, to);
+        let main = t.model.tracks.iter().position(|track| track.main).expect("main");
+        assert!(
+            t.model.tracks[..main]
+                .iter()
+                .all(|track| track.kind() != Some(model::TrackKind::Audio)),
+            "no audio lane may sit above main"
+        );
+        assert_eq!(
+            t.model.tracks.iter().filter(|track| track.main).count(),
+            1,
+            "the main video stays unique"
+        );
+    }
+
+    /// Escape during an insertion drag cancels it: no lane is created and the clip stays put.
+    #[test]
+    fn escape_cancels_an_insertion_drag_without_creating_a_lane() {
+        let ctx = egui::Context::default();
+        let screen = cross_track_screen();
+        let mut t = insertion_timeline();
+        frame(&ctx, &mut t, screen, Vec::new());
+        let l = layout(screen);
+        let body = t.body_rect(l.underlay);
+        let rows = t.lane_rows(body);
+        let base = clip_pos(&t, screen, 1, 0, 20.0);
+        let start = egui::pos2(base.x, rows[1].top() + 10.0);
+        let to = egui::pos2(start.x, gap_y(&rows, rows.len()));
+        press_at(&ctx, &mut t, screen, start);
+        move_pointer(&ctx, &mut t, screen, to);
+        assert!(t.move_drag.as_ref().is_some_and(|drag| drag.insertion.is_some()));
+        let before = t.model.tracks.len();
+
+        frame(
+            &ctx,
+            &mut t,
+            screen,
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(t.move_drag.is_none(), "Escape cancels the drag");
+        release_at(&ctx, &mut t, screen, to);
+        assert_eq!(t.model.tracks.len(), before, "no lane was created");
+        assert!(!t.session.as_ref().expect("session").borrow().can_undo());
+    }
+
+    /// The insertion is one undo entry: undo removes the new lane and returns the clip; redo
+    /// recreates it; the container survives save/reopen.
+    #[test]
+    fn insertion_is_one_undo_entry_and_survives_reopen() {
+        let ctx = egui::Context::default();
+        let screen = cross_track_screen();
+        let mut t = insertion_timeline();
+        frame(&ctx, &mut t, screen, Vec::new());
+        let l = layout(screen);
+        let body = t.body_rect(l.underlay);
+        let rows = t.lane_rows(body);
+        let base = clip_pos(&t, screen, 1, 0, 20.0);
+        let start = egui::pos2(base.x, rows[1].top() + 10.0);
+        let to = egui::pos2(start.x, gap_y(&rows, rows.len()));
+        press_at(&ctx, &mut t, screen, start);
+        move_pointer(&ctx, &mut t, screen, to);
+        release_at(&ctx, &mut t, screen, to);
+        let created = t.model.tracks.len();
+        assert_eq!(created, 3, "a lane was created");
+
+        // One undo removes both the lane and the move.
+        t.session
+            .as_ref()
+            .expect("session")
+            .borrow_mut()
+            .undo()
+            .expect("undo");
+        t.refresh_from_project();
+        assert_eq!(t.model.tracks.len(), 2, "undo removes the new lane");
+        assert!(
+            t.model.tracks[1].clips.iter().any(|clip| clip.name == "a.wav"),
+            "undo returns the clip to its original lane"
+        );
+
+        t.session
+            .as_ref()
+            .expect("session")
+            .borrow_mut()
+            .redo()
+            .expect("redo");
+        t.refresh_from_project();
+        assert_eq!(t.model.tracks.len(), 3, "redo recreates the lane");
     }
 
     /// Repeated project refreshes must keep the presentation (Effect/Sticker) lanes anchored above

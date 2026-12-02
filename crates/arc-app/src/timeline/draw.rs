@@ -46,6 +46,18 @@ pub fn lane_bg(index: usize) -> Color32 {
     if index % 2 == 0 { LANE_BG_A } else { LANE_BG_B }
 }
 
+/// Neutral light-grey horizontal line marking a proposed new lane between two lanes. Deliberately
+/// not the blue accent (that is the snap guide) and not a coloured band.
+pub const INSERTION_LINE: Color32 = Color32::from_rgb(0x9a, 0x9f, 0xa8);
+
+/// Slightly lifted lane background used only while a move is in flight, so the track structure
+/// reads more clearly. It is a small, uniform lift, not a coloured highlight.
+pub fn lane_bg_lifted(index: usize) -> Color32 {
+    let base = lane_bg(index);
+    let lift = |c: u8| c.saturating_add(0x0a);
+    Color32::from_rgb(lift(base.r()), lift(base.g()), lift(base.b()))
+}
+
 /// Boundary between the fixed control column and the scrolling canvas: a hairline at the column's
 /// right edge plus a short, soft shadow that falls on the canvas, so the column reads as a layer
 /// above the timeline instead of an equal neighbour.

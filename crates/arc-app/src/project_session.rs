@@ -268,6 +268,41 @@ impl ProjectSession {
         Ok(committed)
     }
 
+    /// Create a new lane and move clips into it as one atomic batch: one undo entry, one revision
+    /// and one save. The new `TrackId` is generated up front so the move commands can target it in
+    /// the same batch; the Engine validates the whole batch and rejects it as a unit on any error.
+    pub fn insert_track_and_move(
+        &mut self,
+        kind: arc_core::model::TrackKind,
+        index: usize,
+        moves: Vec<(ClipId, arc_core::Time)>,
+        forward: bool,
+    ) -> Result<Committed, SessionError> {
+        let track = TrackId::generate();
+        let mut commands = vec![Command::TrackAdd {
+            id: Some(track.clone()),
+            kind,
+            name: None,
+            index: Some(index),
+        }];
+        let mut moves = moves;
+        // Rightward moves apply from the rightmost clip; leftward from the leftmost.
+        moves.sort_by(|a, b| {
+            a.1.to_f64_lossy()
+                .partial_cmp(&b.1.to_f64_lossy())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        if forward {
+            moves.reverse();
+        }
+        commands.extend(moves.into_iter().map(|(clip, start)| Command::MoveClip {
+            clip,
+            track: Some(track.clone()),
+            start: TimeInput::Exact(start),
+        }));
+        self.commit_commands(commands, "insert track")
+    }
+
     /// One atomic batch split at `at`; the Engine generates the new `ClipId`/`EffectId`s.
     pub fn split_clips(
         &mut self,
@@ -915,6 +950,51 @@ mod tests {
         assert_eq!(mapped.tracks[0].clips[0].id, Some(clip_id));
         assert_eq!(mapped.tracks[0].clips[0].audio, edit);
         assert!(mapped.tracks.iter().any(|track| track.main));
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Creating a lane and moving a clip into it is one atomic batch: one undo entry, one revision,
+    /// and it survives save/reopen. The new lane is inserted at the requested core index.
+    #[test]
+    fn insert_track_and_move_is_one_undo_entry_and_survives_reopen() {
+        let (path, clip_id) = fixture();
+        let mut s = ProjectSession::open(&path).expect("open");
+        let tracks_before = s.project().sequence().map(|seq| seq.tracks.len()).unwrap_or(0);
+        let revision_before = s.engine.revision();
+        s.insert_track_and_move(
+            CoreTrackKind::Audio,
+            tracks_before,
+            vec![(clip_id.clone(), Time::new(1, 1).unwrap())],
+            true,
+        )
+        .expect("insert");
+        // One lane was added and the clip moved into it, in a single revision.
+        assert_eq!(
+            s.project().sequence().map(|seq| seq.tracks.len()),
+            Some(tracks_before + 1)
+        );
+        assert_eq!(s.engine.revision(), revision_before + 1);
+        let last_track = s
+            .project()
+            .sequence()
+            .and_then(|seq| seq.tracks.last().cloned())
+            .expect("new lane");
+        assert_eq!(last_track.kind, CoreTrackKind::Audio);
+        assert!(last_track.clips.iter().any(|clip| clip.id == clip_id));
+
+        // A single undo removes both the lane and the move.
+        s.undo().expect("undo");
+        assert_eq!(
+            s.project().sequence().map(|seq| seq.tracks.len()),
+            Some(tracks_before)
+        );
+        s.redo().expect("redo");
+        drop(s);
+        let reopened = ProjectSession::open(&path).expect("reopen");
+        assert_eq!(
+            reopened.project().sequence().map(|seq| seq.tracks.len()),
+            Some(tracks_before + 1)
+        );
         let _ = std::fs::remove_file(path);
     }
 

@@ -54,6 +54,20 @@ VFR index. The cache is correct once an interval is decoded; the first tile in a
 costs one probe decode. This is acceptable for the current thumbnail path and is recorded in the
 T1 report.
 
+## T4 — Partial last thumbnail tile samples past the clip's valid range — FIXED
+
+**Status:** fixed in Phase 4F (2026-12-02). **Priority:** low/medium.
+
+`paint_video` builds each tile as a fixed-width rectangle, so the final tile of a clip can be
+narrower than the tile step (the clip ends part-way through it). `thumbnail_sample_time` sampled the
+**midpoint of the full tile span**, which for that partial tile could fall beyond the clip's real
+duration (into the part of the tile the clip does not cover).
+
+**Fix:** `thumbnail_sample_time_within(rate, tile, step, clip_frames)` samples the midpoint of the
+clip's *effective* interval `[tile_start, min(tile_start + step, clip_end))`; `paint_video` passes
+the clip's length in project frames. Full tiles and 1-frame tiles keep their verified sampling.
+Covered by `partial_last_tile_samples_within_the_clip`.
+
 ## T2 — Idle continuous repaint / CPU (optimize later)
 
 **Status:** open. **Priority:** medium.

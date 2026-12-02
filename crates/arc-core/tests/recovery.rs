@@ -34,6 +34,7 @@ fn setup() -> Vec<Command> {
             kind: TrackKind::Video,
             name: None,
             index: None,
+            user_created: false,
         },
         Command::AssetImport {
             id: Some(asset()),
@@ -412,6 +413,7 @@ fn snapshots_from_another_project_are_ignored() {
             kind: TrackKind::Video,
             name: None,
             index: None,
+            user_created: false,
         }],
     );
     a.save().expect("save A");
@@ -447,6 +449,7 @@ fn snapshots_from_another_project_are_ignored() {
             kind: TrackKind::Video,
             name: None,
             index: None,
+            user_created: false,
         }],
     );
     b.save().expect("save B");

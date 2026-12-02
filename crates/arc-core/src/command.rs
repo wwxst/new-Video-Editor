@@ -92,6 +92,9 @@ pub enum Command {
         /// Insert position (0 = bottom). Default: top.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         index: Option<usize>,
+        /// Mark the new track as user-created so it survives becoming empty.
+        #[serde(default, skip_serializing_if = "is_false")]
+        user_created: bool,
     },
     #[serde(rename = "track.remove")]
     TrackRemove { track: TrackId },
@@ -442,6 +445,10 @@ fn all_transition_ids(seq: &Sequence) -> impl Iterator<Item = TransitionId> + '_
         .flat_map(|t| t.transitions.iter().map(|x| x.id.clone()))
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 fn finite(v: f64, what: &str) -> CmdResult<f64> {
     if v.is_finite() {
         Ok(v)
@@ -474,6 +481,7 @@ pub fn apply_command(
             kind,
             name,
             index,
+            user_created,
         } => {
             let seq = seq_mut(p)?;
             let new_id = id.clone().unwrap_or_else(TrackId::generate);
@@ -495,6 +503,7 @@ pub fn apply_command(
                 locked: false,
                 opacity: 1.0,
                 main: false,
+                user_created: *user_created,
                 gain_db: 0.0,
                 muted: false,
                 clips: Vector::new(),

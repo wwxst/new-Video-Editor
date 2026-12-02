@@ -135,6 +135,12 @@ pub struct Track {
     /// Exactly one video track may be the main track. Older projects have none.
     #[serde(default)]
     pub main: bool,
+    /// Set when the user explicitly created the track. Such a track is kept even when it becomes
+    /// empty; auto-created and imported tracks are reclaimed when their last clip leaves. A track
+    /// created by dropping a clip into a gap starts empty only for the instant between the
+    /// `TrackAdd` and its `MoveClip`, so it is not user-created.
+    #[serde(default)]
+    pub user_created: bool,
     /// Audio tracks: track gain in dB.
     #[serde(default)]
     pub gain_db: f64,

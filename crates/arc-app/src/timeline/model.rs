@@ -197,6 +197,8 @@ pub struct Track {
     pub visible: bool,
     pub muted: bool,
     pub main: bool,
+    /// The core track was explicitly created by the user; kept even when it becomes empty.
+    pub user_created: bool,
 }
 
 impl Track {
@@ -210,6 +212,7 @@ impl Track {
             visible: true,
             muted: false,
             main: false,
+            user_created: false,
         }
     }
 
@@ -416,6 +419,7 @@ impl TimelineModel {
             track.locked = source.locked;
             track.visible = source.enabled;
             track.muted = source.muted;
+            track.user_created = source.user_created;
             for clip in &source.clips {
                 let asset = clip
                     .asset
@@ -498,6 +502,7 @@ impl TimelineModel {
                 locked: track.locked,
                 opacity: 1.0,
                 main: track.main,
+                user_created: track.user_created,
                 gain_db: 0.0,
                 muted: track.muted,
                 clips: Default::default(),

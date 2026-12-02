@@ -87,18 +87,21 @@ pub fn engine_with_media() -> Engine {
             kind: arc_core::model::TrackKind::Video,
             name: None,
             index: None,
+            user_created: false,
         },
         Command::TrackAdd {
             id: Some("tr_v2".parse_id()),
             kind: arc_core::model::TrackKind::Video,
             name: None,
             index: None,
+            user_created: false,
         },
         Command::TrackAdd {
             id: Some("tr_a1".parse_id()),
             kind: arc_core::model::TrackKind::Audio,
             name: None,
             index: None,
+            user_created: false,
         },
         Command::AssetImport {
             id: Some(arc_core::ids::AssetId::parse("as_a").expect("id")),

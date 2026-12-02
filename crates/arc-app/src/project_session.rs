@@ -254,6 +254,7 @@ impl ProjectSession {
                 start: TimeInput::Exact(start),
             })
             .collect();
+        let commands = self.with_reclaims(commands, &[]);
         let committed = self
             .engine
             .apply(ApplyRequest {
@@ -266,6 +267,75 @@ impl ProjectSession {
         self.dirty = true;
         self.save().map_err(SessionError::Save)?;
         Ok(committed)
+    }
+
+    /// Append a `TrackRemove` for every track that will be empty after this batch and is safe to
+    /// reclaim. A track is kept when it is the main video, was explicitly created by the user, is
+    /// locked, or is an Effect/Sticker presentation lane (those are not core tracks at all). The
+    /// tracks that will *receive* a clip (`targets`) are never reclaimed. This runs in the same
+    /// atomic batch as the edits, so undo/redo restore the exact tracks; it is not a UI-level hide.
+    fn with_reclaims(
+        &self,
+        mut commands: Vec<Command>,
+        targets: &[TrackId],
+    ) -> Vec<Command> {
+        let project = self.engine.snapshot();
+        let Some(sequence) = project.sequence() else {
+            return commands;
+        };
+        // Clip -> current track, so a command can be attributed to its source.
+        let mut clip_track: std::collections::HashMap<ClipId, TrackId> =
+            std::collections::HashMap::new();
+        for track in sequence.tracks.iter() {
+            for clip in track.clips.iter() {
+                clip_track.insert(clip.id.clone(), track.id.clone());
+            }
+        }
+        // Per-track net change in clip count after the batch. A same-track move keeps the count; a
+        // cross-track move subtracts from the source and adds to the target; a remove subtracts.
+        let mut delta: std::collections::HashMap<TrackId, i64> =
+            std::collections::HashMap::new();
+        for command in &commands {
+            match command {
+                Command::MoveClip { clip, track, .. } => {
+                    let source = clip_track.get(clip);
+                    if source == track.as_ref() {
+                        continue;
+                    }
+                    if let Some(source) = source {
+                        *delta.entry(source.clone()).or_default() -= 1;
+                    }
+                    if let Some(target) = track {
+                        *delta.entry(target.clone()).or_default() += 1;
+                    }
+                }
+                Command::RemoveClip { clip, .. } => {
+                    if let Some(source) = clip_track.get(clip) {
+                        *delta.entry(source.clone()).or_default() -= 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for track in sequence.tracks.iter() {
+            // Main, user-created and locked lanes are kept; `TrackRemove` would also reject a
+            // locked lane and fail the whole batch, so never append one for it.
+            if track.main || track.user_created || track.locked {
+                continue;
+            }
+            // A track that receives clips is never reclaimed.
+            if targets.iter().any(|target| target == &track.id) {
+                continue;
+            }
+            let change = delta.get(&track.id).copied().unwrap_or(0);
+            let remaining = track.clips.len() as i64 + change;
+            if remaining <= 0 && change < 0 {
+                commands.push(Command::TrackRemove {
+                    track: track.id.clone(),
+                });
+            }
+        }
+        commands
     }
 
     /// Create a new lane and move clips into it as one atomic batch: one undo entry, one revision
@@ -284,6 +354,9 @@ impl ProjectSession {
             kind,
             name: None,
             index: Some(index),
+            // A lane created by dropping a clip into a gap is not a user-created empty lane; it
+            // is reclaimed if the clip later leaves.
+            user_created: false,
         }];
         let mut moves = moves;
         // Rightward moves apply from the rightmost clip; leftward from the leftmost.
@@ -300,6 +373,8 @@ impl ProjectSession {
             track: Some(track.clone()),
             start: TimeInput::Exact(start),
         }));
+        // Reclaim any source lane the move empties; never the lane just created.
+        let commands = self.with_reclaims(commands, std::slice::from_ref(&track));
         self.commit_commands(commands, "insert track")
     }
 
@@ -330,6 +405,8 @@ impl ProjectSession {
                 ripple: arc_core::Ripple::None,
             })
             .collect();
+        // Reclaim lanes left empty by the deletion (main, user-created and presentation lanes stay).
+        let commands = self.with_reclaims(commands, &[]);
         self.commit_commands(commands, "delete")
     }
 
@@ -610,6 +687,7 @@ mod tests {
             locked: false,
             opacity: 1.0,
             main: false,
+            user_created: false,
             gain_db: 0.0,
             muted: false,
             clips: Default::default(),
@@ -652,6 +730,7 @@ mod tests {
             locked: false,
             opacity: 1.0,
             main: true,
+            user_created: false,
             gain_db: 0.0,
             muted: false,
             clips: Default::default(),
@@ -968,10 +1047,12 @@ mod tests {
             true,
         )
         .expect("insert");
-        // One lane was added and the clip moved into it, in a single revision.
+        // The new audio lane is created and the emptied source audio lane is reclaimed in the same
+        // batch, so the count is unchanged; the clip is in the new lane, in a single revision.
         assert_eq!(
             s.project().sequence().map(|seq| seq.tracks.len()),
-            Some(tracks_before + 1)
+            Some(tracks_before),
+            "one lane added, the emptied source reclaimed"
         );
         assert_eq!(s.engine.revision(), revision_before + 1);
         let last_track = s
@@ -982,18 +1063,25 @@ mod tests {
         assert_eq!(last_track.kind, CoreTrackKind::Audio);
         assert!(last_track.clips.iter().any(|clip| clip.id == clip_id));
 
-        // A single undo removes both the lane and the move.
+        // A single undo restores the source lane and removes the new one.
         s.undo().expect("undo");
         assert_eq!(
             s.project().sequence().map(|seq| seq.tracks.len()),
             Some(tracks_before)
+        );
+        assert!(
+            s.project()
+                .sequence()
+                .and_then(|seq| seq.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == clip_id))
+                .is_some(),
+            "the clip is back after undo"
         );
         s.redo().expect("redo");
         drop(s);
         let reopened = ProjectSession::open(&path).expect("reopen");
         assert_eq!(
             reopened.project().sequence().map(|seq| seq.tracks.len()),
-            Some(tracks_before + 1)
+            Some(tracks_before)
         );
         let _ = std::fs::remove_file(path);
     }

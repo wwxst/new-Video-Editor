@@ -283,9 +283,24 @@ enum SourceLimit {
     Duration(Time),
 }
 
+/// Geometric centre of the gap between the lane above and the lane below it. Gap 0 is above the
+/// first lane, gap `len` below the last; an inner gap is the midpoint of the inter-lane spacing.
+fn gap_centre_y(rows: &[Rect], gap: usize) -> f32 {
+    if rows.is_empty() {
+        return 0.0;
+    }
+    if gap == 0 {
+        rows[0].top() - model::LANE_GAP * 0.5
+    } else if gap >= rows.len() {
+        rows[rows.len() - 1].bottom() + model::LANE_GAP * 0.5
+    } else {
+        (rows[gap - 1].bottom() + rows[gap].top()) * 0.5
+    }
+}
+
 /// The rectangle a dragged clip is previewed in for a target lane index. For a lane target the
 /// lane exists; for an insertion target the new lane sits in a gap, so the preview is centred on
-/// the gap line (half above, half below) with the clip's normal size.
+/// the gap centre (its own full height, half above / half below) — a virtual new lane.
 fn preview_target_rect(
     drag: &MoveDrag,
     position: usize,
@@ -294,12 +309,7 @@ fn preview_target_rect(
     size: Vec2,
 ) -> Option<Rect> {
     let center_y = if let Some(insertion) = drag.insertion {
-        let gap = insertion.view_gap.min(lane_rows.len());
-        if gap < lane_rows.len() {
-            lane_rows[gap].top()
-        } else {
-            lane_rows.last()?.bottom()
-        }
+        gap_centre_y(lane_rows, insertion.view_gap.min(lane_rows.len()))
     } else {
         lane_rows.get(position)?.center().y
     };
@@ -894,12 +904,100 @@ impl Timeline {
             let content = Rect::from_min_max(egui::pos2(l.controls.right(), body.top()), body.max);
             draw::draw_marquee(&ui.painter().with_clip_rect(content), m.rect(content));
         }
+        // The floating drag preview sits above every lane, so it is never clipped to one lane.
+        self.draw_drag_overlay(ui, &l, body);
         self.move_conflict_hint(ui, &l, body);
         self.control_panel(ui, &l, body, &rows);
         // A lock/visibility toggle happens in the foreground layer. Drop any newly invalid
         // selection immediately; the canvas redraws the white border next frame.
         self.prune_selection();
         self.scrollbars(ui, &l, body);
+    }
+
+    /// Top-level floating preview of the clips being dragged. Drawn after every lane (in `ui`, just
+    /// before the fixed column) so no lane background can paint over it and it is never clipped to
+    /// one lane. It is confined to the scrolling content area (never the control column). A legal
+    /// target shows the real material with a white border; a conflict shows a red outline only.
+    fn draw_drag_overlay(&mut self, ui: &mut Ui, l: &Layout, body: Rect) {
+        let Some(drag) = self.move_drag.clone() else {
+            return;
+        };
+        let content = Rect::from_min_max(egui::pos2(l.controls.right(), body.top()), body.max);
+        // Clip to the content area: the preview must never spill into the fixed control column.
+        let painter = ui.painter().with_clip_rect(content);
+        let rows = self.lane_rows(body);
+        let origin = l.canvas.left();
+        let view_start = self.view_start();
+        let zoom = self.zoom;
+        let rate = self.model.frame_rate;
+        let fps = rate.rate().to_f64_lossy();
+        let dx = (drag.delta_frames as f64 / fps) as f32 * zoom;
+        let muted = |track: usize| {
+            self.model
+                .tracks
+                .get(track)
+                .is_some_and(|track| track.muted)
+        };
+        for (position, item) in drag.target_positions.iter().zip(&drag.items) {
+            let Some(position) = position else {
+                continue;
+            };
+            let Some(clip) = self
+                .model
+                .tracks
+                .get(item.r.track)
+                .and_then(|track| track.clips.get(item.r.clip))
+            else {
+                continue;
+            };
+            let clip_h = self
+                .model
+                .tracks
+                .get(item.r.track)
+                .and_then(|track| track.kind())
+                .map(|kind| kind.clip_height())
+                .unwrap_or(46.0);
+            let x = origin + ((clip.start - view_start) as f32 * zoom);
+            let w = (clip.duration as f32 * zoom).max(3.0);
+            let Some(target) = preview_target_rect(
+                &drag,
+                *position,
+                &rows,
+                x + dx,
+                Vec2::new(w, clip_h),
+            ) else {
+                continue;
+            };
+            let target_muted = muted(item.r.track);
+            if drag.valid {
+                draw::draw_clip_body(&painter, target, clip.kind);
+                paint_clip_content(
+                    self.media.as_mut(),
+                    &painter,
+                    content,
+                    target,
+                    clip,
+                    zoom,
+                    rate,
+                    target_muted,
+                );
+                let label = clip_label_rect(clip.kind, target, content);
+                draw::draw_clip_label(&painter, label, &clip_label(clip, rate));
+                draw::draw_clip_outline(&painter, target, Color32::WHITE, 1.5);
+            } else {
+                painter.rect_filled(
+                    target,
+                    CornerRadius::same(4),
+                    Color32::from_rgba_unmultiplied(0xe0, 0x82, 0x72, 18),
+                );
+                draw::draw_clip_outline(
+                    &painter,
+                    target,
+                    Color32::from_rgb(0xe0, 0x82, 0x72),
+                    1.5,
+                );
+            }
+        }
     }
 
     /// A short floating hint while a move is over an illegal target, plus the forbidden cursor.
@@ -2779,19 +2877,16 @@ impl Timeline {
             self.lane_content(ui, body, content, *lane, index, origin, view_start);
         }
 
-        // Insertion line: a 1 pt neutral line at the proposed gap, drawn only over the scrolling
-        // content (never the fixed column). Distinct from the vertical, accent-coloured snap guide.
+        // Insertion line: a neutral, slightly thick line at the geometric centre of the gap between
+        // the two lanes, drawn only over the scrolling content (never the fixed column). Distinct
+        // from the vertical, accent-coloured snap guide.
         if let Some(insertion) = self.move_drag.as_ref().and_then(|drag| drag.insertion) {
             let gap = insertion.view_gap.min(rows.len());
-            let y = if gap < rows.len() {
-                rows[gap].top()
-            } else {
-                rows.last().map(|row| row.bottom()).unwrap_or(body.top())
-            };
+            let y = gap_centre_y(&rows, gap);
             if y >= content.top() && y <= content.bottom() {
                 painter.line_segment(
                     [egui::pos2(content.left(), y), egui::pos2(content.right(), y)],
-                    Stroke::new(1.0, draw::INSERTION_LINE),
+                    Stroke::new(draw::INSERTION_LINE_W, draw::INSERTION_LINE),
                 );
             }
         }
@@ -2834,7 +2929,6 @@ impl Timeline {
         view_start: f64,
     ) {
         let painter = ui.painter().with_clip_rect(body);
-        let lane_rows = self.lane_rows(body);
         let Timeline {
             model,
             media,
@@ -2916,62 +3010,8 @@ impl Timeline {
                     fade_over_lane(index),
                 );
             }
-            if let Some(drag) = move_drag.as_ref() {
-                let fps = model.frame_rate.rate().to_f64_lossy();
-                let dx = (drag.delta_frames as f64 / fps) as f32 * *zoom;
-                for (position, item) in drag.target_positions.iter().zip(&drag.items) {
-                    if item.r != r {
-                        continue;
-                    }
-                    let Some(target) = position.and_then(|position| {
-                        preview_target_rect(
-                            drag,
-                            position,
-                            &lane_rows,
-                            rect.left() + dx,
-                            Vec2::new(rect.width(), clip_h),
-                        )
-                    }) else {
-                        continue;
-                    };
-                    if drag.valid {
-                        // Keep the dragged material real: body, thumbnails/waveform, label and a
-                        // white border, exactly like a normal clip.
-                        draw::draw_clip_body(&painter, target, clip.kind);
-                        paint_clip_content(
-                            media.as_mut(),
-                            &painter,
-                            body,
-                            target,
-                            clip,
-                            *zoom,
-                            model.frame_rate,
-                            track.muted,
-                        );
-                        let label = clip_label_rect(clip.kind, target, content);
-                        draw::draw_clip_label(
-                            &painter,
-                            label,
-                            &clip_label(clip, model.frame_rate),
-                        );
-                        draw::draw_clip_outline(&painter, target, Color32::WHITE, 1.5);
-                    } else {
-                        // A conflict is a lightweight red outline with a faint tint; no content
-                        // and no Engine text (the short hint floats near the pointer).
-                        painter.rect_filled(
-                            target,
-                            CornerRadius::same(4),
-                            Color32::from_rgba_unmultiplied(0xe0, 0x82, 0x72, 18),
-                        );
-                        draw::draw_clip_outline(
-                            &painter,
-                            target,
-                            Color32::from_rgb(0xe0, 0x82, 0x72),
-                            1.5,
-                        );
-                    }
-                }
-            }
+            // The dragged preview is drawn in a top-level overlay after every lane, not here: a
+            // later lane's background would otherwise paint over it and clip it to one lane.
 
             if let Some(trim) = trim_drag.as_ref()
                 && trim.r == r
@@ -4531,9 +4571,10 @@ mod tests {
         let start = egui::pos2(c.region.center().x, c.region.bottom() - 2.0);
         let target = egui::pos2(start.x + 29.0, t.lane_rows(t.body_rect(layout(screen).underlay))[1].center().y);
         drag(&ctx, &mut t, screen, start, target, egui::Modifiers::NONE);
-        assert!(t.model.tracks[0].clips.is_empty());
-        assert_eq!(t.model.tracks[1].clips.len(), 1);
-        assert!((t.model.tracks[1].clips[0].start - 0.5).abs() < 1e-6);
+        // The emptied source lane is reclaimed; the clip is now in the (former empty) target lane.
+        assert_eq!(t.model.tracks.len(), 1, "the emptied source lane is reclaimed");
+        assert_eq!(t.model.tracks[0].clips.len(), 1);
+        assert!((t.model.tracks[0].clips[0].start - 0.5).abs() < 1e-6);
     }
 
     #[test]
@@ -4680,8 +4721,9 @@ mod tests {
         // Drag to the second lane at the same 0 s start; the blocker sits at 3 s, so this is legal.
         let to = egui::pos2(start.x, rows[1].top() + 10.0);
         drag(&ctx, &mut t, screen, start, to, egui::Modifiers::NONE);
-        assert_eq!(t.model.tracks[0].clips.len(), 0, "the clip left track 0");
-        assert_eq!(t.model.tracks[1].clips.len(), 2, "it joined track 1");
+        // The source track was emptied by the move and is reclaimed; the clip joined track 1.
+        assert_eq!(t.model.tracks.len(), 1, "the emptied source track is reclaimed");
+        assert_eq!(t.model.tracks[0].clips.len(), 2, "the clip joined track 1");
         assert!(t.session.as_ref().expect("session").borrow().can_undo());
     }
 
@@ -4771,30 +4813,26 @@ mod tests {
         let drag = t.move_drag.as_ref().expect("move drag");
         assert!(drag.insertion.is_some(), "the gap must offer an insertion");
         assert!(drag.valid, "an audio clip below main is legal");
-        let before_tracks = t.model.tracks.len();
         release_at(&ctx, &mut t, screen, to);
 
-        assert_eq!(
-            t.model.tracks.len(),
-            before_tracks + 1,
-            "a new lane was created"
-        );
-        // The new audio lane is below the main video.
+        // The old audio lane is reclaimed (emptied), and a new audio lane was created: net count
+        // stays the same, but the clip now lives in a fresh lane below main.
         let main = t.model.tracks.iter().position(|track| track.main).expect("main");
         let new_audio = t
             .model
             .tracks
             .iter()
-            .rposition(|track| track.kind() == Some(model::TrackKind::Audio))
+            .position(|track| track.kind() == Some(model::TrackKind::Audio))
             .expect("audio lane");
         assert!(new_audio > main, "the audio lane stays below main");
         assert!(
             t.model.tracks[new_audio].clips.iter().any(|clip| clip.name == "a.wav"),
             "the clip moved into the new lane"
         );
-        assert!(
-            t.model.tracks[1].clips.is_empty(),
-            "the original audio lane is now empty"
+        assert_eq!(
+            t.model.tracks.iter().filter(|track| track.kind() == Some(model::TrackKind::Audio)).count(),
+            1,
+            "the emptied source lane was reclaimed, leaving one audio lane"
         );
         assert!(t.session.as_ref().expect("session").borrow().can_undo());
     }
@@ -4827,10 +4865,9 @@ mod tests {
         move_pointer(&ctx, &mut t, screen, to);
         let drag = t.move_drag.as_ref().expect("move drag");
         assert!(drag.insertion.is_some(), "the top gap must offer an insertion");
-        let before = t.model.tracks.len();
         release_at(&ctx, &mut t, screen, to);
-        assert_eq!(t.model.tracks.len(), before + 1);
-        // The new visual lane sits above the main video.
+        // The emptied B-roll lane is reclaimed and a new lane is created above main; net count is
+        // unchanged. The new visual lane sits above the main video.
         let main = t.model.tracks.iter().position(|track| track.main).expect("main");
         let new_video = t
             .model
@@ -4878,10 +4915,21 @@ mod tests {
             }
         }
         assert_eq!(insertion_lines.len(), 1, "exactly one insertion line");
-        let (x0, _, x1, _, width) = insertion_lines[0];
-        assert!((width - 1.0).abs() < 0.01, "the line is 1 pt");
+        let (x0, y0, x1, y1, width) = insertion_lines[0];
+        assert!(
+            (width - draw::INSERTION_LINE_W).abs() < 0.01,
+            "the line is {} pt",
+            draw::INSERTION_LINE_W
+        );
+        assert!((y0 - y1).abs() < 0.01, "the line is horizontal");
         assert!(x0 >= l.controls.right() - 0.5, "the line starts in the content area");
         assert!(x1 <= body.right() + 0.5, "the line ends in the content area");
+        // It sits at the geometric centre of the gap, not flush with a lane edge.
+        let expected = gap_y(&rows, rows.len());
+        assert!(
+            (y0 - expected).abs() < 0.5,
+            "the line is centred in the gap: {y0} vs {expected}"
+        );
         assert_ne!(draw::INSERTION_LINE, draw::SNAP_GUIDE, "not the blue snap guide");
     }
 
@@ -5013,10 +5061,15 @@ mod tests {
         press_at(&ctx, &mut t, screen, start);
         move_pointer(&ctx, &mut t, screen, to);
         release_at(&ctx, &mut t, screen, to);
-        let created = t.model.tracks.len();
-        assert_eq!(created, 3, "a lane was created");
+        // A new audio lane is created below and the emptied source lane is reclaimed in the same
+        // batch, so the count is unchanged and the clip lives at the bottom.
+        assert_eq!(t.model.tracks.len(), 2, "one lane created, the empty source reclaimed");
+        assert!(
+            t.model.tracks[1].clips.iter().any(|clip| clip.name == "a.wav"),
+            "the clip is in the new bottom lane"
+        );
 
-        // One undo removes both the lane and the move.
+        // One undo restores the source lane and removes the new one.
         t.session
             .as_ref()
             .expect("session")
@@ -5024,7 +5077,7 @@ mod tests {
             .undo()
             .expect("undo");
         t.refresh_from_project();
-        assert_eq!(t.model.tracks.len(), 2, "undo removes the new lane");
+        assert_eq!(t.model.tracks.len(), 2, "undo restores the original two lanes");
         assert!(
             t.model.tracks[1].clips.iter().any(|clip| clip.name == "a.wav"),
             "undo returns the clip to its original lane"
@@ -5037,7 +5090,141 @@ mod tests {
             .redo()
             .expect("redo");
         t.refresh_from_project();
-        assert_eq!(t.model.tracks.len(), 3, "redo recreates the lane");
+        assert_eq!(t.model.tracks.len(), 2, "redo recreates the new lane and reclaims the old");
+        assert!(t.model.tracks[1].clips.iter().any(|clip| clip.name == "a.wav"));
+    }
+
+    /// A user-created empty track survives moving its last clip away, while an auto-created track
+    /// is reclaimed. This exercises the Engine path, not a UI hide.
+    #[test]
+    fn user_created_track_survives_becoming_empty() {
+        let mut model = model::TimelineModel::empty();
+        model.duration = 4.0;
+        let mut a = model::Track::new("A");
+        a.user_created = true;
+        a.add_clip(model::Clip::new(model::TrackKind::Audio, "a.wav", 0.0, 1.0));
+        let mut b = model::Track::new("B");
+        b.add_clip(model::Clip::new(model::TrackKind::Audio, "b.wav", 2.0, 1.0));
+        model.tracks.push(a);
+        model.tracks.push(b);
+        let mut t = Timeline::from_model(model);
+        let clip = cid(&t, 0, 0);
+        let target = t.model.tracks[1].id.clone().expect("track B id");
+        t.session
+            .as_ref()
+            .expect("session")
+            .borrow_mut()
+            .apply_moves(vec![(clip, target, Time::ZERO)])
+            .expect("move");
+        t.refresh_from_project();
+        // Track A was user-created and stays (empty); track B holds both clips now.
+        assert_eq!(t.model.tracks.len(), 2, "the user-created lane survives");
+        assert!(t.model.tracks[0].user_created);
+        assert!(t.model.tracks[0].clips.is_empty());
+        assert_eq!(t.model.tracks[1].clips.len(), 2);
+    }
+
+    /// The main video track is never reclaimed, even when emptied.
+    #[test]
+    fn main_track_survives_becoming_empty() {
+        let mut model = model::TimelineModel::empty();
+        model.duration = 4.0;
+        let mut main = model::Track::new("Main");
+        main.main = true;
+        main.add_clip(model::Clip::new(model::TrackKind::Video, "m.mp4", 0.0, 1.0));
+        let mut audio = model::Track::new("A");
+        audio.add_clip(model::Clip::new(model::TrackKind::Audio, "a.wav", 0.0, 1.0));
+        model.tracks.push(main);
+        model.tracks.push(audio);
+        let mut t = Timeline::from_model(model);
+        let main_clip = cid(&t, 0, 0);
+        t.session
+            .as_ref()
+            .expect("session")
+            .borrow_mut()
+            .remove_clips(vec![main_clip])
+            .expect("delete");
+        t.refresh_from_project();
+        assert_eq!(t.model.tracks.len(), 2, "main lane and audio lane stay");
+        assert!(t.model.tracks[0].main, "the main lane survives empty");
+        assert!(t.model.tracks[0].clips.is_empty());
+    }
+
+    /// A track emptied by a move is reclaimed in the same atomic batch as the move: one undo
+    /// restores both the lane and the clip.
+    #[test]
+    fn reclaiming_an_emptied_track_is_one_undo_entry() {
+        let ctx = egui::Context::default();
+        let screen = cross_track_screen();
+        let mut t = cross_track_move_timeline();
+        frame(&ctx, &mut t, screen, Vec::new());
+        let l = layout(screen);
+        let body = t.body_rect(l.underlay);
+        let rows = t.lane_rows(body);
+        let base = clip_pos(&t, screen, 0, 0, 20.0);
+        let start = egui::pos2(base.x, rows[0].top() + 10.0);
+        let to = egui::pos2(start.x, rows[1].top() + 10.0);
+        drag(&ctx, &mut t, screen, start, to, egui::Modifiers::NONE);
+        assert_eq!(t.model.tracks.len(), 1, "source lane reclaimed");
+
+        t.session
+            .as_ref()
+            .expect("session")
+            .borrow_mut()
+            .undo()
+            .expect("undo");
+        t.refresh_from_project();
+        assert_eq!(t.model.tracks.len(), 2, "undo restores the reclaimed lane");
+        assert!(!t.session.as_ref().expect("session").borrow().can_undo());
+    }
+
+    /// The floating drag preview is drawn in the top-level overlay: it renders at the target lane
+    /// with the full clip size, and the overlay is not clipped to the source lane. We assert the
+    /// preview's white outline rect spans the clip's full height at the target, which the old
+    /// per-lane drawing (clipped to one lane) could not guarantee.
+    #[test]
+    fn drag_preview_is_drawn_full_size_on_the_target_lane() {
+        let ctx = egui::Context::default();
+        let screen = cross_track_screen();
+        let mut t = insertion_timeline();
+        frame(&ctx, &mut t, screen, Vec::new());
+        let l = layout(screen);
+        let body = t.body_rect(l.underlay);
+        let rows = t.lane_rows(body);
+        // Move the audio clip (lane 1) onto the main video lane (lane 0)? That is illegal kind;
+        // instead drag it within its own lane so the preview is legal and stays full height.
+        let base = clip_pos(&t, screen, 1, 0, 20.0);
+        let start = egui::pos2(base.x, rows[1].top() + 10.0);
+        let to = egui::pos2(start.x + 40.0, rows[1].top() + 10.0);
+        press_at(&ctx, &mut t, screen, start);
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(to)],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| t.ui(ui, screen));
+        out.textures_delta.clear();
+        // The preview outline is a white 1.5 pt rect at the target position.
+        let preview = out.shapes.iter().find_map(|c| match &c.shape {
+            egui::Shape::Rect(r)
+                if r.stroke.color == Color32::WHITE
+                    && (r.stroke.width - 1.5).abs() < 0.01 =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        });
+        let preview = preview.expect("the drag preview outline is painted");
+        let clip_h = model::TrackKind::Audio.clip_height();
+        assert!(
+            (preview.height() - clip_h).abs() < 0.5,
+            "the preview keeps the full clip height {} vs {clip_h}",
+            preview.height()
+        );
+        assert!(
+            preview.center().y > body.top() && preview.center().y < body.bottom(),
+            "the preview is inside the body"
+        );
     }
 
     /// Repeated project refreshes must keep the presentation (Effect/Sticker) lanes anchored above
@@ -6742,15 +6929,14 @@ mod tests {
             }],
         );
 
-        assert!(t.model.tracks[0].clips.is_empty());
-        assert!(t.model.tracks[1].clips.is_empty());
-        assert_eq!(t.model.tracks[2].clips.len(), 1);
+        // Both emptied non-main tracks are reclaimed; the track with the untouched clip stays.
+        assert_eq!(t.model.tracks.len(), 1, "emptied tracks are reclaimed");
+        assert_eq!(t.model.tracks[0].clips.len(), 1);
         assert_eq!(
-            t.model.tracks[2].clips[0].start_time,
+            t.model.tracks[0].clips[0].start_time,
             Time::secs(3),
             "Ripple::None leaves the later clip in place"
         );
-        assert_eq!(t.model.tracks.len(), 3, "empty tracks stay");
         assert!(t.selection.is_empty(), "deleted IDs leave the selection");
         let project = t.session.as_ref().expect("session").borrow().project();
         assert_eq!(project.assets.len(), 3, "media assets are never removed");
@@ -6762,6 +6948,7 @@ mod tests {
             .undo()
             .expect("undo delete");
         t.refresh_from_project();
+        assert_eq!(t.model.tracks.len(), 3, "undo restores the reclaimed tracks");
         assert_eq!(t.model.tracks[0].clips.len(), 1);
         assert_eq!(t.model.tracks[1].clips.len(), 1);
         assert!(!t.session.as_ref().expect("session").borrow().can_undo());

@@ -21,13 +21,25 @@
 - During a move: the right-side lane backgrounds lift by a small uniform amount
   (`lane_bg_lifted`, +10 per channel); the fixed control column is painted separately and never
   lifts.
-- Insertion line: 1 pt `INSERTION_LINE` (`#9a9fa8`, neutral light grey), drawn only over the
-  scrolling content (never the control column). It is deliberately distinct from the blue vertical
-  `SNAP_GUIDE`.
-- The dragged material keeps its real body, thumbnails/waveform, label and a white border; the
-  original in place is faded toward the lane background (lower opacity, no black overlay).
+- Insertion line: 2 pt `INSERTION_LINE` (`#c8ccd2`, neutral white-grey) at the **geometric centre
+  of the gap** between the two lanes (`gap_centre_y`), drawn only over the scrolling content (never
+  the control column). It is deliberately distinct from the blue vertical `SNAP_GUIDE`.
+- The dragged material is drawn in a **top-level overlay** (`draw_drag_overlay`, painted after every
+  lane) with its real body, thumbnails/waveform, label and a white border at the target's full clip
+  size. It is never drawn inside the source lane's clip rect, so a later lane's background cannot
+  paint over it and clip it to one lane. For an insertion it is centred on the virtual new lane's
+  gap centre. The original in place is faded toward the lane background (lower opacity).
 - No volume line, fade diamonds or trim handles are drawn during a move.
 - Everything reverts immediately when the drag ends or is cancelled.
+
+## 2b. Empty-track lifecycle
+
+Moving or deleting the last clip of an ordinary track reclaims that track in the **same atomic
+Engine batch** (`with_reclaims` appends a `TrackRemove`). Kept tracks: the main video track,
+user-created tracks (`Track.user_created`, set only by an explicit `TrackAdd`), locked tracks, and
+Effect/Sticker presentation lanes (which are not core tracks). Tracks receiving a clip are never
+reclaimed. Because it is a normal command in the batch, undo restores the lane and redo removes it
+again, IDs are preserved, and the order is unchanged. This is not a UI-level hide.
 
 ## 3. Engineering
 
@@ -40,6 +52,7 @@
 - Track order is stable: `from_project` copies the core order unchanged; the insertion's core index
   is the number of core lanes above the gap. The Phase 4E refresh anchoring keeps presentation
   lanes in place, so stickers cannot drift below the audio lanes.
+- Empty ordinary tracks are reclaimed through the Engine (see §2b), not hidden in the UI.
 - Time snapping still applies on a lane drop; a new-lane drop uses the pointer's own frame (no
   snap), and the vertical insertion line is visually distinct from the horizontal-time snap guide.
 - T4 (partial last thumbnail tile) is fixed: `thumbnail_sample_time_within` bounds the final tile's
@@ -61,9 +74,12 @@ New coverage:
 - an audio clip can never end up above main (illegal gap refused);
 - Esc cancels an insertion with no lane and no history;
 - insertion is one undo entry (undo removes lane + move, redo restores) and survives reopen;
-- the insertion line is 1 pt, neutral (not the snap-guide blue), and stays out of the control column;
+- the insertion line is 2 pt, neutral white-grey (not the snap-guide blue), centred in the gap, and
+  stays out of the control column;
 - lane backgrounds lift only during a move and revert on release;
 - `insert_track_and_move` is one revision/undo entry at the session level and survives reopen;
+- the drag preview is drawn full clip height in the overlay (not clipped to the source lane);
+- a user-created track survives becoming empty; the main track survives; a reclaim is one undo;
 - partial last tile samples inside the clip (`partial_last_tile_samples_within_the_clip`);
 - Phase 4E regressions (snap, audio move, trim clamping, scroll, conflict feedback) still pass.
 

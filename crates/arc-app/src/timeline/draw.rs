@@ -46,9 +46,11 @@ pub fn lane_bg(index: usize) -> Color32 {
     if index % 2 == 0 { LANE_BG_A } else { LANE_BG_B }
 }
 
-/// Neutral light-grey horizontal line marking a proposed new lane between two lanes. Deliberately
+/// Neutral white-grey horizontal line marking a proposed new lane between two lanes. Deliberately
 /// not the blue accent (that is the snap guide) and not a coloured band.
-pub const INSERTION_LINE: Color32 = Color32::from_rgb(0x9a, 0x9f, 0xa8);
+pub const INSERTION_LINE: Color32 = Color32::from_rgb(0xc8, 0xcc, 0xd2);
+/// Insertion line thickness in points (the spec asks for about 2 px).
+pub const INSERTION_LINE_W: f32 = 2.0;
 
 /// Slightly lifted lane background used only while a move is in flight, so the track structure
 /// reads more clearly. It is a small, uniform lift, not a coloured highlight.

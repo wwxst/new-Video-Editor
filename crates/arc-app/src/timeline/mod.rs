@@ -218,6 +218,36 @@ enum SourceLimit {
     Duration(Time),
 }
 
+/// True when a move gesture currently involves `track` as a source or a target lane. Audio
+/// controls on those lanes are hidden so the volume line and fade diamonds cannot be drawn over
+/// the move preview.
+fn move_covers_track(drag: Option<&MoveDrag>, track: usize) -> bool {
+    let Some(drag) = drag else {
+        return false;
+    };
+    let shift = drag.target_track as isize - drag.base_track as isize;
+    drag.items.iter().any(|item| {
+        item.r.track == track || item.r.track as isize + shift == track as isize
+    })
+}
+
+/// Short, human move-conflict message. The Engine's raw error names ClipId/TrackId and command
+/// internals; the timeline shows this instead and never draws the raw text on a clip.
+fn user_facing_move_error(error: &str) -> String {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("overlap") {
+        "目标位置已有素材".into()
+    } else if lower.contains("not compatible") || lower.contains("track kind") {
+        "该轨道不接受此素材".into()
+    } else if lower.contains("outside") || lower.contains("unknown track") {
+        "超出可用轨道".into()
+    } else if lower.contains("locked") {
+        "目标轨道已锁定".into()
+    } else {
+        "无法放置到此处".into()
+    }
+}
+
 /// Apply rightward moves from the rightmost clip so a multi-selection can pass through an
 /// intermediate arrangement whose final positions are legal. Leftward moves use the reverse order.
 fn order_moves(moves: &mut [(ClipId, arc_core::ids::TrackId, Time)], forward: bool) {
@@ -504,26 +534,44 @@ impl Timeline {
         let Some(sequence) = project.sequence() else {
             return;
         };
-        let presentation_only: Vec<(usize, model::Track)> = self
-            .model
-            .tracks
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| {
-                matches!(
-                    t.kind(),
+        // Presentation-only lanes (Effect/Sticker) are not persisted in the project, so a refresh
+        // must put them back. Their old *index* is not a stable anchor: the core track list can
+        // change length between refreshes (moves, deletes, undo), which shifts every later index.
+        // Anchor each one to the `TrackId` of the nearest preceding core track instead, so its
+        // position relative to real tracks never drifts across repeated refreshes.
+        let presentation_only: Vec<(Option<arc_core::ids::TrackId>, model::Track)> = {
+            let mut anchor: Option<arc_core::ids::TrackId> = None;
+            let mut kept = Vec::new();
+            for track in &self.model.tracks {
+                if matches!(
+                    track.kind(),
                     Some(model::TrackKind::Effect | model::TrackKind::Sticker)
-                )
-            })
-            .map(|(index, track)| (index, track.clone()))
-            .collect();
+                ) {
+                    kept.push((anchor.clone(), track.clone()));
+                } else {
+                    anchor = track.id.clone();
+                }
+            }
+            kept
+        };
         let selected_ids: Vec<ClipId> = self.selection.items().iter().cloned().collect();
         let primary_id = self.selection.primary().cloned();
         let playhead = self.model.playhead;
         let media_root = session.borrow().media_root().to_path_buf();
         self.model = TimelineModel::from_project(&project, &media_root);
-        for (index, track) in presentation_only.into_iter().rev() {
-            let index = index.min(self.model.tracks.len());
+        // Reverse order so several lanes sharing one anchor land in their original sequence: each
+        // insert goes to `anchor + 1`, pushing the previously inserted lane to the right.
+        for (anchor, track) in presentation_only.into_iter().rev() {
+            let index = match anchor {
+                Some(anchor) => self
+                    .model
+                    .tracks
+                    .iter()
+                    .position(|t| t.id.as_ref() == Some(&anchor))
+                    .map(|i| i + 1)
+                    .unwrap_or(self.model.tracks.len()),
+                None => 0,
+            };
             self.model.tracks.insert(index, track);
         }
         self.model.playhead = playhead.clamp(0.0, self.model.duration);
@@ -738,11 +786,58 @@ impl Timeline {
             let content = Rect::from_min_max(egui::pos2(l.controls.right(), body.top()), body.max);
             draw::draw_marquee(&ui.painter().with_clip_rect(content), m.rect(content));
         }
+        self.move_conflict_hint(ui, &l, body);
         self.control_panel(ui, &l, body, &rows);
         // A lock/visibility toggle happens in the foreground layer. Drop any newly invalid
         // selection immediately; the canvas redraws the white border next frame.
         self.prune_selection();
         self.scrollbars(ui, &l, body);
+    }
+
+    /// A short floating hint while a move is over an illegal target, plus the forbidden cursor.
+    /// Drawn once per frame near the pointer, never on the clip itself, and never the raw Engine
+    /// text. The preview itself stays at the pointer's rounded frame, so releasing here commits
+    /// nothing and the original clip is untouched.
+    fn move_conflict_hint(&self, ui: &Ui, l: &Layout, body: Rect) {
+        let Some(drag) = self.move_drag.as_ref().filter(|drag| !drag.valid) else {
+            return;
+        };
+        let Some(message) = drag.validation_error.as_deref() else {
+            return;
+        };
+        ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+        let Some(pointer) = ui.ctx().pointer_hover_pos() else {
+            return;
+        };
+        let content = Rect::from_min_max(egui::pos2(l.controls.right(), body.top()), body.max);
+        if !content.contains(pointer) {
+            return;
+        }
+        let painter = ui.painter().with_clip_rect(content);
+        let font = FontId::proportional(11.0);
+        let galley = painter.layout_no_wrap(message.to_owned(), font, Color32::WHITE);
+        let pad = egui::vec2(7.0, 4.0);
+        let size = galley.size() + pad * 2.0;
+        let mut min = pointer + egui::vec2(14.0, 14.0);
+        if min.x + size.x > content.right() {
+            min.x = content.right() - size.x;
+        }
+        if min.y + size.y > content.bottom() {
+            min.y = pointer.y - size.y - 10.0;
+        }
+        let rect = Rect::from_min_size(min, size);
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(4),
+            Color32::from_rgba_unmultiplied(0x3a, 0x1c, 0x1c, 235),
+        );
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0, Color32::from_rgb(0xe0, 0x82, 0x72)),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(rect.min + pad, galley, Color32::WHITE);
     }
 
     /// Screen x of the playhead. The ruler handle, the vertical line and the drag hit test all use
@@ -2119,7 +2214,9 @@ impl Timeline {
                 Ok(()) => (raw_delta, None),
                 Err(error) => {
                     drag.valid = false;
-                    drag.validation_error = Some(error);
+                    // Keep the raw Engine text only as a hidden diagnostic; the user sees a short
+                    // human message, never ClipId/TrackId/SourceRangeExceeded.
+                    drag.validation_error = Some(user_facing_move_error(&error));
                     drag.validated = Some(key);
                     drag.delta_frames = raw_delta;
                     self.snap_guide = None;
@@ -2545,26 +2642,21 @@ impl Timeline {
                         egui::pos2(rect.left() + dx, target_lane.center().y - clip_h * 0.5),
                         rect.size(),
                     );
+                    // A legal target is a blue outline; a conflict is a lightweight red outline
+                    // with a faint tint. No Engine text, ClipId or TrackId is ever drawn on the
+                    // clip; the short message is shown once as a floating hint near the pointer.
                     let color = if drag.valid {
                         Color32::from_rgba_unmultiplied(76, 141, 255, 190)
                     } else {
                         Color32::from_rgb(0xe0, 0x82, 0x72)
                     };
-                    painter.rect_filled(
-                        target,
-                        CornerRadius::same(4),
-                        Color32::from_rgba_unmultiplied(76, 141, 255, 24),
-                    );
+                    let fill = if drag.valid {
+                        Color32::from_rgba_unmultiplied(76, 141, 255, 24)
+                    } else {
+                        Color32::from_rgba_unmultiplied(0xe0, 0x82, 0x72, 18)
+                    };
+                    painter.rect_filled(target, CornerRadius::same(4), fill);
                     draw::draw_clip_outline(&painter, target, color, 1.5);
-                    if !drag.valid {
-                        painter.text(
-                            target.center(),
-                            Align2::CENTER_CENTER,
-                            drag.validation_error.as_deref().unwrap_or("Invalid target"),
-                            FontId::proportional(9.0),
-                            Color32::from_rgb(0xe0, 0x82, 0x72),
-                        );
-                    }
                 }
             }
 
@@ -2645,8 +2737,18 @@ impl Timeline {
                 // Audio controls are hover-only, and never appear on locked/muted/disabled clips.
                 // The envelope and nodes are Arcline-owned shapes; the waveform itself is only
                 // scaled by the same gain/fade parameters, never clipped away.
+                //
+                // While a move is in flight, suppress them on the gesture's source and target
+                // lanes: the hover point follows the pointer onto the target track, and its volume
+                // line / fade diamonds would otherwise be drawn over the move preview and compete
+                // with it for attention.
                 let dragging = audio_drag.as_ref().is_some_and(|d| d.r == r);
-                if has_audio && !track.locked && !track.muted && (hovered.is_some() || dragging) {
+                if has_audio
+                    && !track.locked
+                    && !track.muted
+                    && !move_covers_track(move_drag.as_ref(), index)
+                    && (hovered.is_some() || dragging)
+                {
                     if let Some(c) = audio::controls(&g, &clip.audio, clip.duration) {
                         audio::draw(
                             &painter.with_clip_rect(content),
@@ -4208,6 +4310,158 @@ mod tests {
                 "{kind:?} did not move"
             );
         }
+    }
+
+    /// Two audio tracks: track 0 holds the clip under test at 0 s, track 1 has a blocker at 3 s.
+    fn cross_track_move_timeline() -> Timeline {
+        let mut model = model::TimelineModel::empty();
+        model.duration = 4.0;
+        let mut a = model::Track::new("A");
+        a.add_clip(model::Clip::new(model::TrackKind::Audio, "a.wav", 0.0, 1.0));
+        let mut b = model::Track::new("B");
+        b.add_clip(model::Clip::new(model::TrackKind::Audio, "blocker.wav", 3.0, 1.0));
+        model.tracks.push(a);
+        model.tracks.push(b);
+        Timeline::from_model(model)
+    }
+
+    /// Tall enough that two 50 pt audio lanes fit in the timeline body.
+    fn cross_track_screen() -> Rect {
+        Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 640.0))
+    }
+
+    /// A legal cross-track move lands on the target track as one batch.
+    #[test]
+    fn legal_cross_track_move_commits_on_release() {
+        let ctx = egui::Context::default();
+        let screen = cross_track_screen();
+        let mut t = cross_track_move_timeline();
+        frame(&ctx, &mut t, screen, Vec::new());
+        let l = layout(screen);
+        let body = t.body_rect(l.underlay);
+        let rows = t.lane_rows(body);
+        let base = clip_pos(&t, screen, 0, 0, 20.0);
+        // Press the clip header (the body zone), not the volume line at the lane centre.
+        let start = egui::pos2(base.x, rows[0].top() + 10.0);
+        // Drag to the second lane at the same 0 s start; the blocker sits at 3 s, so this is legal.
+        let to = egui::pos2(start.x, rows[1].top() + 10.0);
+        drag(&ctx, &mut t, screen, start, to, egui::Modifiers::NONE);
+        assert_eq!(t.model.tracks[0].clips.len(), 0, "the clip left track 0");
+        assert_eq!(t.model.tracks[1].clips.len(), 2, "it joined track 1");
+        assert!(t.session.as_ref().expect("session").borrow().can_undo());
+    }
+
+    /// An illegal cross-track move (target occupied) keeps the clip where it was, shows no raw
+    /// Engine text, uses the forbidden cursor and commits nothing on release.
+    #[test]
+    fn illegal_cross_track_move_keeps_the_clip_and_shows_a_short_hint() {
+        let ctx = egui::Context::default();
+        let screen = cross_track_screen();
+        let mut t = cross_track_move_timeline();
+        frame(&ctx, &mut t, screen, Vec::new());
+        let l = layout(screen);
+        let body = t.body_rect(l.underlay);
+        let rows = t.lane_rows(body);
+        let base = clip_pos(&t, screen, 0, 0, 20.0);
+        let start = egui::pos2(base.x, rows[0].top() + 10.0);
+        // Drag onto track 1 shifted right by 3 s so the 1 s clip lands on the 3 s blocker.
+        let to = egui::pos2(start.x + frame_dx(&t, 72), rows[1].top() + 10.0);
+        press_at(&ctx, &mut t, screen, start);
+        move_pointer(&ctx, &mut t, screen, to);
+
+        let drag = t.move_drag.as_ref().expect("move drag");
+        assert!(!drag.valid, "the occupied target must be rejected");
+        let message = drag.validation_error.clone().expect("hint");
+        assert!(
+            !message.contains("ClipId")
+                && !message.contains("TrackId")
+                && !message.to_ascii_lowercase().contains("overlap")
+                && !message.contains("timeline.move_clip"),
+            "the hint must be human text, not Engine internals: {message}"
+        );
+        assert!(message.chars().count() <= 12, "keep the hint short: {message}");
+
+        release_at(&ctx, &mut t, screen, to);
+        assert_eq!(t.model.tracks[0].clips.len(), 1, "the clip stays on track 0");
+        assert_eq!(t.model.tracks[1].clips.len(), 1, "the blocker is untouched");
+        assert!(
+            !t.session.as_ref().expect("session").borrow().can_undo(),
+            "an illegal move must not create history"
+        );
+    }
+
+    /// Repeated project refreshes must keep the presentation (Effect/Sticker) lanes anchored above
+    /// the main video and the audio lanes below it, with the real tracks in their original order.
+    #[test]
+    fn repeated_refreshes_preserve_track_order() {
+        // `from_model` attaches a real session; `Timeline::default()` has none and refresh is a
+        // no-op, which would make this test vacuous.
+        let mut t = Timeline::from_model(model::TimelineModel::mock());
+        let order = |t: &Timeline| -> Vec<String> {
+            t.model.tracks.iter().map(|track| track.name.clone()).collect()
+        };
+        let before = order(&t);
+        let main_index = t
+            .model
+            .tracks
+            .iter()
+            .position(|track| track.main)
+            .expect("main video");
+        for _ in 0..8 {
+            t.refresh_from_project();
+            assert_eq!(order(&t), before, "track order drifted across a refresh");
+        }
+        // Presentation lanes above the main video, audio lanes below it.
+        let kinds: Vec<_> = t.model.tracks.iter().map(|track| track.kind()).collect();
+        for (index, kind) in kinds.iter().enumerate() {
+            if index < main_index {
+                assert_ne!(*kind, Some(model::TrackKind::Audio), "audio above main at {index}");
+            } else if index > main_index {
+                assert_eq!(
+                    *kind,
+                    Some(model::TrackKind::Audio),
+                    "only audio below main at {index}"
+                );
+            }
+        }
+        assert_eq!(
+            kinds[main_index],
+            Some(model::TrackKind::Video),
+            "the main lane stays the main video"
+        );
+    }
+
+    /// While a move is in flight, audio controls are hidden on the gesture's source and target
+    /// lanes so the envelope cannot be drawn over the move preview. Every other lane keeps them.
+    #[test]
+    fn move_hides_audio_controls_on_source_and_target_lanes() {
+        let ctx = egui::Context::default();
+        let screen = cross_track_screen();
+        let mut t = cross_track_move_timeline();
+        frame(&ctx, &mut t, screen, Vec::new());
+        let l = layout(screen);
+        let body = t.body_rect(l.underlay);
+        let rows = t.lane_rows(body);
+        let start = egui::pos2(
+            l.canvas.left() + 20.0,
+            rows[0].top() + 10.0,
+        );
+        press_at(&ctx, &mut t, screen, start);
+        move_pointer(&ctx, &mut t, screen, egui::pos2(start.x, rows[1].top() + 10.0));
+
+        assert!(
+            move_covers_track(t.move_drag.as_ref(), 0),
+            "the source lane is covered"
+        );
+        assert!(
+            move_covers_track(t.move_drag.as_ref(), 1),
+            "the target lane is covered"
+        );
+        assert!(
+            !move_covers_track(t.move_drag.as_ref(), 2),
+            "an unrelated lane keeps its controls"
+        );
+        assert!(!move_covers_track(None, 0), "no gesture, no suppression");
     }
 
     /// Dragging the waveform/body of a standalone audio clip must move the clip. Only the volume

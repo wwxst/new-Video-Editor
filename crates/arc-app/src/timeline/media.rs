@@ -842,14 +842,27 @@ pub fn clamp_sample_to_media(time: Time, media_duration: Option<f64>) -> Time {
     }
 }
 
-/// Exact start time of the project frame that starts thumbnail tile `tile`.
+/// Exact time a thumbnail tile samples.
 ///
-/// A 1f tile samples the project frame's **start**, the same time `plan_frame` uses for preview and
-/// export. Sampling the middle of the frame (the old behaviour) disagreed with a lower-rate source:
-/// at a 30 fps project frame 1, 50 ms shows source frame 1 from a 24 fps source while 33.33 ms shows
+/// A 1-frame tile samples the project frame's **start**, the same time `plan_frame` uses for
+/// preview and export. Sampling the middle of the frame disagreed with a lower-rate source: at a
+/// 30 fps project frame 1, 50 ms shows source frame 1 from a 24 fps source while 33.33 ms shows
 /// source frame 0.
+///
+/// A multi-frame tile, however, must not sample its span's start: that shows one arbitrary source
+/// frame across the tile's whole width. `market_crowd.mp4` opens on a genuine single black frame
+/// (a fade-in), and sampling the start painted that one black frame across a ~1.7 s tile — a large
+/// black patch that was not a decode failure. A wider tile samples its span's **midpoint** instead,
+/// which is representative of the frames it stands for. It never invents a frame and never changes
+/// clip timing.
 pub fn thumbnail_sample_time(frame_rate: FrameRate, tile: u64, step_frames: u64) -> Time {
-    let frame = tile.saturating_mul(step_frames.max(1));
+    let step = step_frames.max(1);
+    let start = tile.saturating_mul(step);
+    let frame = if step == 1 {
+        start
+    } else {
+        start + step / 2
+    };
     frame_rate.time_of_frame(frame.min(i64::MAX as u64) as i64)
 }
 
@@ -1274,6 +1287,18 @@ mod tests {
             thumbnail_sample_time(FrameRate::Fps30, 1, 1),
             Time::new(1, 30).expect("1/30")
         );
+    }
+
+    /// A multi-frame tile samples the midpoint of its span, not its start. Otherwise a source whose
+    /// first frame is black (market_crowd's fade-in) paints that one frame across the whole tile.
+    #[test]
+    fn multi_frame_tiles_sample_their_midpoint() {
+        let rate = FrameRate::Fps24;
+        // 40-frame tiles: tile 0 covers frames 0..40, so it samples frame 20 (not frame 0).
+        assert_eq!(thumbnail_sample_time(rate, 0, 40), rate.time_of_frame(20));
+        assert_eq!(thumbnail_sample_time(rate, 1, 40), rate.time_of_frame(60));
+        // A 1-frame tile still samples the frame start.
+        assert_eq!(thumbnail_sample_time(rate, 7, 1), rate.time_of_frame(7));
     }
 
     #[test]

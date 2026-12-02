@@ -58,8 +58,9 @@ All values are in logical points.
 - Fade diamonds sit **8 pt inside** the real clip edges when the fade is zero, and at the fade
   boundary when it is non-zero. They never sit on a viewport edge.
 - Volume node is at the audio-region centre.
-- Volume line hit band is ±4 pt; fade diamond hit area is the 10 pt node expanded by 2 pt; volume
-  node is expanded by 2 pt.
+- Volume line hit band is ±2 pt (narrowed from ±4 pt so the waveform/body area near the line keeps
+  moving the clip instead of silently grabbing volume); fade diamond hit area is the 10 pt node
+  expanded by 2 pt; volume node is expanded by 2 pt.
 - Hit priority, highest first:
 
 ```

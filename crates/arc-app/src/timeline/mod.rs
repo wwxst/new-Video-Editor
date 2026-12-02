@@ -207,6 +207,17 @@ struct MoveDrag {
     validation_error: Option<String>,
 }
 
+/// How a clip's source duration constrains an outward trim.
+#[derive(Debug, Clone, Copy)]
+enum SourceLimit {
+    /// Text, effect, sticker or still: no finite source range.
+    Unbounded,
+    /// Media without probe data: the source duration is unknown, so no extension is provable.
+    Unknown,
+    /// Probed media with a real duration.
+    Duration(Time),
+}
+
 /// Apply rightward moves from the rightmost clip so a multi-selection can pass through an
 /// intermediate arrangement whose final positions are legal. Leftward moves use the reverse order.
 fn order_moves(moves: &mut [(ClipId, arc_core::ids::TrackId, Time)], forward: bool) {
@@ -658,12 +669,16 @@ impl Timeline {
         (self.scroll.x / self.zoom) as f64
     }
 
-    pub fn max_scroll(&self, canvas: Rect) -> Vec2 {
+    /// Largest scroll offset for a viewport of `viewport` size. The viewport is the painted body
+    /// rect, i.e. the canvas *minus* the scrollbar strips, so the content's last pixel can reach
+    /// the last painted pixel. Using the full canvas here would hide the last lane behind the
+    /// horizontal bar and clip the final clip at the vertical bar.
+    pub fn max_scroll(&self, viewport: Rect) -> Vec2 {
         let content_w = self.model.content_width(self.zoom);
         let content_h = self.model.content_height();
         Vec2::new(
-            (content_w - canvas.width()).max(0.0),
-            (content_h - canvas.height()).max(0.0),
+            (content_w - viewport.width()).max(0.0),
+            (content_h - viewport.height()).max(0.0),
         )
     }
 
@@ -699,14 +714,15 @@ impl Timeline {
         self.wheel(ui, &l);
 
         // Clamp scroll against the current content, then resolve the view.
-        let max = self.max_scroll(l.canvas);
+        let body = self.body_rect(l.underlay);
+        let viewport = Self::content_viewport(&l, body);
+        let max = self.max_scroll(viewport);
         self.scroll = Vec2::new(
             self.scroll.x.clamp(0.0, max.x),
             self.scroll.y.clamp(0.0, max.y),
         );
         let view_start = self.view_start();
 
-        let body = self.body_rect(l.underlay);
         let origin = l.canvas.left();
 
         // Resolve the playhead before painting: a drag in this frame must move the handle and the
@@ -726,7 +742,7 @@ impl Timeline {
         // A lock/visibility toggle happens in the foreground layer. Drop any newly invalid
         // selection immediately; the canvas redraws the white border next frame.
         self.prune_selection();
-        self.scrollbars(ui, l.canvas, body);
+        self.scrollbars(ui, &l, body);
     }
 
     /// Screen x of the playhead. The ruler handle, the vertical line and the drag hit test all use
@@ -761,6 +777,13 @@ impl Timeline {
                 underlay.bottom() - SCROLLBAR_W,
             ),
         )
+    }
+
+    /// The area clip pixels are actually visible in: to the right of the fixed control column and
+    /// inside the scrollbar strips. This is the one viewport used for scroll limits, scrollbar
+    /// thumb geometry and scrollbar drag mapping, so content and chrome cannot disagree.
+    fn content_viewport(l: &Layout, body: Rect) -> Rect {
+        Rect::from_min_max(egui::pos2(l.controls.right(), body.top()), body.max)
     }
 
     fn toolbar(&mut self, ui: &mut Ui, rect: Rect, canvas: Rect) {
@@ -1371,6 +1394,11 @@ impl Timeline {
         let fps = rate.rate().to_f64_lossy();
         let pointer_dx = (pointer.x - drag.start_pointer_x) as f64;
         let raw_delta = ((pointer_dx / self.zoom as f64) * fps).round() as i64;
+        // Clamp the pointer offset to the largest legal edge before validating. The Engine keeps
+        // its own final check; this only makes the preview stop at the boundary instead of
+        // rejecting it, so a clip cannot jump back and no raw `SourceRangeExceeded` reaches the
+        // user. Snap candidates are already validated, so they stay inside these bounds too.
+        let raw_delta = self.clamp_trim_delta(&drag, raw_delta);
         let snap_key = (pointer_dx, self.snap, self.zoom.to_bits());
         if drag.validated == Some(snap_key) {
             self.trim_drag = Some(drag);
@@ -1620,6 +1648,150 @@ impl Timeline {
                 arc_core::Edge::Out => orig_end + delta >= orig_start + 1,
             })
             .collect()
+    }
+
+    /// Largest legal trim offset for the dragged edge, in project frames.
+    ///
+    /// All the hard limits are folded in here: the source's real media duration (via its probe and
+    /// its `speed`), the neighbouring clips on the same track, timeline zero and the one-frame
+    /// minimum. The Engine still performs the final validation; this keeps the *preview* inside
+    /// the legal range so the edge stops at the boundary instead of jumping back with an error.
+    fn clamp_trim_delta(&self, drag: &TrimDrag, delta: i64) -> i64 {
+        let rate = self.model.frame_rate;
+        let Some(orig_start) = self.frame_of(drag.original.start_time) else {
+            return delta;
+        };
+        let Some(orig_end) = drag
+            .original
+            .start_time
+            .checked_add(drag.original.duration_time)
+            .ok()
+            .and_then(|end| self.frame_of(end))
+        else {
+            return delta;
+        };
+        match drag.edge {
+            arc_core::Edge::Out => {
+                let mut max_end = i64::MAX;
+                // Neighbouring clip on the same track bounds the out edge.
+                if let Some(next_start) = self.next_clip_start_frame(drag.r) {
+                    max_end = max_end.min(next_start);
+                }
+                // Real media duration bounds the source range: source_out <= duration, where
+                // source_out = source_in + duration * speed. Solve for the timeline end frame.
+                // Unprobed media cannot prove any extension, so its bound is the current end:
+                // the edge stops instead of the Engine rejecting and the clip jumping back.
+                match self.source_limit(drag.r) {
+                    SourceLimit::Unbounded => {}
+                    SourceLimit::Unknown => max_end = max_end.min(orig_end),
+                    SourceLimit::Duration(media) => {
+                        let fps = rate.rate().to_f64_lossy();
+                        let remaining_source = media
+                            .checked_sub(drag.original.source_in)
+                            .unwrap_or(Time::ZERO)
+                            .to_f64_lossy();
+                        let max_timeline =
+                            remaining_source / drag.original.speed.to_f64_lossy().max(1e-9);
+                        let source_frames = (max_timeline * fps).floor().max(1.0) as i64;
+                        max_end = max_end.min(orig_start + source_frames);
+                    }
+                }
+                let min_end = orig_start + 1;
+                let target_end = orig_end + delta;
+                (target_end.clamp(min_end, max_end.max(min_end))) - orig_end
+            }
+            arc_core::Edge::In => {
+                let mut min_start = 0i64;
+                // Previous clip's end bounds the in edge.
+                if let Some(prev_end) = self.prev_clip_end_frame(drag.r) {
+                    min_start = min_start.max(prev_end);
+                }
+                // The source handle bounds how far left the in edge can go: source_in >= 0 after a
+                // shift of `delta * speed`.
+                let source_frames = (drag.original.source_in.to_f64_lossy()
+                    * rate.rate().to_f64_lossy())
+                    / drag.original.speed.to_f64_lossy().max(f64::MIN_POSITIVE);
+                let by_handle = orig_start - source_frames.floor() as i64;
+                min_start = min_start.max(by_handle);
+                let max_start = orig_end - 1;
+                let target_start = orig_start + delta;
+                (target_start.clamp(min_start.min(max_start), max_start)) - orig_start
+            }
+        }
+    }
+
+    /// Earliest start frame of any other clip on `r`'s track that begins at or after this clip's
+    /// start. Order-independent: the track's clip vector is not guaranteed to be sorted.
+    fn next_clip_start_frame(&self, r: ClipRef) -> Option<i64> {
+        let track = self.model.tracks.get(r.track)?;
+        let this_start = self.frame_of(track.clips.get(r.clip)?.start_time)?;
+        track
+            .clips
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != r.clip)
+            .filter_map(|(_, clip)| self.frame_of(clip.start_time))
+            .filter(|&frame| frame >= this_start)
+            .min()
+    }
+
+    /// Latest end frame of any other clip on `r`'s track that ends at or before this clip's end.
+    fn prev_clip_end_frame(&self, r: ClipRef) -> Option<i64> {
+        let track = self.model.tracks.get(r.track)?;
+        let this = track.clips.get(r.clip)?;
+        let this_end = self.frame_of(this.start_time.checked_add(this.duration_time).ok()?)?;
+        track
+            .clips
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != r.clip)
+            .filter_map(|(_, clip)| {
+                clip.start_time
+                    .checked_add(clip.duration_time)
+                    .ok()
+                    .and_then(|end| self.frame_of(end))
+            })
+            .filter(|&end| end <= this_end)
+            .max()
+    }
+
+    /// How the clip's source duration bounds an outward trim.
+    fn source_limit(&self, r: ClipRef) -> SourceLimit {
+        let Some(clip) = self.model.tracks.get(r.track).and_then(|t| t.clips.get(r.clip)) else {
+            return SourceLimit::Unbounded;
+        };
+        // Text/effect/sticker clips and stills have no finite source.
+        if !matches!(
+            clip.kind,
+            model::TrackKind::Video | model::TrackKind::Image | model::TrackKind::Audio
+        ) {
+            return SourceLimit::Unbounded;
+        }
+        let (Some(id), Some(session)) = (clip.id.as_ref(), self.session.as_ref()) else {
+            return SourceLimit::Unbounded;
+        };
+        let project = session.borrow().project();
+        let Some(sequence) = project.sequence() else {
+            return SourceLimit::Unbounded;
+        };
+        for track in &sequence.tracks {
+            for core in &track.clips {
+                if &core.id != id {
+                    continue;
+                }
+                let Some(asset) = core.asset.as_ref().and_then(|a| project.assets.get(a)) else {
+                    return SourceLimit::Unbounded;
+                };
+                if asset.kind == arc_core::model::AssetKind::Image {
+                    return SourceLimit::Unbounded;
+                }
+                return match &asset.probe {
+                    Some(probe) => SourceLimit::Duration(probe.duration),
+                    None => SourceLimit::Unknown,
+                };
+            }
+        }
+        SourceLimit::Unbounded
     }
 
     /// Preview plus Engine dry run for one trim offset, memoized per gesture. Candidates are tried
@@ -2567,10 +2739,12 @@ impl Timeline {
         }
     }
 
-    fn scrollbars(&mut self, ui: &mut Ui, canvas: Rect, body: Rect) {
+    fn scrollbars(&mut self, ui: &mut Ui, l: &Layout, body: Rect) {
+        let canvas = l.canvas;
+        let viewport = Self::content_viewport(l, body);
         let content_h = self.model.content_height();
         let content_w = self.model.content_width(self.zoom);
-        if content_h > body.height() {
+        if content_h > viewport.height() {
             let bar = Rect::from_min_max(
                 egui::pos2(canvas.right() - SCROLLBAR_W, canvas.top()),
                 egui::pos2(canvas.right(), body.bottom()),
@@ -2581,14 +2755,16 @@ impl Timeline {
             let id = ui.make_persistent_id("tl-scroll-v");
             let response = ui.interact(hit, id, Sense::drag());
             if response.dragged() {
-                let max = (content_h - body.height()).max(1.0);
+                let max = self.max_scroll(viewport).y.max(1.0);
                 let travel = (bar.height() - thumb.height()).max(1.0);
                 self.scroll.y += response.drag_delta().y / travel * max;
             }
         }
-        if content_w > body.width() {
+        if content_w > viewport.width() {
+            // Spans only the scrolling content, not the fixed column, so the bar's hit area cannot
+            // steal clicks from the track controls above it.
             let bar = Rect::from_min_max(
-                egui::pos2(canvas.left(), canvas.bottom() - SCROLLBAR_W),
+                egui::pos2(viewport.left(), canvas.bottom() - SCROLLBAR_W),
                 egui::pos2(body.right(), canvas.bottom()),
             );
             let thumb = draw::draw_scrollbar(ui.painter(), bar, content_w, self.scroll.x, false);
@@ -2596,12 +2772,12 @@ impl Timeline {
             let id = ui.make_persistent_id("tl-scroll-h");
             let response = ui.interact(hit, id, Sense::drag());
             if response.dragged() {
-                let max = (content_w - body.width()).max(1.0);
+                let max = self.max_scroll(viewport).x.max(1.0);
                 let travel = (bar.width() - thumb.width()).max(1.0);
                 self.scroll.x += response.drag_delta().x / travel * max;
             }
         }
-        let max = self.max_scroll(canvas);
+        let max = self.max_scroll(viewport);
         self.scroll = Vec2::new(
             self.scroll.x.clamp(0.0, max.x),
             self.scroll.y.clamp(0.0, max.y),
@@ -2795,6 +2971,11 @@ fn paint_video(
     let project_fps = frame_rate.rate().to_f64_lossy();
     let step_frames = media::thumbnail_step_frames(zoom, tile_w, project_fps);
     let step = media::thumbnail_step_seconds(step_frames, project_fps);
+    // The last tile can start a hair past the media end (a frame-quantised clip can be one frame
+    // longer than the container duration). Clamp the *sample* to the real source duration so that
+    // tile shows the final frame instead of a failed decode / black hole. This never invents a
+    // frame and never changes clip timing.
+    let media_duration = media.media_duration(source);
     let view_start = ((body.left() - clip_rect.left()) / zoom) as f64;
     let view_end = ((body.right() - clip_rect.left()) / zoom) as f64;
     let clip_dur = (clip_rect.width() / zoom) as f64;
@@ -2815,6 +2996,7 @@ fn paint_video(
         let time = source_in
             .checked_add(local.checked_mul(speed).unwrap_or(Time::ZERO))
             .unwrap_or(Time::ZERO);
+        let time = media::clamp_sample_to_media(time, media_duration);
         if let Some(visual) = media.video_frame_at(source, time, source_rate, vfr) {
             let uv = draw::uv_fill(visual.aspect, rect);
             painter.image(visual.texture.id(), rect, uv, Color32::WHITE);
@@ -3149,16 +3331,132 @@ mod tests {
     #[test]
     fn max_scroll_accounts_for_content_and_viewport() {
         let t = Timeline::default();
-        let canvas = layout(rect()).canvas;
-        let max = t.max_scroll(canvas);
+        let l = layout(rect());
+        let body = t.body_rect(l.underlay);
+        let viewport = Timeline::content_viewport(&l, body);
+        let max = t.max_scroll(viewport);
         let content_w = t.model.content_width(t.zoom);
-        assert!((max.x - (content_w - canvas.width()).max(0.0)).abs() < 0.01);
+        assert!((max.x - (content_w - viewport.width()).max(0.0)).abs() < 0.01);
 
         // In the real card the canvas is much shorter than the sample lanes; a short viewport must scroll.
         let short = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1200.0, 300.0));
-        let small = layout(short).canvas;
+        let l = layout(short);
+        let small = Timeline::content_viewport(&l, t.body_rect(l.underlay));
         let max = t.max_scroll(small);
-        assert!(max.y > 0.0, "the sample tracks overflow a {small:?} canvas");
+        assert!(max.y > 0.0, "the sample tracks overflow a {small:?} viewport");
+    }
+
+    /// The mouse wheel is clamped by the same viewport limit: after wheel-scrolling far down the
+    /// last lane is still fully visible and no further scrolling changes the view.
+    #[test]
+    fn wheel_scroll_to_the_bottom_is_clamped_by_the_painted_viewport() {
+        let ctx = egui::Context::default();
+        let mut t = Timeline::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 320.0));
+        frame(&ctx, &mut t, screen, Vec::new());
+        let l = layout(screen);
+        let body = t.body_rect(l.underlay);
+        let viewport = Timeline::content_viewport(&l, body);
+        // Hover the canvas and push the wheel down far past the content height.
+        let wheel = |ctx: &egui::Context, t: &mut Timeline, dy: f32| {
+            frame(
+                ctx,
+                t,
+                screen,
+                vec![
+                    egui::Event::PointerMoved(viewport.center()),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, dy),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Wheel,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        };
+        wheel(&ctx, &mut t, -10_000.0);
+        assert!(
+            (t.scroll.y - t.max_scroll(viewport).y).abs() < 0.5,
+            "the wheel must stop at the viewport max, scroll.y={}",
+            t.scroll.y
+        );
+        let rows = t.lane_rows(body);
+        let last = rows.last().expect("lanes");
+        assert!(
+            (last.bottom() - body.bottom()).abs() < 0.5,
+            "the last lane must be fully visible after wheel scrolling"
+        );
+    }
+
+    /// Scrolling to the bottom must show the last lane in full: the max scroll is measured against
+    /// the painted viewport (canvas minus scrollbar strips), not the full canvas. The last lane's
+    /// bottom then lands exactly on the body's bottom edge.
+    #[test]
+    fn scrolling_to_the_bottom_shows_the_last_lane_completely() {
+        let ctx = egui::Context::default();
+        let mut t = Timeline::default();
+        // A card short enough that the sample tracks overflow it.
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 320.0));
+        frame(&ctx, &mut t, screen, Vec::new());
+        let l = layout(screen);
+        let body = t.body_rect(l.underlay);
+        let viewport = Timeline::content_viewport(&l, body);
+        t.scroll.y = t.max_scroll(viewport).y;
+        frame(&ctx, &mut t, screen, Vec::new());
+
+        let rows = t.lane_rows(body);
+        let last = rows.last().expect("lanes");
+        assert!(
+            (last.bottom() - body.bottom()).abs() < 0.5,
+            "last lane bottom {} must meet the painted body bottom {}",
+            last.bottom(),
+            body.bottom()
+        );
+        assert!(
+            last.top() >= body.top(),
+            "the last lane must be fully inside the body"
+        );
+        assert!(
+            t.model.content_height() > body.height(),
+            "the fixture must actually overflow so the bottom scroll is non-zero"
+        );
+    }
+
+    /// Scrolling fully right must show the last clip's right edge at the painted body's right edge,
+    /// clear of the vertical scrollbar.
+    #[test]
+    fn scrolling_to_the_right_shows_the_last_clip_completely() {
+        let ctx = egui::Context::default();
+        let mut t = Timeline {
+            zoom: 120.0,
+            ..Timeline::default()
+        };
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        frame(&ctx, &mut t, screen, Vec::new());
+        let l = layout(screen);
+        let body = t.body_rect(l.underlay);
+        let viewport = Timeline::content_viewport(&l, body);
+        t.scroll.x = t.max_scroll(viewport).x;
+        frame(&ctx, &mut t, screen, Vec::new());
+
+        let last_end = t
+            .model
+            .tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .map(|clip| clip.end())
+            .fold(0.0f64, f64::max);
+        let last_x = time_to_x(l.canvas.left(), t.view_start(), t.zoom, last_end);
+        assert!(
+            (last_x - body.right()).abs() < 1.0,
+            "the final clip end {last_x} must sit at the body's right edge {}",
+            body.right()
+        );
+        assert!(
+            last_x <= viewport.right() + 0.5,
+            "the final clip must not run under the vertical scrollbar"
+        );
     }
 
     #[test]
@@ -3912,6 +4210,45 @@ mod tests {
         }
     }
 
+    /// Dragging the waveform/body of a standalone audio clip must move the clip. Only the volume
+    /// grip node, fade diamonds and a thin band on the volume line may start an audio gesture. The
+    /// old ±4 pt line band swallowed body drags near the line (the clip "could not be moved left
+    /// or right"); a point 3 pt below the line was a volume grab before and must move now.
+    #[test]
+    fn dragging_the_audio_waveform_body_moves_the_clip_not_the_volume() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let mut t = audio_timeline(ClipAudio::default());
+        frame(&ctx, &mut t, screen, Vec::new());
+        let (_, c) = audio_controls_at(&t, screen);
+        // 3 pt below the line, left of the centre grip node, inside the old ±4 band.
+        let body = egui::pos2(c.region.left() + 40.0, c.line_y + 3.0);
+        assert!(
+            audio::hit_test(&c, body).is_none(),
+            "3 pt below the line must fall through to a clip move"
+        );
+        let before_gain = t.model.tracks[0].clips[0].audio.gain_db;
+        let before_start = t.model.tracks[0].clips[0].start;
+
+        drag(
+            &ctx,
+            &mut t,
+            screen,
+            body,
+            body + egui::vec2(58.0, 0.0),
+            egui::Modifiers::NONE,
+        );
+
+        assert!(
+            t.model.tracks[0].clips[0].start > before_start,
+            "the waveform body drag must move the clip"
+        );
+        assert_eq!(
+            t.model.tracks[0].clips[0].audio.gain_db, before_gain,
+            "a body drag must not change the volume"
+        );
+    }
+
     #[test]
     fn right_trim_shortens_and_commits_one_command() {
         let ctx = egui::Context::default();
@@ -4242,10 +4579,11 @@ mod tests {
         }
     }
 
-    /// Without probe data the media duration is unknown; outward extension must be refused, not
-    /// assumed infinite. A still image or title has no source duration and remains extendable.
+    /// Without probe data the media duration is unknown; an outward trim must stop at the current
+    /// end instead of extending. It must not flash a raw Engine error, and the gesture keeps
+    /// working so an inward trim still commits.
     #[test]
-    fn outward_trim_without_a_probe_is_refused_and_recovers_inward() {
+    fn outward_trim_without_a_probe_stops_at_the_edge_and_recovers_inward() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
         let rate = FrameRate::Fps30;
@@ -4254,7 +4592,8 @@ mod tests {
         frame(&ctx, &mut t, screen, Vec::new());
         let start = trim_edge_pos(&t, screen, 0, 0, false);
 
-        // Mid-drag: an outward candidate is rejected and the preview returns to the original clip.
+        // Mid-drag: the outward pointer is clamped to the current end, so the preview stays legal
+        // and never shows a raw SourceRangeExceeded message.
         frame(&ctx, &mut t, screen, vec![egui::Event::PointerMoved(start)]);
         frame(
             &ctx,
@@ -4270,19 +4609,16 @@ mod tests {
         let outward = egui::pos2(start.x + frame_dx(&t, 5), start.y);
         frame(&ctx, &mut t, screen, vec![egui::Event::PointerMoved(outward)]);
         let drag = t.trim_drag.as_ref().expect("trim drag stays live");
-        assert!(!drag.valid, "unknown duration must not validate outward");
-        assert!(
-            drag.error.as_deref().is_some_and(|e| e.contains("unknown")),
-            "the refusal must name the unknown media duration: {:?}",
-            drag.error
-        );
+        assert!(drag.valid, "the clamped preview must stay valid");
+        assert_eq!(drag.delta_frames, 0, "the out edge stops at its current end");
+        assert!(drag.error.is_none(), "no raw error may reach the user");
         assert_eq!(
             t.model.tracks[0].clips[0].duration_time,
             rate.time_of_frame(10),
-            "rejected candidate must restore the original preview"
+            "the preview holds at the original length"
         );
 
-        // Moving back inside the clip recovers the gesture and commits on release.
+        // Moving back inside the clip trims inward and commits on release.
         let inward = egui::pos2(start.x + frame_dx(&t, -3), start.y);
         frame(&ctx, &mut t, screen, vec![egui::Event::PointerMoved(inward)]);
         frame(
@@ -4299,9 +4635,137 @@ mod tests {
         assert_eq!(
             t.model.tracks[0].clips[0].duration_time,
             rate.time_of_frame(7),
-            "an inward trim must commit after a refused outward candidate"
+            "an inward trim must commit after the clamped outward attempt"
         );
         assert!(t.session.as_ref().expect("session").borrow().can_undo());
+    }
+
+    /// The out edge stops at the probed media duration instead of running past it and snapping
+    /// back with a raw error. Source 20 frames of head, 100 frames of media: the clip may grow to
+    /// fill the remaining 80 frames but no further.
+    #[test]
+    fn outward_trim_clamps_to_the_real_media_duration() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let rate = FrameRate::Fps24;
+        // start frame 0, 10 frames long, source_in 20 frames, media 100 frames long.
+        let mut t = frame_exact_timeline_full(rate, 0, 10, 20, Some(rate.time_of_frame(100)));
+        t.selection.select_only(cid(&t, 0, 0));
+        frame(&ctx, &mut t, screen, Vec::new());
+        let start = trim_edge_pos(&t, screen, 0, 0, false);
+
+        // Drag past the media end: the preview clamps to source_out == media duration.
+        let far = egui::pos2(start.x + frame_dx(&t, 100), start.y);
+        drag(&ctx, &mut t, screen, start, far, egui::Modifiers::NONE);
+        let clip = &t.model.tracks[0].clips[0];
+        assert_eq!(
+            clip.duration_time,
+            rate.time_of_frame(80),
+            "duration may grow only to (media - source_in) = 80 frames"
+        );
+        assert_eq!(
+            clip.source_in.checked_add(rate.time_of_frame(80)).expect("source_out"),
+            rate.time_of_frame(100),
+            "the committed source range ends exactly at the media duration"
+        );
+        assert!(t.session.as_ref().expect("session").borrow().can_undo());
+    }
+
+    /// A right trim stops at the next clip on the same track, even with source headroom.
+    #[test]
+    fn outward_trim_clamps_to_the_next_clip() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let rate = FrameRate::Fps24;
+        let mut timeline_model = model::TimelineModel::empty();
+        timeline_model.frame_rate = rate;
+        timeline_model.duration = 10.0;
+        let mut track = model::Track::new("Audio");
+        let mut a = model::Clip::new(model::TrackKind::Audio, "a.wav", 0.0, rate.time_of_frame(10).to_f64_lossy());
+        a.duration_time = rate.time_of_frame(10);
+        track.add_clip(a);
+        let mut b = model::Clip::new(model::TrackKind::Audio, "b.wav", rate.time_of_frame(40).to_f64_lossy(), rate.time_of_frame(10).to_f64_lossy());
+        b.start_time = rate.time_of_frame(40);
+        b.duration_time = rate.time_of_frame(10);
+        track.add_clip(b);
+        timeline_model.tracks.push(track);
+        let (mut project, ids) = timeline_model.to_project();
+        let asset_ids: Vec<_> = project.assets.keys().cloned().collect();
+        for id in asset_ids {
+            if let Some(asset) = project.assets.get_mut(&id) {
+                asset.probe = Some(arc_core::model::Probe {
+                    duration: rate.time_of_frame(1000),
+                    video: None,
+                    audio: None,
+                });
+            }
+        }
+        let mut t = Timeline::from_project_parts(timeline_model, project, ids);
+        t.selection.select_only(cid(&t, 0, 0));
+        frame(&ctx, &mut t, screen, Vec::new());
+        let start = trim_edge_pos(&t, screen, 0, 0, false);
+        let far = egui::pos2(start.x + frame_dx(&t, 60), start.y);
+        drag(&ctx, &mut t, screen, start, far, egui::Modifiers::NONE);
+        let clip = &t.model.tracks[0].clips[0];
+        assert_eq!(
+            clip.duration_time,
+            rate.time_of_frame(40),
+            "the out edge stops exactly where the next clip starts"
+        );
+    }
+
+    /// A left trim stops at the previous clip's end on the same track, even with source handle.
+    #[test]
+    fn left_trim_clamps_to_the_previous_clip() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let rate = FrameRate::Fps24;
+        let mut timeline_model = model::TimelineModel::empty();
+        timeline_model.frame_rate = rate;
+        timeline_model.duration = 10.0;
+        let mut track = model::Track::new("Audio");
+        let mut prev = model::Clip::new(model::TrackKind::Audio, "prev.wav", 0.0, rate.time_of_frame(5).to_f64_lossy());
+        prev.duration_time = rate.time_of_frame(5);
+        track.add_clip(prev);
+        let mut edit = model::Clip::new(
+            model::TrackKind::Audio,
+            "edit.wav",
+            rate.time_of_frame(20).to_f64_lossy(),
+            rate.time_of_frame(20).to_f64_lossy(),
+        );
+        edit.start_time = rate.time_of_frame(20);
+        edit.duration_time = rate.time_of_frame(20);
+        edit.source_in = rate.time_of_frame(30);
+        track.add_clip(edit);
+        timeline_model.tracks.push(track);
+        let (mut project, ids) = timeline_model.to_project();
+        let asset_ids: Vec<_> = project.assets.keys().cloned().collect();
+        for id in asset_ids {
+            if let Some(asset) = project.assets.get_mut(&id) {
+                asset.probe = Some(arc_core::model::Probe {
+                    duration: rate.time_of_frame(1000),
+                    video: None,
+                    audio: None,
+                });
+            }
+        }
+        let mut t = Timeline::from_project_parts(timeline_model, project, ids);
+        t.selection.select_only(cid(&t, 0, 1));
+        frame(&ctx, &mut t, screen, Vec::new());
+        let start = trim_edge_pos(&t, screen, 0, 1, true);
+        let far = egui::pos2(start.x - frame_dx(&t, 15), start.y);
+        drag(&ctx, &mut t, screen, start, far, egui::Modifiers::NONE);
+        let clip = &t.model.tracks[0].clips[1];
+        assert_eq!(
+            clip.start_time,
+            rate.time_of_frame(5),
+            "the in edge stops at the previous clip's end"
+        );
+        assert_eq!(
+            clip.duration_time,
+            rate.time_of_frame(35),
+            "duration grows to reach the previous clip's end"
+        );
     }
 
     /// Leaving the timeline restores the preview but keeps the gesture; re-entering resumes it and
@@ -6606,7 +7070,7 @@ mod tests {
 
         for zoom in [MIN_ZOOM, 58.0, 120.0, 480.0, t.max_zoom()] {
             t.zoom = zoom;
-            let max = t.max_scroll(l.canvas).x;
+            let max = t.max_scroll(Timeline::content_viewport(&l, body)).x;
             // Place the playhead at 25 %, 50 % and 75 % of the visible canvas width, which stays
             // inside the view even at the extreme zoom levels.
             for fraction in [0.25f64, 0.5, 0.75] {
@@ -6643,7 +7107,8 @@ mod tests {
             ..Timeline::default()
         };
         let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
-        let max = t.max_scroll(layout(screen).canvas).x;
+        let l = layout(screen);
+        let max = t.max_scroll(Timeline::content_viewport(&l, t.body_rect(l.underlay))).x;
         assert!(max > 400.0);
         painted_playhead(&ctx, &mut t, screen, Vec::new());
         let mut previous = painted_playhead(&ctx, &mut t, screen, Vec::new());

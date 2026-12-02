@@ -84,6 +84,10 @@ pub fn controls(g: &ClipGeometry, audio: &ClipAudio, duration: f64) -> Option<Au
 }
 
 /// Hit test for the visible audio controls; called only when the pointer is in the audio region.
+///
+/// Only the handles themselves take the pointer: the fade diamonds, the volume grip node and a
+/// thin band on the volume line. Everything else in the audio region falls through to the clip
+/// body, so dragging the waveform/title area moves the clip instead of silently changing gain.
 pub fn hit_test(c: &AudioControls, p: Pos2) -> Option<HitZone> {
     if c.fade_in_node.expand(2.0).contains(p) {
         return Some(HitZone::FadeIn);
@@ -94,7 +98,7 @@ pub fn hit_test(c: &AudioControls, p: Pos2) -> Option<HitZone> {
     if c.volume_node.expand(2.0).contains(p) {
         return Some(HitZone::Volume);
     }
-    if (p.y - c.line_y).abs() <= 4.0 && p.x >= c.fade_in_x - 4.0 && p.x <= c.fade_out_x + 4.0 {
+    if (p.y - c.line_y).abs() <= 2.0 && p.x >= c.fade_in_x && p.x <= c.fade_out_x {
         return Some(HitZone::Volume);
     }
     None
@@ -288,6 +292,20 @@ mod tests {
             Some(HitZone::FadeOut)
         );
         assert_eq!(hit_test(&c, c.volume_node.center()), Some(HitZone::Volume));
+    }
+
+    /// The waveform/body area away from the handles must fall through to a clip move, not steal the
+    /// drag for a volume gesture. This is what made standalone audio clips impossible to slide.
+    #[test]
+    fn body_area_of_the_audio_region_is_not_a_control() {
+        let a = ClipAudio::default();
+        let c = controls(&geometry(), &a, 10.0).expect("controls");
+        // Well below the volume line, in the middle of the waveform region.
+        let body = egui::pos2(c.region.center().x, c.baseline - 2.0);
+        assert_eq!(hit_test(&c, body), None);
+        // Directly on the volume line but outside the grip node is still a volume grab.
+        let on_line = egui::pos2(c.region.left() + 40.0, c.line_y);
+        assert_eq!(hit_test(&c, on_line), Some(HitZone::Volume));
     }
 
     #[test]

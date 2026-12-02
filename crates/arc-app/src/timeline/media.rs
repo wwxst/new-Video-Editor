@@ -324,6 +324,10 @@ enum Event {
         key: Key,
         path: PathBuf,
         error: String,
+        /// A decode error that makes the whole file unusable. An end-of-stream probe is not
+        /// terminal: it means this one source time has no frame, so only that key is skipped and
+        /// the rest of the clip keeps decoding.
+        terminal: bool,
     },
 }
 
@@ -690,6 +694,14 @@ impl MediaHub {
         self.failures.get(path).map(String::as_str)
     }
 
+    /// Duration of `path`'s media stream, read once from the header. Thumbnail sample times are
+    /// clamped to this so a clip whose source range runs to the last frame never asks the decoder
+    /// for a time past the end and paints a black hole.
+    pub fn media_duration(&mut self, path: &Path) -> Option<f64> {
+        let meta = self.video_meta(path)?;
+        (meta.duration > 0.0).then_some(meta.duration)
+    }
+
     /// Whether a new request for `key` may be sent now (not pending, not failed, not throttled).
     fn admit(&mut self, key: &Key, path: &Path) -> bool {
         if self.pending.contains(key) || self.failures.contains_key(path) {
@@ -773,11 +785,21 @@ impl MediaHub {
                 self.waves.insert(key, waveform);
                 self.stats.decoded += 1;
             }
-            Event::Failed { key, path, error } => {
+            Event::Failed {
+                key,
+                path,
+                error,
+                terminal,
+            } => {
                 self.pending.remove(&key);
                 self.vfr_probe.remove(&path);
                 self.stats.failed += 1;
                 eprintln!("[timeline] cannot visualise {}: {error}", path.display());
+                if !terminal {
+                    // A single source time had no decodable frame (end of stream, or a probe past
+                    // the media). Skip it; the rest of the clip keeps its real thumbnails.
+                    return;
+                }
                 if self.failures.len() >= 128 {
                     self.failures.clear();
                 }
@@ -800,6 +822,24 @@ pub fn thumbnail_step_frames(zoom: f32, tile_px: f32, project_fps: f64) -> u64 {
 /// Seconds covered by `step_frames` project frames.
 pub fn thumbnail_step_seconds(step_frames: u64, project_fps: f64) -> f64 {
     step_frames.max(1) as f64 / project_fps.max(1.0)
+}
+
+/// Clamp a thumbnail sample time to the media's real duration.
+///
+/// A clip can be frame-quantised one frame longer than its container (e.g. a 5.5417 s file on a
+/// 5.542 s clip); the final tile then samples past the last frame. The decoder returns end of
+/// stream there, which used to leave a black tile. Clamping to the last displayable instant keeps
+/// the real final frame on screen. `None` (duration unknown) leaves the time untouched.
+pub fn clamp_sample_to_media(time: Time, media_duration: Option<f64>) -> Time {
+    let Some(duration) = media_duration else {
+        return time;
+    };
+    let last = (duration - 0.001).max(0.0);
+    if time.to_f64_lossy() > last {
+        Time::new((last * 1_000_000.0).round() as i64, 1_000_000).unwrap_or(time)
+    } else {
+        time
+    }
 }
 
 /// Exact start time of the project frame that starts thumbnail tile `tile`.
@@ -889,7 +929,18 @@ fn picture_worker(rx: Receiver<Request>, tx: Sender<Event>) {
                     next_time: decoded.next_time,
                     tick_time: decoded.tick_time,
                 },
-                Err(error) => Event::Failed { key, path, error },
+                Err(FrameError::EndOfStream) => Event::Failed {
+                    key,
+                    path,
+                    error: "source time has no frame".into(),
+                    terminal: false,
+                },
+                Err(FrameError::Other(error)) => Event::Failed {
+                    key,
+                    path,
+                    error,
+                    terminal: true,
+                },
             },
             Request::Still { key, path } => match decode_still(&mut decoders, &path) {
                 Ok((width, height, rgba, pts_us)) => Event::Rgba {
@@ -902,7 +953,12 @@ fn picture_worker(rx: Receiver<Request>, tx: Sender<Event>) {
                     next_time: None,
                     tick_time: Time::ZERO,
                 },
-                Err(error) => Event::Failed { key, path, error },
+                Err(error) => Event::Failed {
+                    key,
+                    path,
+                    error,
+                    terminal: true,
+                },
             },
             Request::Peaks { .. } => continue,
         };
@@ -922,7 +978,12 @@ fn audio_worker(rx: Receiver<Request>, tx: Sender<Event>) {
                 key,
                 waveform: Arc::new(waveform),
             },
-            Err(error) => Event::Failed { key, path, error },
+            Err(error) => Event::Failed {
+                key,
+                path,
+                error,
+                terminal: true,
+            },
         };
         if tx.send(event).is_err() {
             return;
@@ -954,12 +1015,20 @@ struct DecodedFrame {
     tick_time: Time,
 }
 
+/// Why one thumbnail request produced no frame. Only an end of stream is per-time; everything else
+/// (missing file, broken stream) makes the whole path unusable.
+#[derive(Debug)]
+enum FrameError {
+    EndOfStream,
+    Other(String),
+}
+
 fn decode_frame(
     decoders: &mut Lru<PathBuf, VideoDecoder>,
     path: &Path,
     time: f64,
-) -> Result<DecodedFrame, String> {
-    let decoder = open_decoder(decoders, path)?;
+) -> Result<DecodedFrame, FrameError> {
+    let decoder = open_decoder(decoders, path).map_err(FrameError::Other)?;
     let duration = decoder
         .info()
         .duration
@@ -967,15 +1036,16 @@ fn decode_frame(
         .unwrap_or(f64::INFINITY);
     let t = time.clamp(0.0, (duration - 0.001).max(0.0));
     let micros = (t * 1_000_000.0).round() as i64;
-    let time = Time::new(micros, 1_000_000).map_err(|error| error.to_string())?;
+    let time = Time::new(micros, 1_000_000).map_err(|error| FrameError::Other(error.to_string()))?;
     let tick_time = Time::new(
         decoder.info().time_base.num(),
         i64::from(decoder.info().time_base.den()),
     )
-    .map_err(|error| error.to_string())?;
-    let frame = decoder
-        .frame_displayed_at(time)
-        .map_err(|error| error.to_string())?;
+    .map_err(|error| FrameError::Other(error.to_string()))?;
+    let frame = decoder.frame_displayed_at(time).map_err(|error| match error {
+        arc_media::MediaError::EndOfStream => FrameError::EndOfStream,
+        other => FrameError::Other(other.to_string()),
+    })?;
     let pts_us = (frame.time.to_f64_lossy() * 1_000_000.0).round().max(0.0) as u64;
     let (width, height, rgba) = downscale(frame.rgba, frame.width, frame.height, THUMB_W, THUMB_H);
     Ok(DecodedFrame {
@@ -1105,6 +1175,21 @@ mod tests {
             hub.poll(ctx);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    /// A thumbnail sample past the real media duration is clamped to the last displayable instant,
+    /// so the final tile shows the real last frame instead of asking for a missing one.
+    #[test]
+    fn thumbnail_samples_are_clamped_to_the_media_duration() {
+        let media = Some(5.541_667);
+        let inside = Time::new(2, 1).expect("2 s");
+        assert_eq!(clamp_sample_to_media(inside, media), inside);
+        let past = Time::new(6, 1).expect("6 s");
+        let clamped = clamp_sample_to_media(past, media);
+        assert!(clamped.to_f64_lossy() < 5.541_667);
+        assert!(clamped.to_f64_lossy() > 5.5);
+        // Unknown duration leaves the sample untouched.
+        assert_eq!(clamp_sample_to_media(past, None), past);
     }
 
     #[test]
@@ -1882,6 +1967,40 @@ mod tests {
             "repeated project frames share one source texture"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Every demo video is one frame shorter than a whole-second clip. The thumbnail painter
+    /// samples the last tile at a project-frame time that can fall past the real media duration;
+    /// `clamp_sample_to_media` must keep that sample decodable so the final tile is a real frame,
+    /// not a black hole from an end-of-stream error.
+    #[test]
+    #[ignore = "needs the pinned FFmpeg DLLs and assets/demo (run with --ignored)"]
+    fn final_thumbnail_tile_of_each_demo_video_is_decodable() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/demo");
+        for name in [
+            "city_street.mp4",
+            "train_station.mp4",
+            "market_crowd.mp4",
+            "ocean_cliffs.mp4",
+            "seagulls.mp4",
+        ] {
+            let path = root.join(name);
+            let decoder = VideoDecoder::open(&path).expect("open");
+            let duration = decoder.info().duration.expect("duration").to_f64_lossy();
+            let mut decoders = Lru::new(DECODER_CAPACITY);
+            // The unclamped overshoot (as the old painter would request it) must not be fatal:
+            // decode_frame clamps internally and returns a real last frame.
+            let overshoot = Time::new(
+                ((duration + 0.05) * 1_000_000.0).round() as i64,
+                1_000_000,
+            )
+            .expect("time");
+            let clamped = clamp_sample_to_media(overshoot, Some(duration));
+            assert!(clamped.to_f64_lossy() <= duration, "{name}: clamped past media");
+            let frame = decode_frame(&mut decoders, &path, clamped.to_f64_lossy())
+                .unwrap_or_else(|_| panic!("{name}: final tile must decode"));
+            assert!(frame.width > 0 && frame.height > 0, "{name}: empty final tile");
+        }
     }
 
     #[test]

@@ -23,7 +23,10 @@ covers 24/25/30/29.97/59.94 fps.
 
 - Empty core tracks are retained in the view; an empty UI track has no content kind until a clip
   arrives, matching the existing lane rule.
-- Video and image assets stay on core Video tracks; an all-image track is presented as Image.
+- Video and image assets stay on core Video tracks. Since Phase 4F they are one visual-media lane
+  type: video and image clips may mix on one lane (including the main track), the lane reports
+  `Video`, and each clip keeps its own kind/`AssetKind` for decoding, thumbnails, audio and trim.
+  (Older projects with separate all-image and video lanes still load unchanged.)
 - Effect/Sticker remain presentation-only and are **not** converted to Subtitle titles. They are
   carried across snapshot refreshes as read-only lanes.
 ### Empty-lane rule and core kind

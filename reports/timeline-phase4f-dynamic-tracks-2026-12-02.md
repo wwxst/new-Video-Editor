@@ -5,15 +5,21 @@
 
 ## 1. Behaviour
 
-- **Drop onto an existing compatible lane**: ordinary cross-track move (unchanged).
-- **Drop into the gap between two lanes** (or above the first / below the last): a 1 pt neutral
-  insertion line appears; releasing creates a new lane and moves the selection into it.
-- New lanes take their type from the clip: video/image → a video track, audio → an audio track.
-  Visual lanes stay above the main video, audio lanes below it; the main video stays unique.
-- Effect/Sticker lanes are read-only and never host an insertion.
-- Multi-selection keeps the existing single-delta move; an insertion is offered only when every
-  selected clip shares the kind (otherwise the preview is invalid).
-- No overlap is allowed; the Engine still validates and can reject.
+- **Drop onto an existing compatible, conflict-free lane**: ordinary cross-track move.
+- **Drop onto an incompatible lane or an occupied time position** (or near/inside the gap between
+  lanes): a new-lane insertion is offered from the nearest legal gap to the pointer, biased by the
+  drag direction and bounded to at most one lane height away. No "not compatible" text is shown and
+  the floating preview stays valid. Releasing creates the lane and moves the selection into it.
+- **Horizontal drag that stays on the source lane** never creates a new lane (even when the time
+  position is occupied); it stays an ordinary move.
+- **Video and Image are one visual-media lane type**: they mix on one lane (including the main
+  track) and move between each other's lanes without a type rejection. Each clip keeps its own
+  `AssetKind`/`TrackKind` for decoding, thumbnails, audio and trim rules. The shared
+  `CoreTrackKind::Video` is reused; no new core type is added.
+- Visual lanes stay above the main video, audio lanes below it; the main video stays unique;
+  Effect/Sticker lanes stay read-only; emptied ordinary lanes are reclaimed (§2b).
+- No overlap is ever auto-overwritten, and an insertion never jumps to a lane far from the pointer.
+- The Engine still validates the whole batch; the preview uses the same dry run and time snapping.
 
 ## 2. Visual spec
 
@@ -53,15 +59,19 @@ again, IDs are preserved, and the order is unchanged. This is not a UI-level hid
   is the number of core lanes above the gap. The Phase 4E refresh anchoring keeps presentation
   lanes in place, so stickers cannot drift below the audio lanes.
 - Empty ordinary tracks are reclaimed through the Engine (see §2b), not hidden in the UI.
-- Time snapping still applies on a lane drop; a new-lane drop uses the pointer's own frame (no
-  snap), and the vertical insertion line is visually distinct from the horizontal-time snap guide.
+- Time snapping applies on both a lane drop and a new-lane drop (`snap_insertion_delta` reuses the
+  same 8 pt screen radius and nearest target), so the floating preview matches the committed start.
+  The horizontal insertion line is visually distinct from the vertical time-snap guide.
+- The placement resolver (`resolve_insertion_for`) prefers an ordinary move when the lane under the
+  pointer is compatible and its time position is conflict-free (memoized Engine dry run); only
+  otherwise does it choose the nearest legal insertion gap.
 - T4 (partial last thumbnail tile) is fixed: `thumbnail_sample_time_within` bounds the final tile's
   sample to the clip's effective interval.
 
 ## 4. Tests
 
 ```text
-cargo test -p arc-app                              159 passed; 0 failed; 14 ignored
+cargo test -p arc-app                              168 passed; 0 failed; 14 ignored
 cargo test -p arc-app -- --ignored                  14 passed; 0 failed
 cargo test -p arc-core                              59 passed; 0 failed
 cargo clippy -p arc-core -p arc-app --all-targets   exit 0 (pre-existing warnings only)
@@ -72,6 +82,13 @@ New coverage:
 - drop between lanes creates a lane, moves the clip, keeps audio below main, one undo entry;
 - drop above the top lane creates a visual lane above main; main stays unique;
 - an audio clip can never end up above main (illegal gap refused);
+- an occupied compatible lane offers an insertion instead of a conflict (no error text, blocker
+  untouched);
+- an incompatible lane (audio onto the main video lane) offers an insertion, preview stays valid;
+- a pointer near the boundary (inside an incompatible lane, not the exact gap) still finds one;
+- a same-lane horizontal drag never inserts a lane;
+- video and image share a visual lane and move between lanes without a type rejection;
+- a mixed video+image lane round-trips asset kinds through `to_project`/`from_project`;
 - Esc cancels an insertion with no lane and no history;
 - insertion is one undo entry (undo removes lane + move, redo restores) and survives reopen;
 - the insertion line is 2 pt, neutral white-grey (not the snap-guide blue), centred in the gap, and
@@ -81,7 +98,7 @@ New coverage:
 - the drag preview is drawn full clip height in the overlay (not clipped to the source lane);
 - a user-created track survives becoming empty; the main track survives; a reclaim is one undo;
 - partial last tile samples inside the clip (`partial_last_tile_samples_within_the_clip`);
-- Phase 4E regressions (snap, audio move, trim clamping, scroll, conflict feedback) still pass.
+- Phase 4E regressions (snap, audio move, trim clamping, scroll) still pass.
 
 ## 5. Boundaries
 

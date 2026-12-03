@@ -216,9 +216,16 @@ impl Track {
         }
     }
 
-    /// The type of the content, or `None` for an empty track.
+    /// The lane's content type, used for its height, controls, hit testing and painting.
+    ///
+    /// Video and Image are one visual-media lane type: a lane holding a mix of both reports
+    /// [`TrackKind::Video`], while each clip keeps its own [`TrackKind`] for its thumbnail/decoding.
+    /// An empty lane is untyped (compact); its core kind still decides what it accepts.
     pub fn kind(&self) -> Option<TrackKind> {
-        self.clips.first().map(|c| c.kind)
+        self.clips.first().map(|c| match c.kind {
+            TrackKind::Image => TrackKind::Video,
+            kind => kind,
+        })
     }
 
     /// Fixed lane height in logical points for this track: [`TrackKind::lane_height`] once the track
@@ -228,9 +235,12 @@ impl Track {
         self.kind().map_or(UNTYPED_LANE_H, TrackKind::lane_height)
     }
 
-    /// A track accepts the first content type it is given, and only that one afterwards.
+    /// Whether the lane can host a clip of `kind`. Video and Image share one visual-media lane and
+    /// may be mixed; audio and subtitles keep their own lane type.
     pub fn can_accept(&self, kind: TrackKind) -> bool {
-        self.clips.iter().all(|c| c.kind == kind)
+        let lane = |k: TrackKind| if k == TrackKind::Image { TrackKind::Video } else { k };
+        let wanted = lane(kind);
+        self.clips.iter().all(|c| lane(c.kind) == wanted)
     }
 
     /// Compatibility for a persisted move: an empty lane still has a core kind, so an empty audio
@@ -432,8 +442,15 @@ impl TimelineModel {
                     .or_else(|| asset.and_then(|a| Path::new(&a.path).file_name().map(|n| n.to_string_lossy().into_owned())))
                     .or_else(|| clip.label.clone())
                     .unwrap_or_else(|| "clip".into());
+                // Each clip keeps its own kind so a mixed visual lane round-trips: an image asset
+                // stays an image clip even on a lane whose first clip is a video.
+                let clip_kind = match asset.map(|a| a.kind) {
+                    Some(AssetKind::Image) => TrackKind::Image,
+                    Some(AssetKind::Audio) => TrackKind::Audio,
+                    _ => kind,
+                };
                 let mut ui = Clip::new(
-                    kind,
+                    clip_kind,
                     &name,
                     clip.start.to_f64_lossy(),
                     clip.duration.to_f64_lossy(),
@@ -486,13 +503,14 @@ impl TimelineModel {
                 ids.push(Vec::new());
                 continue;
             }
-            let (core_kind, asset_kind) = match track.kind() {
-                Some(TrackKind::Audio) => (CoreTrackKind::Audio, Some(AssetKind::Audio)),
-                Some(TrackKind::Video) => (CoreTrackKind::Video, Some(AssetKind::Video)),
-                Some(TrackKind::Image) => (CoreTrackKind::Video, Some(AssetKind::Image)),
-                Some(TrackKind::Text) => (CoreTrackKind::Subtitle, None),
-                Some(TrackKind::Effect | TrackKind::Sticker) => unreachable!(),
-                None => (track.core_kind, None),
+            let core_kind = match track.kind() {
+                Some(TrackKind::Audio) => CoreTrackKind::Audio,
+                Some(TrackKind::Video) => CoreTrackKind::Video,
+                Some(TrackKind::Text) => CoreTrackKind::Subtitle,
+                Some(TrackKind::Image | TrackKind::Effect | TrackKind::Sticker) => {
+                    unreachable!()
+                }
+                None => track.core_kind,
             };
             let mut core_track = CoreTrack {
                 id: track.id.clone().unwrap_or_else(TrackId::generate),
@@ -511,6 +529,14 @@ impl TimelineModel {
             let mut track_ids = Vec::with_capacity(track.clips.len());
             for clip in &track.clips {
                 let id = ClipId::generate();
+                // The asset kind follows the clip, not the lane: a visual lane may mix video and
+                // stills, so each clip carries its own asset kind.
+                let asset_kind = match clip.kind {
+                    TrackKind::Audio => Some(AssetKind::Audio),
+                    TrackKind::Image => Some(AssetKind::Image),
+                    TrackKind::Video => Some(AssetKind::Video),
+                    TrackKind::Text | TrackKind::Effect | TrackKind::Sticker => None,
+                };
                 let (asset, title) = if let Some(source) = &clip.source {
                     let key = source.to_string_lossy().into_owned();
                     let aid = assets.entry(key.clone()).or_insert_with(|| {
@@ -680,6 +706,41 @@ mod tests {
                 && c.speed == arc_core::Ratio::new(2, 1).unwrap()));
     }
 
+    /// A visual-media lane holding both a video and an image clip round-trips with the correct
+    /// asset kinds (image stays an image) and reads back as one visual lane.
+    #[test]
+    fn mixed_video_and_image_lane_roundtrips_asset_kinds() {
+        let mut model = TimelineModel::empty();
+        model.duration = 6.0;
+        let mut lane = Track::new("V");
+        lane.main = true;
+        lane.add_clip(
+            Clip::new(TrackKind::Video, "v.mp4", 0.0, 2.0)
+                .with_source(Path::new("v.mp4")),
+        );
+        lane.add_clip(
+            Clip::new(TrackKind::Image, "i.png", 3.0, 2.0)
+                .with_source(Path::new("i.png")),
+        );
+        model.tracks.push(lane);
+
+        let (project, _) = model.to_project();
+        let kinds: Vec<AssetKind> = project.assets.values().map(|a| a.kind).collect();
+        assert!(kinds.contains(&AssetKind::Video), "the video asset stays video");
+        assert!(kinds.contains(&AssetKind::Image), "the image asset stays image");
+
+        let view = TimelineModel::from_project(&project, Path::new("."));
+        assert_eq!(view.tracks.len(), 1);
+        assert_eq!(
+            view.tracks[0].kind(),
+            Some(TrackKind::Video),
+            "the mixed lane reads back as one visual lane"
+        );
+        let clip_kinds: Vec<TrackKind> = view.tracks[0].clips.iter().map(|c| c.kind).collect();
+        assert!(clip_kinds.contains(&TrackKind::Video));
+        assert!(clip_kinds.contains(&TrackKind::Image), "the image clip stays an image");
+    }
+
     #[test]
     fn exact_frame_times_survive_every_project_rate() {
         for rate in [
@@ -742,7 +803,14 @@ mod tests {
     #[test]
     fn tracks_of_the_same_type_share_one_height() {
         let model = TimelineModel::mock();
-        for kind in TrackKind::ALL {
+        // Image is not a lane type of its own; image clips live on a visual-media (Video) lane.
+        for kind in [
+            TrackKind::Text,
+            TrackKind::Effect,
+            TrackKind::Sticker,
+            TrackKind::Video,
+            TrackKind::Audio,
+        ] {
             let heights: Vec<f32> = model
                 .tracks
                 .iter()
@@ -878,12 +946,28 @@ mod tests {
     }
 
     #[test]
-    fn mock_has_all_six_types_ordered_above_and_below_the_main_video() {
+    fn mock_has_every_lane_type_ordered_above_and_below_the_main_video() {
         let model = TimelineModel::mock();
         let kinds: Vec<TrackKind> = model.tracks.iter().filter_map(|t| t.kind()).collect();
-        for kind in TrackKind::ALL {
+        // Video and Image are one visual-media lane type, so the mock's image lane reports Video.
+        for kind in [
+            TrackKind::Text,
+            TrackKind::Effect,
+            TrackKind::Sticker,
+            TrackKind::Video,
+            TrackKind::Audio,
+        ] {
             assert!(kinds.contains(&kind), "{kind:?} missing");
         }
+        // The image clips still exist as image clips inside a visual-media lane.
+        assert!(
+            model
+                .tracks
+                .iter()
+                .flat_map(|t| t.clips.iter())
+                .any(|c| c.kind == TrackKind::Image),
+            "the mock keeps real image clips"
+        );
         let main = model
             .tracks
             .iter()

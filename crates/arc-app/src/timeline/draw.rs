@@ -46,11 +46,15 @@ pub fn lane_bg(index: usize) -> Color32 {
     if index % 2 == 0 { LANE_BG_A } else { LANE_BG_B }
 }
 
-/// Neutral white-grey horizontal line marking a proposed new lane between two lanes. Deliberately
-/// not the blue accent (that is the snap guide) and not a coloured band.
+/// Neutral white-grey horizontal line marking the gap a dragged clip will be inserted into.
+/// Deliberately not the blue accent (that is the snap guide) and not a coloured band.
 pub const INSERTION_LINE: Color32 = Color32::from_rgb(0xc8, 0xcc, 0xd2);
-/// Insertion line thickness in points (the spec asks for about 2 px).
+/// Insertion line thickness in points.
 pub const INSERTION_LINE_W: f32 = 2.0;
+/// Dashed outline of the placeholder lane a drop outside the stack would create.
+pub const PLACEHOLDER_EDGE: Color32 = Color32::from_rgb(0x9a, 0xa4, 0xb2);
+/// Very light accent wash marking the lane a drop will land on. Premultiplied so it can be a const.
+pub const TARGET_LANE_WASH: Color32 = Color32::from_rgba_premultiplied(0x09, 0x0b, 0x14, 20);
 
 /// Slightly lifted lane background used only while a move is in flight, so the track structure
 /// reads more clearly. It is a small, uniform lift, not a coloured highlight.
@@ -58,6 +62,30 @@ pub fn lane_bg_lifted(index: usize) -> Color32 {
     let base = lane_bg(index);
     let lift = |c: u8| c.saturating_add(0x0a);
     Color32::from_rgb(lift(base.r()), lift(base.g()), lift(base.b()))
+}
+
+/// The placeholder lane a drop outside the stack would create: a faint fill plus a dashed outline
+/// in the same neutral grey as the insertion line. It is a lane-shaped block, never a single line,
+/// so it reads as "a track will be created here" rather than "insert between these two".
+pub fn draw_placeholder_lane(painter: &Painter, rect: Rect) {
+    if rect.width() < 1.0 || rect.height() < 1.0 {
+        return;
+    }
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(2),
+        Color32::from_rgba_unmultiplied(0x9a, 0xa4, 0xb2, 14),
+    );
+    let stroke = Stroke::new(1.0, PLACEHOLDER_EDGE.gamma_multiply(0.75));
+    let [a, b, c, d] = [
+        rect.left_top(),
+        rect.right_top(),
+        rect.right_bottom(),
+        rect.left_bottom(),
+    ];
+    for (from, to) in [(a, b), (b, c), (c, d), (d, a)] {
+        painter.extend(egui::Shape::dashed_line(&[from, to], stroke, 4.0, 3.0));
+    }
 }
 
 /// Boundary between the fixed control column and the scrolling canvas: a hairline at the column's

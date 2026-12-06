@@ -459,36 +459,6 @@ fn gap_centre_y(rows: &[Rect], gap: usize) -> f32 {
     }
 }
 
-/// The lane-shaped rect a placeholder track will occupy, in screen space, clipped to `body`.
-///
-/// The lane is created *at* view slot `slot`: it takes the space the lane at that index occupies
-/// now, and that lane (with every lane below it) shifts down by one. The placeholder therefore
-/// covers exactly the space the new lane will fill; a slot past the end appends below the last lane.
-fn placeholder_lane_rect(
-    rows: &[Rect],
-    body: Rect,
-    slot: usize,
-    kind: model::TrackKind,
-) -> Option<Rect> {
-    let height = kind.lane_height();
-    let top = match rows.get(slot) {
-        Some(row) => row.top(),
-        None => match rows.last() {
-            Some(row) => row.bottom() + model::LANE_GAP,
-            None => body.top(),
-        },
-    };
-    let rect = Rect::from_min_size(
-        egui::pos2(body.left(), top),
-        Vec2::new(body.width(), height),
-    );
-    let clipped = Rect::from_min_max(
-        egui::pos2(rect.left(), rect.top().max(body.top())),
-        egui::pos2(rect.right(), rect.bottom().min(body.bottom())),
-    );
-    (clipped.height() >= 1.0).then_some(clipped)
-}
-
 /// What the **track** feedback layer shows. It is derived from the drag state alone and is mutually
 /// exclusive: a drop either lands on one existing lane or opens exactly one new lane. The **line**
 /// layer (insertion seam) and the **segment** layer (dragged clips) are computed independently, so
@@ -509,10 +479,15 @@ enum TrackFeedback {
 
 /// Translucent wash drawn over the clip left behind by a move, so it reads as lower opacity while
 /// still showing its real content through it. The alpha is a lift of the lane background, not a
-/// black overlay, so it stays consistent with the drag-time background highlight.
+/// black overlay, so it stays consistent with the lane underneath.
 fn fade_over_lane(lane: usize) -> Color32 {
-    let bg = draw::lane_bg_lifted(lane);
-    Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 150)
+    let bg = draw::lane_bg(lane);
+    Color32::from_rgba_unmultiplied(
+        bg.r().saturating_add(0x0a),
+        bg.g().saturating_add(0x0a),
+        bg.b().saturating_add(0x0a),
+        150,
+    )
 }
 
 /// Core track kind a new lane must have for a clip of `kind`. Video and Image both live on a
@@ -1141,9 +1116,9 @@ impl Timeline {
             let clip_h = clip.kind.clip_height();
             let w = (clip.duration as f32 * zoom).max(3.0);
             // The segment layer follows the pointer 1:1 in both axes, keeping the grab offset and
-            // the selection's own layout. The placeholder lane is the track layer's business; the
-            // drop preview never pulls or clips the ghost to a lane, so a new-track gesture still
-            // shows the real material under the cursor.
+            // the selection's own layout. Where the drop lands is the track and line layers'
+            // business; the preview never pulls or clips the ghost to a lane, so a new-track
+            // gesture still shows the real material under the cursor.
             let target = Rect::from_min_size(anchor + *offset, Vec2::new(w, clip_h));
             if drag.valid {
                 draw::draw_clip_body(&painter, target, clip.kind);
@@ -3239,11 +3214,12 @@ impl Timeline {
         }
     }
 
-    /// Track layer: the lane a drop will land on, or the placeholder lane it will create.
+    /// Track layer: the lane a drop will land on.
     ///
     /// Painted after every lane background and before the clips, so it tints the lane without
     /// covering the material. It never draws the insertion seam (that is the line layer) and never
-    /// draws the dragged clip (that is the segment layer).
+    /// draws the dragged clip (that is the segment layer). A new-lane drop draws no placeholder of
+    /// its own: the region is shown by the line layer alone, over the normal lane backgrounds.
     fn draw_track_feedback(&self, painter: &Painter, rows: &[Rect], body: Rect) {
         match self.track_feedback() {
             TrackFeedback::None => {}
@@ -3264,15 +3240,9 @@ impl Timeline {
                     painter.rect_filled(clipped, CornerRadius::ZERO, tint);
                 }
             }
-            TrackFeedback::Placeholder { slot, kind, valid } => {
-                if !valid {
-                    // An impossible new lane is refused: show the seam only, not a whole lane.
-                    return;
-                }
-                if let Some(rect) = placeholder_lane_rect(rows, body, slot, kind) {
-                    draw::draw_placeholder_lane(painter, rect);
-                }
-            }
+            // The new track's position is already marked by the line layer; no placeholder lane
+            // fill or outline is drawn.
+            TrackFeedback::Placeholder { .. } => {}
         }
     }
 
@@ -3340,30 +3310,23 @@ impl Timeline {
         }
 
         let rows = self.lane_rows(body);
-        // While a move is in flight, lift the right-side lane backgrounds slightly so the track
-        // structure reads clearly. The fixed control column is painted opaquely over this later,
-        // so it never brightens.
-        let moving = self.move_drag.is_some();
         for (index, lane) in rows.iter().enumerate() {
             if lane.bottom() < body.top() || lane.top() > body.bottom() {
                 continue;
             }
             // Backgrounds span the full body width; the fixed column is painted over them later.
+            // They keep their normal colours for the whole gesture: the line and segment layers
+            // carry the drag feedback, not a background change.
             let clipped = Rect::from_min_max(
                 egui::pos2(body.left(), lane.top().max(body.top())),
                 egui::pos2(body.right(), lane.bottom().min(body.bottom())),
             );
-            let mut bg = draw::lane_bg(index);
-            if moving {
-                bg = draw::lane_bg_lifted(index);
-            }
-            painter.rect_filled(clipped, CornerRadius::ZERO, bg);
+            painter.rect_filled(clipped, CornerRadius::ZERO, draw::lane_bg(index));
             self.lane_content(ui, body, content, *lane, index, origin, view_start);
         }
 
-        // Track feedback sits above the lane backgrounds but under nothing else it could obscure:
-        // a tinted target lane or a dashed placeholder lane. It is its own layer, so the line and
-        // segment layers below/above it stay independent.
+        // Track feedback sits above the lane backgrounds: a tinted target lane. It is its own
+        // layer, so the line and segment layers below/above it stay independent.
         self.draw_track_feedback(&painter, &rows, body);
 
         // Line feedback: the neutral seam of the gap the drop will use.
@@ -5759,10 +5722,10 @@ mod tests {
         release_at(&ctx, &mut t, screen, to);
     }
 
-    /// The track layer shows a lane-shaped placeholder (not a line) when the drop creates a lane,
-    /// and the segment layer keeps drawing the dragged clip.
+    /// A new-lane drop draws only the neutral insertion line and the clip preview: no placeholder
+    /// lane fill or dashed outline (the line layer carries the whole cue).
     #[test]
-    fn a_new_lane_drop_draws_a_placeholder_lane_and_the_clip() {
+    fn a_new_lane_drop_draws_only_the_line_and_the_clip() {
         let ctx = egui::Context::default();
         let screen = cross_track_screen();
         let mut t = insertion_timeline();
@@ -5784,19 +5747,12 @@ mod tests {
         let drag = t.move_drag.as_ref().expect("move drag");
         let new_track = drag.new_track.expect("a lane is proposed");
         assert!(drag.valid);
-        // Track layer: a dashed placeholder outline in the neutral placeholder colour.
-        let dashed = out
-            .shapes
-            .iter()
-            .filter(|c| {
-                matches!(&c.shape, egui::Shape::LineSegment { stroke, .. }
-                    if stroke.color == draw::PLACEHOLDER_EDGE.gamma_multiply(0.75))
-            })
-            .count();
-        assert!(
-            dashed >= 4,
-            "the placeholder lane has a dashed outline, got {dashed}"
-        );
+        // No placeholder lane: no shape mentions the old placeholder colour at all.
+        let placeholder_shapes = out.shapes.iter().filter(|c| {
+            matches!(&c.shape, egui::Shape::LineSegment { stroke, .. }
+                if stroke.color == Color32::from_rgb(0x9a, 0xa4, 0xb2))
+        });
+        assert_eq!(placeholder_shapes.count(), 0, "no placeholder outline");
         // Segment layer: the dragged clip keeps its white preview outline.
         let outlined = out.shapes.iter().any(|c| {
             matches!(&c.shape, egui::Shape::Rect(r)
@@ -5889,10 +5845,10 @@ mod tests {
         release_at(&ctx, &mut t, screen, to);
     }
 
-    /// Lane backgrounds lift slightly only while a move is in flight, and revert immediately when
-    /// the gesture ends. The fixed control column is painted separately and never lifts.
+    /// Lane backgrounds keep their normal colours for the whole gesture: the drag is shown by the
+    /// line and segment layers, not by a background change.
     #[test]
-    fn lane_backgrounds_lift_during_a_move_and_revert() {
+    fn lane_backgrounds_do_not_change_during_a_move() {
         let ctx = egui::Context::default();
         let screen = cross_track_screen();
         let mut t = insertion_timeline();
@@ -5901,19 +5857,9 @@ mod tests {
         let rows = t.lane_rows(body);
         let base = clip_pos(&t, screen, 1, 0, 20.0);
         let start = egui::pos2(base.x, rows[1].top() + 10.0);
-        let to = egui::pos2(start.x, gap_y(&rows, rows.len()));
+        // Move horizontally within the audio lane: an ordinary drag, no boundary crossing.
+        let to = egui::pos2(start.x + 24.0, start.y);
         press_at(&ctx, &mut t, screen, start);
-
-        let lifted = draw::lane_bg_lifted(0);
-        let normal = draw::lane_bg(0);
-        assert_ne!(
-            lifted, normal,
-            "the lifted colour differs from the normal one"
-        );
-        // The lifted colour is only a small lift, not a saturated highlight.
-        assert!(lifted.r() > normal.r() && lifted.r() - normal.r() <= 16);
-
-        // Count lifted lane fills in the drag frame.
         let input = egui::RawInput {
             screen_rect: Some(screen),
             events: vec![egui::Event::PointerMoved(to)],
@@ -5921,16 +5867,15 @@ mod tests {
         };
         let mut out = ctx.run_ui(input, |ui| t.ui(ui, screen));
         out.textures_delta.clear();
-        let lifted_fills = out
+        let normal_fills = out
             .shapes
             .iter()
             .filter(|c| {
-                matches!(&c.shape, egui::Shape::Rect(r) if r.fill == lifted || r.fill == draw::lane_bg_lifted(1))
+                matches!(&c.shape, egui::Shape::Rect(r)
+                    if r.fill == draw::lane_bg(0) || r.fill == draw::lane_bg(1))
             })
             .count();
-        assert!(lifted_fills >= 1, "lane backgrounds lift during the drag");
-
-        // Release and the normal background returns.
+        assert!(normal_fills >= 1, "lane backgrounds keep their normal fill");
         release_at(&ctx, &mut t, screen, to);
         assert!(t.move_drag.is_none());
     }

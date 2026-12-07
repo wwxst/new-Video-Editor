@@ -9,7 +9,7 @@ use arc_cli::preview::{PreviewEngine, PreviewQuality};
 use arc_cli::preview_scheduler::{PreviewPolicy, PreviewScheduler};
 use arc_cli::preview_transport::PreviewTransport;
 use arc_core::model::Project;
-use arc_core::time::Ratio;
+use arc_core::time::{FrameRate, Ratio, Round, Time};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -42,6 +42,7 @@ pub struct Editor {
     media_root: PathBuf,
     project: Option<Project>,
     rate: Ratio,
+    frame_rate: FrameRate,
     /// Sequence resolution: the viewer keeps one fitted rect while half-quality frames arrive.
     frame_size: egui::Vec2,
     total_frames: i64,
@@ -77,6 +78,7 @@ impl Editor {
             media_root: PathBuf::from("."),
             project: None,
             rate: Ratio::ONE,
+            frame_rate: FrameRate::Fps24,
             frame_size: egui::vec2(1920.0, 1080.0),
             total_frames: 1,
             playhead: 0,
@@ -121,7 +123,8 @@ impl Editor {
             return;
         };
 
-        self.rate = sequence.frame_rate().rate();
+        self.frame_rate = sequence.frame_rate();
+        self.rate = self.frame_rate.rate();
         self.frame_size = egui::vec2(
             sequence.resolution.w as f32,
             sequence.resolution.h as f32,
@@ -141,8 +144,13 @@ impl Editor {
         if !seconds.is_finite() || fps <= 0.0 {
             return;
         }
-        let frame = (seconds.max(0.0) * fps).round() as i64;
-        let frame = frame.clamp(0, self.total_frames - 1);
+        let micros = (seconds.max(0.0) * 1_000_000.0).round() as i64;
+        let time = Time::new(micros, 1_000_000).unwrap_or(Time::ZERO);
+        let frame = self
+            .frame_rate
+            .frame_at(time, Round::Nearest)
+            .unwrap_or(0)
+            .clamp(0, self.total_frames - 1);
         self.playhead = frame;
         if let Some(transport) = self.transport.as_mut()
             && transport.playhead() != frame
@@ -153,12 +161,9 @@ impl Editor {
 
     /// Current viewer position in sequence seconds.
     pub(crate) fn playhead_seconds(&self) -> f64 {
-        let fps = self.rate.to_f64_lossy();
-        if fps <= 0.0 {
-            0.0
-        } else {
-            self.playhead as f64 / fps
-        }
+        self.frame_rate
+            .time_of_frame(self.playhead)
+            .to_f64_lossy()
     }
 
     /// Create the preview pipeline on first use (needs a GPU adapter).
@@ -319,5 +324,16 @@ mod tests {
         let mut editor = Editor::from_session(session);
         editor.sync_playhead_seconds(2.03);
         assert!((editor.playhead_seconds() - 49.0 / 24.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn shared_playhead_keeps_fractional_frame_rates_exact() {
+        let mut model = crate::timeline::model::TimelineModel::mock();
+        model.frame_rate = FrameRate::Fps29_97;
+        let timeline = crate::timeline::Timeline::from_model(model);
+        let session = timeline.session_handle().expect("timeline session");
+        let mut editor = Editor::from_session(session);
+        editor.sync_playhead_seconds(1.0);
+        assert!((editor.playhead_seconds() - 1001.0 / 1000.0).abs() < 1e-9);
     }
 }

@@ -46,7 +46,7 @@ impl TrackKind {
 
     /// Fixed lane height in logical points for this content type. It never changes: all tracks of
     /// one type share it, zoom does not scale it, and the UI offers no way to edit it.
-    pub fn lane_height(self) -> f32 {
+    pub const fn lane_height(self) -> f32 {
         match self {
             TrackKind::Text | TrackKind::Effect | TrackKind::Sticker => 24.0,
             TrackKind::Video | TrackKind::Image => 76.0,
@@ -180,6 +180,11 @@ pub fn demo_media(name: &str) -> std::path::PathBuf {
 /// Lane height, in points, of a track that holds no clips yet. The first clip gives the track its
 /// content type and with it the fixed height for that type.
 pub const UNTYPED_LANE_H: f32 = 24.0;
+
+/// Height, in points, of the blank operation band above and below the lane stack: exactly one
+/// standard video/image lane. It is derived from [`TrackKind::lane_height`], so changing a lane
+/// height keeps the band in step. The band is canvas, not a track.
+pub const STACK_PAD_Y: f32 = TrackKind::Video.lane_height();
 
 /// A lane. Its type is not stored: it is derived from the clips it holds, so an empty track is
 /// untyped and removing every clip re-opens it for another kind.

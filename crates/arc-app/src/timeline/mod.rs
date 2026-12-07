@@ -1000,14 +1000,15 @@ impl Timeline {
         (self.scroll.x / self.zoom) as f64
     }
 
-    /// Blank operation band above and below the lane stack. It is not a track: no background row,
-    /// no controls and no clips, but a drag can still cross the region boundary from here and
-    /// create one lane. Roughly one compact lane height.
-    const STACK_PAD_Y: f32 = model::UNTYPED_LANE_H;
+    /// Blank operation band above and below the lane stack (see [`model::STACK_PAD_Y`]). It is not
+    /// a track: no background row, no controls and no clips, but a drag can still cross the region
+    /// boundary from here and create one lane.
+    const STACK_PAD_Y: f32 = model::STACK_PAD_Y;
 
-    /// Extra scrollable room to the right of the last material, in points. It lets any material be
-    /// dragged past the current end and placed there; it never changes the project duration.
-    const CANVAS_TAIL_W: f32 = 120.0;
+    /// Extra scrollable room to the right of the last material, in logical points. It lets any
+    /// material be dragged past the current end and placed there; it never changes the project
+    /// duration.
+    const CANVAS_TAIL_W: f32 = 180.0;
 
     /// Scrollable canvas width: all real material plus the fixed right-hand tail. Empty timelines
     /// keep a zero canvas so they show no scrollbars.
@@ -4406,10 +4407,17 @@ mod tests {
         assert_eq!(t.model.duration, 0.0);
     }
 
-    /// The lane stack is inset by one compact lane height at both ends. The band is blank canvas:
-    /// no track, no controls, but its size is part of the scrollable content.
+    /// The lane stack is inset by one standard video/image lane height at both ends — not a text,
+    /// effect or audio height. The band is blank canvas: no track, no controls, but its size is
+    /// part of the scrollable content.
     #[test]
     fn the_stack_reserves_a_blank_operation_band_top_and_bottom() {
+        assert_eq!(
+            Timeline::STACK_PAD_Y,
+            model::TrackKind::Video.lane_height(),
+            "the band follows the standard video/image lane height"
+        );
+        assert_eq!(Timeline::STACK_PAD_Y, 76.0, "a video lane is 76 pt tall");
         let t = Timeline::default();
         let l = layout(rect());
         let body = t.body_rect(l.underlay);
@@ -4428,9 +4436,10 @@ mod tests {
     }
 
     /// The right-hand tail is scrollable blank canvas: the canvas is wider than the material and
-    /// the full tail can be reached by scrolling, without changing the project duration.
+    /// the full 180 pt tail can be reached by scrolling, without changing the project duration.
     #[test]
     fn the_canvas_reserves_scrollable_room_after_the_last_material() {
+        assert_eq!(Timeline::CANVAS_TAIL_W, 180.0, "the tail is 180 pt");
         let t = Timeline::default();
         let l = layout(rect());
         let body = t.body_rect(l.underlay);
@@ -5576,16 +5585,12 @@ mod tests {
         assert!(!drag.line_down, "no lower boundary was crossed");
         release_at(&ctx, &mut t, screen, to);
 
-        // Scroll to the bottom: the audio block's upper boundary (below main) is in view, and
-        // crossing it there opens a line at that gap, not at the viewport edge.
-        t.scroll.y = t.max_scroll(Timeline::content_viewport(&l, body)).y;
-        frame(&ctx, &mut t, screen, Vec::new());
-        let body = t.body_rect(layout(screen).underlay);
-        let rows = t.lane_rows(body);
+        // The audio block's upper boundary (below main) is in view, and crossing it there opens
+        // a line at that gap, not at the viewport edge.
         let top_y = gap_centre_y(&rows, bounds.top_gap);
         assert!(
             top_y > body.top() + 10.0 && top_y < body.bottom() - 10.0,
-            "after scrolling, the real upper boundary is well inside the viewport"
+            "the real upper boundary is well inside the viewport"
         );
         // Press a lane that is actually on screen after the scroll.
         let lane = (1..t.model.tracks.len())

@@ -36,6 +36,18 @@ pub fn timecode(frame: i64, fps: f64) -> String {
     format!("{minutes}:{seconds:05.2}")
 }
 
+fn frame_at_seconds(seconds: f64, frame_rate: FrameRate, total_frames: i64) -> i64 {
+    if !seconds.is_finite() {
+        return 0;
+    }
+    let micros = (seconds.max(0.0) * 1_000_000.0).round() as i64;
+    let time = Time::new(micros, 1_000_000).unwrap_or(Time::ZERO);
+    frame_rate
+        .frame_at(time, Round::Nearest)
+        .unwrap_or(0)
+        .clamp(0, total_frames.max(1) - 1)
+}
+
 pub struct Editor {
     session: Rc<RefCell<ProjectSession>>,
     observed_revision: Option<u64>,
@@ -141,17 +153,7 @@ impl Editor {
     /// The conversion uses the sequence's exact rational frame rate.
     pub(crate) fn sync_playhead_seconds(&mut self, seconds: f64) {
         self.refresh_from_session();
-        let fps = self.rate.to_f64_lossy();
-        if !seconds.is_finite() || fps <= 0.0 {
-            return;
-        }
-        let micros = (seconds.max(0.0) * 1_000_000.0).round() as i64;
-        let time = Time::new(micros, 1_000_000).unwrap_or(Time::ZERO);
-        let frame = self
-            .frame_rate
-            .frame_at(time, Round::Nearest)
-            .unwrap_or(0)
-            .clamp(0, self.total_frames - 1);
+        let frame = frame_at_seconds(seconds, self.frame_rate, self.total_frames);
         self.playhead = frame;
         if let Some(transport) = self.transport.as_mut()
             && transport.playhead() != frame
@@ -328,13 +330,9 @@ mod tests {
     }
 
     #[test]
-    fn shared_playhead_keeps_fractional_frame_rates_exact() {
-        let mut model = crate::timeline::model::TimelineModel::mock();
-        model.frame_rate = FrameRate::Fps29_97;
-        let timeline = crate::timeline::Timeline::from_model(model);
-        let session = timeline.session_handle().expect("timeline session");
-        let mut editor = Editor::from_session(session);
-        editor.sync_playhead_seconds(1.0);
-        assert!((editor.playhead_seconds() - 1001.0 / 1000.0).abs() < 1e-9);
+    fn fractional_frame_rates_keep_their_exact_timebase() {
+        let frame = frame_at_seconds(1.0, FrameRate::Fps29_97, 100);
+        assert_eq!(frame, 30);
+        assert!((FrameRate::Fps29_97.time_of_frame(frame).to_f64_lossy() - 1.001).abs() < 1e-9);
     }
 }

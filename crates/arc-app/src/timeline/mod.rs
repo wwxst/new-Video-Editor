@@ -1000,13 +1000,39 @@ impl Timeline {
         (self.scroll.x / self.zoom) as f64
     }
 
+    /// Blank operation band above and below the lane stack. It is not a track: no background row,
+    /// no controls and no clips, but a drag can still cross the region boundary from here and
+    /// create one lane. Roughly one compact lane height.
+    const STACK_PAD_Y: f32 = model::UNTYPED_LANE_H;
+
+    /// Extra scrollable room to the right of the last material, in points. It lets any material be
+    /// dragged past the current end and placed there; it never changes the project duration.
+    const CANVAS_TAIL_W: f32 = 120.0;
+
+    /// Scrollable canvas width: all real material plus the fixed right-hand tail. Empty timelines
+    /// keep a zero canvas so they show no scrollbars.
+    fn canvas_content_width(&self) -> f32 {
+        if self.model.tracks.is_empty() {
+            return 0.0;
+        }
+        self.model.content_width(self.zoom) + Self::CANVAS_TAIL_W
+    }
+
+    /// Scrollable canvas height: the lane stack plus the blank operation band at both ends.
+    fn canvas_content_height(&self) -> f32 {
+        if self.model.tracks.is_empty() {
+            return 0.0;
+        }
+        self.model.content_height() + Self::STACK_PAD_Y * 2.0
+    }
+
     /// Largest scroll offset for a viewport of `viewport` size. The viewport is the painted body
     /// rect, i.e. the canvas *minus* the scrollbar strips, so the content's last pixel can reach
     /// the last painted pixel. Using the full canvas here would hide the last lane behind the
     /// horizontal bar and clip the final clip at the vertical bar.
     pub fn max_scroll(&self, viewport: Rect) -> Vec2 {
-        let content_w = self.model.content_width(self.zoom);
-        let content_h = self.model.content_height();
+        let content_w = self.canvas_content_width();
+        let content_h = self.canvas_content_height();
         Vec2::new(
             (content_w - viewport.width()).max(0.0),
             (content_h - viewport.height()).max(0.0),
@@ -3178,9 +3204,10 @@ impl Timeline {
     }
 
     /// Lane rows in screen space for the current vertical scroll. The canvas and the fixed column
-    /// share this one list, so the rows on both sides cannot drift apart.
+    /// share this one list, so the rows on both sides cannot drift apart. The whole stack starts
+    /// after [`Self::STACK_PAD_Y`] of blank canvas, which scrolls exactly like the lanes.
     fn lane_rows(&self, body: Rect) -> Vec<Rect> {
-        let mut y = body.top() - self.scroll.y;
+        let mut y = body.top() + Self::STACK_PAD_Y - self.scroll.y;
         self.model
             .tracks
             .iter()
@@ -3634,8 +3661,8 @@ impl Timeline {
     fn scrollbars(&mut self, ui: &mut Ui, l: &Layout, body: Rect) {
         let canvas = l.canvas;
         let viewport = Self::content_viewport(l, body);
-        let content_h = self.model.content_height();
-        let content_w = self.model.content_width(self.zoom);
+        let content_h = self.canvas_content_height();
+        let content_w = self.canvas_content_width();
         if content_h > viewport.height() {
             let bar = Rect::from_min_max(
                 egui::pos2(canvas.right() - SCROLLBAR_W, canvas.top()),
@@ -4243,7 +4270,8 @@ mod tests {
         let body = t.body_rect(l.underlay);
         let viewport = Timeline::content_viewport(&l, body);
         let max = t.max_scroll(viewport);
-        let content_w = t.model.content_width(t.zoom);
+        // The horizontal canvas includes the fixed blank tail to the right of the material.
+        let content_w = t.model.content_width(t.zoom) + Timeline::CANVAS_TAIL_W;
         assert!((max.x - (content_w - viewport.width()).max(0.0)).abs() < 0.01);
 
         // In the real card the canvas is much shorter than the sample lanes; a short viewport must scroll.
@@ -4295,8 +4323,8 @@ mod tests {
         let rows = t.lane_rows(body);
         let last = rows.last().expect("lanes");
         assert!(
-            (last.bottom() - body.bottom()).abs() < 0.5,
-            "the last lane must be fully visible after wheel scrolling"
+            (last.bottom() - (body.bottom() - Timeline::STACK_PAD_Y)).abs() < 0.5,
+            "the last lane must be fully visible above the bottom operation band"
         );
     }
 
@@ -4319,10 +4347,10 @@ mod tests {
         let rows = t.lane_rows(body);
         let last = rows.last().expect("lanes");
         assert!(
-            (last.bottom() - body.bottom()).abs() < 0.5,
-            "last lane bottom {} must meet the painted body bottom {}",
+            (last.bottom() - (body.bottom() - Timeline::STACK_PAD_Y)).abs() < 0.5,
+            "last lane bottom {} must sit above the bottom operation band {}",
             last.bottom(),
-            body.bottom()
+            body.bottom() - Timeline::STACK_PAD_Y
         );
         assert!(
             last.top() >= body.top(),
@@ -4360,8 +4388,8 @@ mod tests {
             .fold(0.0f64, f64::max);
         let last_x = time_to_x(l.canvas.left(), t.view_start(), t.zoom, last_end);
         assert!(
-            (last_x - body.right()).abs() < 1.0,
-            "the final clip end {last_x} must sit at the body's right edge {}",
+            (last_x - (body.right() - Timeline::CANVAS_TAIL_W)).abs() < 1.0,
+            "the final clip end {last_x} must sit one tail width before the right edge {}",
             body.right()
         );
         assert!(
@@ -4376,6 +4404,94 @@ mod tests {
         assert!(t.model.is_empty());
         assert_eq!(t.model.content_height(), 0.0);
         assert_eq!(t.model.duration, 0.0);
+    }
+
+    /// The lane stack is inset by one compact lane height at both ends. The band is blank canvas:
+    /// no track, no controls, but its size is part of the scrollable content.
+    #[test]
+    fn the_stack_reserves_a_blank_operation_band_top_and_bottom() {
+        let t = Timeline::default();
+        let l = layout(rect());
+        let body = t.body_rect(l.underlay);
+        let rows = t.lane_rows(body);
+        assert_eq!(
+            rows[0].top(),
+            body.top() + Timeline::STACK_PAD_Y,
+            "the first lane starts one band below the body top"
+        );
+        assert_eq!(rows.len(), t.model.tracks.len(), "the band is not a track");
+        assert_eq!(
+            t.canvas_content_height(),
+            t.model.content_height() + Timeline::STACK_PAD_Y * 2.0,
+            "the scrollable height includes the bands"
+        );
+    }
+
+    /// The right-hand tail is scrollable blank canvas: the canvas is wider than the material and
+    /// the full tail can be reached by scrolling, without changing the project duration.
+    #[test]
+    fn the_canvas_reserves_scrollable_room_after_the_last_material() {
+        let t = Timeline::default();
+        let l = layout(rect());
+        let body = t.body_rect(l.underlay);
+        let viewport = Timeline::content_viewport(&l, body);
+        let material_w = t.model.content_width(t.zoom);
+        assert_eq!(
+            t.canvas_content_width(),
+            material_w + Timeline::CANVAS_TAIL_W,
+            "the tail is appended after the material"
+        );
+        // The extra scroll room is exactly the part of the tail that does not fit, so the last
+        // material pixel can still be brought to the left of the vertical scrollbar.
+        let tail_room = t.max_scroll(viewport).x - (material_w - viewport.width()).max(0.0);
+        assert!(
+            (tail_room - Timeline::CANVAS_TAIL_W).abs() < 0.01,
+            "scrolling exposes the tail: {tail_room} vs {}",
+            Timeline::CANVAS_TAIL_W
+        );
+        // The project itself is untouched by the presentation tail.
+        assert!(
+            t.model.duration > 0.0,
+            "fixture: the demo project has content"
+        );
+    }
+
+    /// Dragging into the blank tail is legal: a clip can be dropped after all existing material,
+    /// and the page stays inside the canvas so the drop is never refused as "outside".
+    #[test]
+    fn a_clip_can_be_dropped_inside_the_right_hand_tail() {
+        let ctx = egui::Context::default();
+        let screen = cross_track_screen();
+        let mut t = insertion_timeline();
+        t.zoom = 20.0;
+        frame(&ctx, &mut t, screen, Vec::new());
+        let l = layout(screen);
+        let body = t.body_rect(l.underlay);
+        let rows = t.lane_rows(body);
+        // Grab the audio clip's body (not its right trim edge).
+        let start = clip_pos(&t, screen, 1, 0, 8.0);
+        // The last material ends well left of the body edge; drop near the canvas's right edge.
+        let to = egui::pos2(body.right() - 20.0, rows[1].top() + 10.0);
+        assert!(
+            time_to_x(l.canvas.left(), t.view_start(), t.zoom, t.model.duration)
+                < to.x - Timeline::CANVAS_TAIL_W * 0.25,
+            "fixture: the pointer is inside the blank tail"
+        );
+        press_at(&ctx, &mut t, screen, start);
+        move_pointer(&ctx, &mut t, screen, to);
+        let drag = t.move_drag.as_ref().expect("move drag");
+        assert!(drag.valid, "the tail is a legal drop zone");
+        let moved_end = drag
+            .items
+            .iter()
+            .map(|item| item.end.to_f64_lossy())
+            .fold(0.0f64, f64::max)
+            + drag.delta_frames as f64 / t.model.frame_rate.rate().to_f64_lossy();
+        assert!(
+            moved_end > t.model.duration,
+            "the preview lands past the current material end"
+        );
+        release_at(&ctx, &mut t, screen, to);
     }
 
     #[test]
@@ -9269,7 +9385,7 @@ mod tests {
         frame(&ctx, &mut t, screen, Vec::new());
         assert!(t.view_start() > 0.0);
 
-        let row_y = body.top() + 10.0;
+        let row_y = body.top() + Timeline::STACK_PAD_Y + 10.0;
         // A click over the column (x = 100) lands on the clip that is scrolled underneath.
         click(&ctx, &mut t, screen, egui::pos2(100.0, row_y));
         assert!(
@@ -9366,7 +9482,7 @@ mod tests {
 
         let l = layout(screen);
         let body = t.body_rect(l.underlay);
-        let row_y = body.top() + 8.0;
+        let row_y = body.top() + Timeline::STACK_PAD_Y + 8.0;
         // Start after the text track's last clip (20 s * 12 px/s = 240 px), drag left across it.
         let from = egui::pos2(l.canvas.left() + 380.0, row_y);
         let to = egui::pos2(l.canvas.left() + 10.0, row_y + 8.0);
@@ -9401,7 +9517,7 @@ mod tests {
 
         let l = layout(screen);
         let body = t.body_rect(l.underlay);
-        let row_y = body.top() + 8.0;
+        let row_y = body.top() + Timeline::STACK_PAD_Y + 8.0;
         let additive = egui::Modifiers {
             ctrl: true,
             ..Default::default()

@@ -98,15 +98,16 @@ impl Editor {
     fn refresh_from_session(&mut self) {
         let (revision, project, media_root) = {
             let session = self.session.borrow();
+            let revision = session.revision();
+            if self.observed_revision == Some(revision) {
+                return;
+            }
             (
-                session.revision(),
+                revision,
                 session.project(),
                 session.media_root().to_path_buf(),
             )
         };
-        if self.observed_revision == Some(revision) {
-            return;
-        }
 
         self.observed_revision = Some(revision);
         self.media_root = media_root;

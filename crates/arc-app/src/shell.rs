@@ -1,11 +1,12 @@
 //! Four-panel editor shell (media / preview / inspector / timeline).
 //!
-//! Layout only: the media, preview and inspector panels are containers with placeholder titles.
-//! The timeline is a working surface and deliberately has no card title, so its toolbar is the
+//! The preview is connected to the same ProjectSession as the timeline. The media and inspector
+//! panels remain layout containers; the timeline is a working surface and deliberately has no card title, so its toolbar is the
 //! first row of the module. The arrangement follows the approved reference: a left media column, a
 //! wide preview in the middle, an inspector on the right and a full-width timeline at the bottom,
 //! all as separated cards with draggable splitters.
 
+use crate::editor::Editor;
 use egui::{Color32, CornerRadius, CursorIcon, Rect, Sense, Stroke, Ui, Vec2};
 
 /// Window background behind the cards.
@@ -109,28 +110,53 @@ pub fn layout(rect: Rect, sizes: PanelSizes) -> Panels {
 }
 
 /// The shell state: panel fractions, adjusted by dragging the splitters.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Shell {
     pub sizes: PanelSizes,
     pub timeline: crate::timeline::Timeline,
+    editor: Option<Editor>,
+    startup_error: Option<String>,
 }
 
 impl Default for Shell {
     fn default() -> Self {
+        let timeline = crate::timeline::Timeline::from_model(
+            crate::timeline::model::TimelineModel::mock(),
+        );
+        let editor = timeline.session_handle().map(Editor::from_session);
         Shell {
             sizes: PanelSizes::default(),
-            timeline: crate::timeline::Timeline::from_model(crate::timeline::model::TimelineModel::mock()),
+            timeline,
+            editor,
+            startup_error: None,
         }
     }
 }
 
 impl Shell {
-    /// Open a real project container and attach its Engine to the timeline.
+    /// Open one ProjectSession and share it between the timeline and preview viewer.
     pub fn open_project(path: &std::path::Path) -> Result<Shell, String> {
+        let timeline = crate::timeline::Timeline::from_project(path)?;
+        let session = timeline
+            .session_handle()
+            .ok_or_else(|| "opened timeline has no ProjectSession".to_string())?;
+        let editor = Editor::from_session(session);
         Ok(Shell {
             sizes: PanelSizes::default(),
-            timeline: crate::timeline::Timeline::from_project(path)?,
+            timeline,
+            editor: Some(editor),
+            startup_error: None,
         })
+    }
+
+    /// Keep a failed project open visible as an error instead of silently showing the demo.
+    pub fn open_error(error: impl Into<String>) -> Shell {
+        Shell {
+            sizes: PanelSizes::default(),
+            timeline: crate::timeline::Timeline::empty(),
+            editor: None,
+            startup_error: Some(error.into()),
+        }
     }
 
     pub fn save(&mut self) -> Result<(), String> {
@@ -145,14 +171,32 @@ impl Shell {
 
         let panels = layout(rect, self.sizes);
 
+        // The viewer and timeline use one frame-based playhead. Viewer changes are reflected in
+        // the timeline before it paints; a ruler drag is sent back to the viewer after this frame.
+        let timeline_playhead = self.timeline.playhead_seconds();
+        if let Some(editor) = self.editor.as_mut() {
+            editor.sync_playhead_seconds(timeline_playhead);
+        }
+        preview_card(
+            ui,
+            panels.center,
+            self.editor.as_mut(),
+            self.startup_error.as_deref(),
+        );
+        if let Some(editor) = self.editor.as_ref() {
+            self.timeline.set_playhead_seconds(editor.playhead_seconds());
+        }
+
         card(ui, "MEDIA", panels.left);
-        card(ui, "PREVIEW", panels.center);
         inspector_card(ui, panels.right, &mut self.timeline);
         // The timeline is a working surface, not a titled placeholder: no card title, so the
         // timeline toolbar is the first row of the module.
         card_body(ui, panels.bottom, |ui, content| {
             self.timeline.ui(ui, content)
         });
+        if let Some(editor) = self.editor.as_mut() {
+            editor.sync_playhead_seconds(self.timeline.playhead_seconds());
+        }
 
         self.splitters(&panels, ui);
     }
@@ -243,6 +287,39 @@ fn inspector_card(ui: &mut Ui, rect: Rect, timeline: &mut crate::timeline::Timel
     timeline.audio_inspector(&mut child);
 }
 
+fn preview_card(
+    ui: &mut Ui,
+    rect: Rect,
+    editor: Option<&mut Editor>,
+    error: Option<&str>,
+) {
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(10),
+        CARD_BG,
+        Stroke::new(1.0, BORDER),
+        egui::StrokeKind::Inside,
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(egui::vec2(14.0, 12.0)))
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    child.label(egui::RichText::new("PREVIEW").size(13.0).strong().color(TEXT));
+    child.add_space(4.0);
+    if let Some(error) = error {
+        child.centered_and_justified(|ui| {
+            ui.colored_label(Color32::LIGHT_RED, error);
+        });
+    } else if let Some(editor) = editor {
+        editor.ui(&mut child);
+    } else {
+        child.centered_and_justified(|ui| {
+            ui.label(egui::RichText::new("Preview unavailable").color(DIM));
+        });
+    }
+}
+
 fn card(ui: &mut Ui, title: &str, rect: Rect) {
     // The card fills its rect; the inner Ui only lays out the title block.
     ui.painter().rect(
@@ -268,6 +345,17 @@ mod tests {
 
     fn rect() -> Rect {
         Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1600.0, 900.0))
+    }
+
+    #[test]
+    fn failed_project_is_not_silently_replaced_with_demo() {
+        let shell = Shell::open_error("cannot open project: test failure");
+        assert_eq!(
+            shell.startup_error.as_deref(),
+            Some("cannot open project: test failure")
+        );
+        assert!(shell.editor.is_none());
+        assert!(shell.timeline.model.tracks.is_empty());
     }
 
     #[test]

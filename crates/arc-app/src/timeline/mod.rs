@@ -784,6 +784,23 @@ impl Timeline {
         })
     }
 
+    /// Shared document handle for the viewer. Both surfaces observe the same Engine and revision.
+    pub(crate) fn session_handle(&self) -> Option<Rc<RefCell<ProjectSession>>> {
+        self.session.clone()
+    }
+
+    /// Current playhead in sequence seconds.
+    pub(crate) fn playhead_seconds(&self) -> f64 {
+        self.model.playhead
+    }
+
+    /// Set the playhead using the sequence's exact frame rate, matching ruler drag behaviour.
+    pub(crate) fn set_playhead_seconds(&mut self, seconds: f64) {
+        let seconds = if seconds.is_finite() { seconds.max(0.0) } else { 0.0 };
+        let snapped = model::snap_to_frame(seconds, self.model.frame_rate);
+        self.model.playhead = snapped.clamp(0.0, self.model.duration.max(0.0));
+    }
+
     pub fn save(&mut self) -> Result<(), String> {
         let result = self
             .session

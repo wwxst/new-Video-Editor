@@ -72,11 +72,10 @@ impl std::fmt::Debug for App {
 
 impl App {
     pub fn new(opts: Options) -> App {
-        let shell = opts
-            .project
-            .as_deref()
-            .and_then(|path| Shell::open_project(path).ok())
-            .unwrap_or_default();
+        let shell = match opts.project.as_deref() {
+            Some(path) => Shell::open_project(path).unwrap_or_else(Shell::open_error),
+            None => Shell::default(),
+        };
         App {
             parent: opts.parent,
             opts,

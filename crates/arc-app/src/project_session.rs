@@ -163,6 +163,11 @@ impl ProjectSession {
         self.engine.snapshot()
     }
 
+    /// Monotonic Engine revision for consumers that cache derived views such as the preview.
+    pub fn revision(&self) -> u64 {
+        self.engine.revision()
+    }
+
     pub fn media_root(&self) -> &Path {
         &self.media_root
     }

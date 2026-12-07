@@ -302,10 +302,11 @@ impl Zone {
 
 /// The two legal insertion boundaries of a region, as view gap indices.
 ///
-/// The boundaries are the ends of the region's *editable* block: presentation-only Effect/Sticker
-/// lanes are never insertion targets, and the middle block's lower boundary is the gap directly
-/// above the main track (a new visual lane is always created above main). A region with no lane
-/// has both boundaries on the gap where its first lane would be created.
+/// Geometry and write targets are deliberately separate: the boundaries follow every lane the
+/// region actually displays (including read-only Effect/Sticker presentation lanes), while a new
+/// lane is always a core track whose insertion index skips those presentation lanes. The middle
+/// block's lower boundary is the gap directly above the main track (a new visual lane is always
+/// created above main). A region with no lane puts both boundaries where its first lane would be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ZoneBounds {
     top_gap: usize,
@@ -354,36 +355,58 @@ fn is_core_lane(track: &model::Track) -> bool {
 
 /// The two legal insertion boundaries of `zone`, computed from the current lane order.
 ///
-/// Only editable core lanes mark the block. Visual lanes stay above main; audio lanes below it;
-/// a new top lane goes above the first subtitle lane (which sits below any leading presentation
-/// lanes). A region with no lane puts both boundaries where its first lane would be created.
+/// The boundaries describe the region as it is *displayed*: presentation-only Effect/Sticker lanes
+/// belong to the top region and shape its edges, but they are never write targets. A new lane's
+/// index is resolved separately by [`insertion_at`], which skips them. Visual lanes stay above
+/// main, audio lanes below it; a region with no displayed lane puts both boundaries where its
+/// first lane would be created.
 fn zone_bounds(tracks: &[model::Track], zone: Zone) -> ZoneBounds {
-    let first_core_gap = tracks.iter().position(is_core_lane).unwrap_or(tracks.len());
-    let indices: Vec<usize> = tracks
+    // Every displayed lane of the region, editable or not.
+    let displayed: Vec<usize> = tracks
         .iter()
         .enumerate()
-        .filter(|(_, track)| is_core_lane(track) && Zone::of_track(track) == zone)
+        .filter(|(_, track)| Zone::of_track(track) == zone)
         .map(|(index, _)| index)
         .collect();
+    // Where a first core lane of the region would go: the first core lane of a later region, or
+    // the end of the stack. This keeps a new lane from landing before the presentation lanes.
+    let empty_gap = |zone: Zone| {
+        tracks
+            .iter()
+            .position(|track| {
+                is_core_lane(track)
+                    && matches!(
+                        (zone, Zone::of_track(track)),
+                        (Zone::Top, Zone::Middle | Zone::Bottom) | (Zone::Middle, Zone::Bottom)
+                    )
+            })
+            .unwrap_or(tracks.len())
+    };
     match zone {
         Zone::Top => {
-            let top_gap = indices.first().copied().unwrap_or(first_core_gap);
-            let bottom_gap = indices.last().map_or(top_gap, |index| index + 1);
+            // Presentation lanes lead the top region, but a core lane can never be inserted above
+            // the first core lane: the upper boundary is therefore the later of the region's first
+            // displayed lane and the first core gap. The line and the created lane agree.
+            let first_core_gap = tracks.iter().position(is_core_lane).unwrap_or(tracks.len());
+            let top_gap = displayed
+                .first()
+                .copied()
+                .unwrap_or_else(|| empty_gap(Zone::Top))
+                .max(first_core_gap);
+            let bottom_gap = displayed.last().map_or(top_gap, |index| index + 1);
             ZoneBounds {
                 top_gap,
-                bottom_gap,
+                bottom_gap: bottom_gap.max(top_gap),
             }
         }
         Zone::Middle => {
-            // Where a first middle lane would go: after the top block, before the bottom block.
-            let empty_gap = tracks
-                .iter()
-                .position(|track| is_core_lane(track) && Zone::of_track(track) == Zone::Bottom)
-                .unwrap_or(tracks.len());
-            let top_gap = indices.first().copied().unwrap_or(empty_gap);
+            let top_gap = displayed
+                .first()
+                .copied()
+                .unwrap_or_else(|| empty_gap(Zone::Middle));
             let bottom_gap = match tracks.iter().position(|track| track.main) {
                 Some(main) => main,
-                None => indices.last().map_or(empty_gap, |index| index + 1),
+                None => displayed.last().map_or(top_gap, |index| index + 1),
             };
             ZoneBounds {
                 top_gap,
@@ -391,11 +414,11 @@ fn zone_bounds(tracks: &[model::Track], zone: Zone) -> ZoneBounds {
             }
         }
         Zone::Bottom => {
-            let top_gap = indices.first().copied().unwrap_or(tracks.len());
+            let top_gap = displayed.first().copied().unwrap_or(tracks.len());
             // The lower boundary is the bottom edge of the audio block: a new audio lane below it
             // appends after the last audio lane. When the block is empty the insertion point is
             // the end of the stack, so both boundaries coincide there.
-            let bottom_gap = indices.last().map_or(top_gap, |index| index + 1);
+            let bottom_gap = displayed.last().map_or(top_gap, |index| index + 1);
             ZoneBounds {
                 top_gap,
                 bottom_gap,
@@ -2677,9 +2700,33 @@ impl Timeline {
         raw_delta: i64,
     ) {
         drag.new_track = None;
-        // A compatible lane of the material's own region always wins: even after the centre has
-        // passed a boundary (an auxiliary clip over the main track), releasing on that lane is an
-        // ordinary move. Presentation lanes are not targets.
+        // The main track's visual material is special: its downward trigger is the main lane's own
+        // bottom edge, and the same edge decides the drop. `lane_at_y` extends half a gap past the
+        // lane bottom, so without this check a centre exactly on that edge would still resolve to
+        // main and silently become an ordinary move. The drop uses the trigger itself, never the
+        // lane tolerance: at or past the bottom edge it creates one lane above main.
+        let main_row = self
+            .model
+            .tracks
+            .get(drag.base_track)
+            .is_some_and(|track| track.main)
+            .then(|| rows.get(drag.base_track))
+            .flatten();
+        if drag.zone == Zone::Middle
+            && drag.line_down
+            && main_row.is_some_and(|row| centre_y >= row.bottom())
+        {
+            if let Some(new_track) = insertion_at(&self.model.tracks, drag.zone, bounds.bottom_gap)
+            {
+                drag.target_track = new_track.view_slot.min(rows.len().saturating_sub(1));
+                drag.new_track = Some(new_track);
+                self.resolve_new_track_preview(drag, raw_delta);
+                return;
+            }
+        }
+        // Otherwise a compatible lane of the material's own region always wins: even after the
+        // centre has passed a boundary (an auxiliary clip over the main track), releasing on that
+        // lane is an ordinary move. Presentation lanes are not targets.
         let lane = lane_at_y(rows, centre_y);
         let same_zone = lane.filter(|index| {
             self.model
@@ -3299,9 +3346,10 @@ impl Timeline {
         let Some(drag) = self.move_drag.as_ref() else {
             return;
         };
-        if !drag.valid {
-            return;
-        }
+        // Activation is independent of the current drop's legality: a line that opened during the
+        // gesture stays visible even if the material is currently over an illegal target. Only
+        // release or Esc ends the gesture and with it the lines. Validity controls the drop, not
+        // the line layer.
         let bounds = zone_bounds(&self.model.tracks, drag.zone);
         let mut gaps = Vec::with_capacity(2);
         if drag.line_up {
@@ -5824,6 +5872,140 @@ mod tests {
             "lower seam at its boundary"
         );
         release_at(&ctx, &mut t, screen, egui::pos2(start.x, down));
+        assert!(t.move_drag.is_none(), "release ends the gesture");
+        // The line layer draws nothing once the gesture is over.
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| t.ui(ui, screen),
+        );
+        let seams_after = out
+            .shapes
+            .iter()
+            .filter(|c| {
+                matches!(&c.shape, egui::Shape::LineSegment { stroke, .. }
+                    if stroke.color == draw::INSERTION_LINE)
+            })
+            .count();
+        assert_eq!(seams_after, 0, "release clears every line");
+    }
+
+    /// An activated line stays visible while the current drop is illegal: validity gates the drop,
+    /// never the line layer.
+    #[test]
+    fn an_activated_line_survives_an_illegal_drop() {
+        let ctx = egui::Context::default();
+        let screen = cross_track_screen();
+        let mut t = insertion_timeline();
+        frame(&ctx, &mut t, screen, Vec::new());
+        let l = layout(screen);
+        let body = t.body_rect(l.underlay);
+        let rows = t.lane_rows(body);
+        let base = clip_pos(&t, screen, 1, 0, 20.0);
+        let start = egui::pos2(base.x, rows[1].top() + 3.0);
+        press_at(&ctx, &mut t, screen, start);
+        move_pointer(&ctx, &mut t, screen, start + egui::vec2(20.0, 0.0));
+        let lead = {
+            let drag = t.move_drag.as_ref().expect("move drag");
+            drag.grab_height * 0.5 - drag.grab_offset.y
+        };
+        // Up across the audio region's upper boundary into the video lane: the line opens, then
+        // the audio material is over a video lane, which is illegal.
+        let up = egui::pos2(start.x, rows[0].top() + 40.0 - lead);
+        move_pointer(&ctx, &mut t, screen, up);
+        let drag = t.move_drag.as_ref().expect("move drag");
+        assert!(drag.line_up, "the upper line is active");
+        // Force the drop illegal while the line stays active.
+        {
+            let drag = t.move_drag.as_mut().expect("move drag");
+            drag.valid = false;
+            drag.validation_error = Some("该轨道不接受此素材".into());
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(up)],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| t.ui(ui, screen));
+        out.textures_delta.clear();
+        let seam = out.shapes.iter().find_map(|c| match &c.shape {
+            egui::Shape::LineSegment { points, stroke } if stroke.color == draw::INSERTION_LINE => {
+                Some(points[0].y)
+            }
+            _ => None,
+        });
+        let bounds = zone_bounds(&t.model.tracks, Zone::Bottom);
+        let expected = gap_centre_y(&rows, bounds.top_gap);
+        assert!(
+            seam.is_some_and(|y| (y - expected).abs() < 0.5),
+            "an illegal drop keeps the activated line"
+        );
+        release_at(&ctx, &mut t, screen, up);
+    }
+
+    /// Esc cancels the gesture and clears both activated lines.
+    #[test]
+    fn escape_clears_the_activated_lines() {
+        let ctx = egui::Context::default();
+        let screen = cross_track_screen();
+        let mut t = insertion_timeline();
+        frame(&ctx, &mut t, screen, Vec::new());
+        let body = t.body_rect(layout(screen).underlay);
+        let rows = t.lane_rows(body);
+        let base = clip_pos(&t, screen, 1, 0, 20.0);
+        let start = egui::pos2(base.x, rows[1].top() + 3.0);
+        press_at(&ctx, &mut t, screen, start);
+        move_pointer(&ctx, &mut t, screen, start + egui::vec2(20.0, 0.0));
+        let lead = {
+            let drag = t.move_drag.as_ref().expect("move drag");
+            drag.grab_height * 0.5 - drag.grab_offset.y
+        };
+        let bounds = zone_bounds(&t.model.tracks, Zone::Bottom);
+        let top_y = gap_centre_y(&rows, bounds.top_gap);
+        move_pointer(
+            &ctx,
+            &mut t,
+            screen,
+            egui::pos2(start.x, top_y - 30.0 - lead),
+        );
+        assert!(t.move_drag.as_ref().expect("move drag").line_up);
+        frame(
+            &ctx,
+            &mut t,
+            screen,
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(t.move_drag.is_none(), "Escape cancels the drag");
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| t.ui(ui, screen),
+        );
+        let seams = out
+            .shapes
+            .iter()
+            .filter(|c| {
+                matches!(&c.shape, egui::Shape::LineSegment { stroke, .. }
+                    if stroke.color == draw::INSERTION_LINE)
+            })
+            .count();
+        assert_eq!(seams, 0, "Escape clears the activated lines");
+        release_at(
+            &ctx,
+            &mut t,
+            screen,
+            egui::pos2(start.x, top_y - 30.0 - lead),
+        );
     }
 
     /// A same-lane horizontal move draws no seam (it is not an insertion), while the clip preview
@@ -6589,6 +6771,182 @@ mod tests {
                 .any(|clip| clip.name == "v1.mp4"),
             "the clip stays on main"
         );
+    }
+
+    /// A main-track clip moved horizontally stays an ordinary move: no line, no new lane, and the
+    /// clip keeps its track.
+    #[test]
+    fn a_horizontal_main_track_move_creates_nothing() {
+        let ctx = egui::Context::default();
+        let screen = cross_track_screen();
+        let mut t = insertion_timeline();
+        frame(&ctx, &mut t, screen, Vec::new());
+        let body = t.body_rect(layout(screen).underlay);
+        let rows = t.lane_rows(body);
+        let main = t
+            .model
+            .tracks
+            .iter()
+            .position(|track| track.main)
+            .expect("main");
+        let base = clip_pos(&t, screen, main, 0, 8.0);
+        let start = egui::pos2(base.x, rows[main].top() + 10.0);
+        let to = egui::pos2(start.x + frame_dx(&t, 24), start.y);
+        press_at(&ctx, &mut t, screen, start);
+        move_pointer(&ctx, &mut t, screen, to);
+        let drag = t.move_drag.as_ref().expect("move drag");
+        assert!(!drag.line_up && !drag.line_down, "no boundary line opens");
+        assert!(drag.new_track.is_none());
+        assert_eq!(drag.target_track, main, "the clip stays on main");
+        release_at(&ctx, &mut t, screen, to);
+        assert_eq!(t.model.tracks.len(), 2, "no lane was created");
+        assert!(
+            t.model.tracks[main]
+                .clips
+                .iter()
+                .any(|clip| { clip.name == "v1.mp4" && (clip.start - 1.0).abs() < 1e-6 })
+        );
+    }
+
+    /// The drop decision must use the same edge as the line trigger: a centre exactly on the main
+    /// lane's bottom edge, where `lane_at_y` still reports main, creates the lane rather than
+    /// silently falling back to an ordinary move.
+    #[test]
+    fn a_centre_exactly_on_the_main_bottom_edge_creates_the_lane() {
+        let ctx = egui::Context::default();
+        let screen = cross_track_screen();
+        let mut t = insertion_timeline();
+        frame(&ctx, &mut t, screen, Vec::new());
+        let body = t.body_rect(layout(screen).underlay);
+        let rows = t.lane_rows(body);
+        let main = t
+            .model
+            .tracks
+            .iter()
+            .position(|track| track.main)
+            .expect("main");
+        let base = clip_pos(&t, screen, main, 0, 8.0);
+        let start = egui::pos2(base.x, rows[main].top() + 10.0);
+        press_at(&ctx, &mut t, screen, start);
+        let lead = 23.0 - 8.0;
+        // The material centre lands exactly on the lane's bottom edge.
+        let on_edge = egui::pos2(start.x, rows[main].bottom() - lead);
+        move_pointer(&ctx, &mut t, screen, on_edge);
+        let centre = on_edge.y + lead;
+        assert!(
+            (centre - rows[main].bottom()).abs() < 0.5,
+            "fixture: the centre is on the edge ({centre} vs {})",
+            rows[main].bottom()
+        );
+        assert_eq!(
+            lane_at_y(&rows, centre),
+            Some(main),
+            "fixture: the lane tolerance still reports main here"
+        );
+        let drag = t.move_drag.as_ref().expect("move drag");
+        assert!(drag.line_down, "the edge opens the line");
+        let new_track = drag.new_track.expect("the edge creates the lane");
+        assert_eq!(new_track.view_slot, main, "above main");
+        release_at(&ctx, &mut t, screen, on_edge);
+        assert_eq!(t.model.tracks.len(), 3, "one lane was created");
+    }
+
+    /// The top region's upper boundary follows the displayed lanes, including read-only
+    /// presentation lanes, while a new subtitle lane still resolves to a core insertion index that
+    /// is never before those presentation lanes.
+    #[test]
+    fn the_top_region_boundary_includes_presentation_lanes() {
+        // A project with only presentation effect/sticker lanes above main: they lead the stack,
+        // so the top region is displayed before the first core lane.
+        let mut model = model::TimelineModel::empty();
+        model.duration = 6.0;
+        let mut effect = model::Track::new("Effects");
+        effect.add_clip(model::Clip::new(model::TrackKind::Effect, "glow", 0.0, 2.0));
+        let mut sticker = model::Track::new("Stickers");
+        sticker.add_clip(model::Clip::new(
+            model::TrackKind::Sticker,
+            "star",
+            0.0,
+            2.0,
+        ));
+        let mut main = model::Track::new("V1");
+        main.main = true;
+        main.add_clip(model::Clip::new(model::TrackKind::Video, "v.mp4", 0.0, 2.0));
+        model.tracks.push(effect);
+        model.tracks.push(sticker);
+        model.tracks.push(main);
+        let t = Timeline::from_model(model);
+        let tracks = &t.model.tracks;
+        assert!(
+            tracks[0].kind() == Some(model::TrackKind::Effect)
+                && tracks[1].kind() == Some(model::TrackKind::Sticker),
+            "fixture: presentation lanes lead the stack"
+        );
+        let main_index = tracks.iter().position(|track| track.main).expect("main");
+        let first_core = tracks.iter().position(is_core_lane).expect("a core lane");
+        let bounds = zone_bounds(tracks, Zone::Top);
+        // The display block includes the leading presentation lanes, but the insertion boundary
+        // is the first core gap: that is where a new subtitle lane actually appears, after them.
+        assert_eq!(bounds.top_gap, first_core);
+        assert_eq!(
+            bounds.bottom_gap, main_index,
+            "the top block ends before the middle block"
+        );
+        // A new subtitle lane at the upper boundary must be a core track inserted after the
+        // presentation lanes, never before them.
+        let new_track = insertion_at(tracks, Zone::Top, bounds.top_gap).expect("insertion");
+        assert_eq!(new_track.core_index, 0, "the first core insertion index");
+        assert!(
+            tracks[..bounds.top_gap]
+                .iter()
+                .all(|track| !is_core_lane(track)),
+            "no core lane would be placed above the presentation lanes"
+        );
+        // The lower boundary is a core gap after the presentation lanes, so it is a valid append.
+        let lower = insertion_at(tracks, Zone::Top, bounds.bottom_gap).expect("lower insertion");
+        assert_eq!(lower.view_slot, main_index);
+        assert_eq!(lower.kind, model::TrackKind::Text);
+    }
+
+    /// Presentation lanes are display-only: they are never valid move targets even when the
+    /// material centre hovers over them.
+    #[test]
+    fn presentation_lanes_are_never_drop_targets() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 720.0));
+        let mut t = Timeline::from_model(model::TimelineModel::mock());
+        frame(&ctx, &mut t, screen, Vec::new());
+        let body = t.body_rect(layout(screen).underlay);
+        let rows = t.lane_rows(body);
+        let effect = t
+            .model
+            .tracks
+            .iter()
+            .position(|track| track.kind() == Some(model::TrackKind::Effect))
+            .expect("effect lane");
+        let text = t
+            .model
+            .tracks
+            .iter()
+            .position(|track| track.kind() == Some(model::TrackKind::Text))
+            .expect("text lane");
+        let base = clip_pos(&t, screen, text, 0, 20.0);
+        let start = egui::pos2(base.x, rows[text].top() + 4.0);
+        press_at(&ctx, &mut t, screen, start);
+        // Hover over the effect lane: same region but not an editable target.
+        let to = egui::pos2(start.x, rows[effect].center().y);
+        move_pointer(&ctx, &mut t, screen, to);
+        let drag = t.move_drag.as_ref().expect("move drag");
+        assert!(
+            drag.new_track
+                .is_none_or(|new_track| new_track.view_slot != effect),
+            "no lane is placed on a presentation lane"
+        );
+        assert_ne!(
+            drag.target_track, effect,
+            "presentation lanes are not targets"
+        );
+        release_at(&ctx, &mut t, screen, to);
     }
 
     /// Dragging a text clip down out of the top region creates a subtitle lane at the top

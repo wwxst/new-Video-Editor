@@ -3492,23 +3492,34 @@ impl Timeline {
         }
 
         let rows = self.lane_rows(body);
+        // Selection is the single source of truth: a track block is highlighted only when it owns
+        // at least one selected clip, once for any number of selected clips on that track.
+        let selected_tracks: std::collections::HashSet<usize> = self
+            .selection
+            .items()
+            .iter()
+            .filter_map(|id| self.clip_ref(id))
+            .map(|r| r.track)
+            .collect();
         for (index, lane) in rows.iter().enumerate() {
             if lane.bottom() < body.top() || lane.top() > body.bottom() {
                 continue;
             }
-            // One continuous neutral canvas for ordinary tracks; only the unique main track is
-            // very slightly lighter. The highlight spans the full visible body width regardless
-            // of clip contents and remains even when the main track is empty.
+            // Every track gets its own rounded block across the whole visible timeline area.
+            // It follows lane height and vertical scroll, never horizontal scroll or zoom, and
+            // gaps keep the canvas colour. The main track is highlighted even when empty.
             let clipped = Rect::from_min_max(
-                egui::pos2(body.left(), lane.top().max(body.top())),
+                egui::pos2(content.left(), lane.top().max(body.top())),
                 egui::pos2(body.right(), lane.bottom().min(body.bottom())),
             );
-            let bg = if self.model.tracks.get(index).is_some_and(|track| track.main) {
-                draw::MAIN_LANE_BG
-            } else {
-                draw::lane_bg(index)
+            let is_main = self.model.tracks.get(index).is_some_and(|track| track.main);
+            let bg = match (is_main, selected_tracks.contains(&index)) {
+                (true, true) => draw::MAIN_LANE_BG_SELECTED,
+                (true, false) => draw::MAIN_LANE_BG,
+                (false, true) => draw::LANE_BG_SELECTED,
+                (false, false) => draw::lane_bg(index),
             };
-            painter.rect_filled(clipped, CornerRadius::ZERO, bg);
+            painter.rect_filled(clipped, CornerRadius::same(draw::LANE_BG_RADIUS), bg);
             self.lane_content(ui, body, content, *lane, index, origin, view_start);
         }
 
@@ -6502,26 +6513,154 @@ mod tests {
         release_at(&ctx, &mut t, screen, to);
     }
 
-    /// The timeline is one neutral surface: all ordinary lanes share the canvas colour, only the
-    /// unique main track is slightly lighter, and the fixed columns stay close to the canvas.
+    /// The timeline uses one neutral canvas colour, while every track has its own unselected block.
+    /// Ordinary blocks never alternate; the main block is slightly lighter; selection has its own
+    /// brighter colours.
     #[test]
-    fn timeline_uses_one_neutral_background_except_main_track() {
+    fn timeline_uses_track_background_blocks_without_stripes() {
         assert_eq!(draw::CANVAS_BG, Color32::from_rgb(0x26, 0x26, 0x26));
+        assert_eq!(draw::LANE_BG, Color32::from_rgb(0x29, 0x29, 0x29));
         assert_eq!(draw::MAIN_LANE_BG, Color32::from_rgb(0x2d, 0x2d, 0x2d));
+        assert_eq!(draw::LANE_BG_SELECTED, Color32::from_rgb(0x30, 0x30, 0x30));
+        assert_eq!(
+            draw::MAIN_LANE_BG_SELECTED,
+            Color32::from_rgb(0x33, 0x33, 0x33)
+        );
         assert_eq!(draw::CONTROLS_BG, Color32::from_rgb(0x24, 0x24, 0x24));
         assert_eq!(draw::RULER_BG, draw::CANVAS_BG);
         assert_eq!(draw::DIVIDER, Color32::from_rgb(0x30, 0x30, 0x30));
+        assert_eq!(draw::LANE_BG_RADIUS, 3);
         for index in 0..12 {
             assert_eq!(
                 draw::lane_bg(index),
-                draw::CANVAS_BG,
+                draw::LANE_BG,
                 "ordinary lane {index} must not introduce a stripe"
             );
         }
     }
 
-    /// The main lane highlight is painted across the whole visible body and survives an empty
-    /// main track; ordinary lanes stay on the neutral canvas colour.
+    /// Resolve the background fill painted for a lane row in a rendered frame.
+    fn rendered_track_block(out: &egui::FullOutput, rows: &[Rect], lane: usize) -> Option<Color32> {
+        out.shapes.iter().find_map(|c| match &c.shape {
+            egui::Shape::Rect(r)
+                if (r.rect.top() - rows[lane].top()).abs() < 0.5
+                    && matches!(
+                        r.fill,
+                        draw::LANE_BG
+                            | draw::MAIN_LANE_BG
+                            | draw::LANE_BG_SELECTED
+                            | draw::MAIN_LANE_BG_SELECTED
+                    ) =>
+            {
+                Some(r.fill)
+            }
+            _ => None,
+        })
+    }
+
+    /// A selected clip highlights exactly its own track block; main and ordinary tracks have
+    /// separate selected colours, and clearing the selection restores both defaults.
+    #[test]
+    fn selection_highlights_the_owning_track_block() {
+        let ctx = egui::Context::default();
+        let screen = cross_track_screen();
+        let mut t = insertion_timeline();
+        frame(&ctx, &mut t, screen, Vec::new());
+        let l = layout(screen);
+        let body = t.body_rect(l.underlay);
+        let rows = t.lane_rows(body);
+        let main = t
+            .model
+            .tracks
+            .iter()
+            .position(|track| track.main)
+            .expect("main");
+
+        // Select the audio clip on the ordinary lane.
+        t.selection.select_only(cid(&t, 1, 0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| t.ui(ui, screen),
+        );
+        out.textures_delta.clear();
+        assert_eq!(
+            rendered_track_block(&out, &rows, 1),
+            Some(draw::LANE_BG_SELECTED)
+        );
+        assert_eq!(
+            rendered_track_block(&out, &rows, main),
+            Some(draw::MAIN_LANE_BG)
+        );
+
+        // Select the main clip: the main block uses its own selected colour.
+        t.selection.select_only(cid(&t, main, 0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| t.ui(ui, screen),
+        );
+        out.textures_delta.clear();
+        assert_eq!(
+            rendered_track_block(&out, &rows, main),
+            Some(draw::MAIN_LANE_BG_SELECTED)
+        );
+        assert_eq!(rendered_track_block(&out, &rows, 1), Some(draw::LANE_BG));
+
+        // Deselect: both rows return to their default blocks.
+        t.selection.clear();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| t.ui(ui, screen),
+        );
+        out.textures_delta.clear();
+        assert_eq!(
+            rendered_track_block(&out, &rows, main),
+            Some(draw::MAIN_LANE_BG)
+        );
+        assert_eq!(rendered_track_block(&out, &rows, 1), Some(draw::LANE_BG));
+    }
+
+    /// Cross-track multi-selection highlights every owning track block once, and empty lanes
+    /// keep their plain block.
+    #[test]
+    fn cross_track_selection_highlights_each_owning_block() {
+        let ctx = egui::Context::default();
+        let screen = cross_track_screen();
+        let mut t = cross_track_move_timeline();
+        frame(&ctx, &mut t, screen, Vec::new());
+        let l = layout(screen);
+        let body = t.body_rect(l.underlay);
+        let rows = t.lane_rows(body);
+        t.selection
+            .replace(vec![cid(&t, 0, 0), cid(&t, 1, 0)], Some(cid(&t, 0, 0)));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| t.ui(ui, screen),
+        );
+        out.textures_delta.clear();
+        assert_eq!(
+            rendered_track_block(&out, &rows, 0),
+            Some(draw::LANE_BG_SELECTED)
+        );
+        assert_eq!(
+            rendered_track_block(&out, &rows, 1),
+            Some(draw::LANE_BG_SELECTED)
+        );
+    }
+
+    /// The main lane block is painted across the whole visible timeline area and survives an
+    /// empty main track; ordinary lanes use their own neutral block.
     #[test]
     fn main_lane_highlight_is_painted_across_the_full_body() {
         let ctx = egui::Context::default();
@@ -6547,12 +6686,13 @@ mod tests {
             |ui| t.ui(ui, screen),
         );
         out.textures_delta.clear();
+        let content = Timeline::content_viewport(&l, body);
         let main_row = rows[main];
         let highlighted = out.shapes.iter().any(|c| {
             matches!(&c.shape, egui::Shape::Rect(r)
                 if r.fill == draw::MAIN_LANE_BG
                     && (r.rect.top() - main_row.top()).abs() < 0.5
-                    && (r.rect.width() - body.width()).abs() < 0.5)
+                    && (r.rect.width() - content.width()).abs() < 0.5)
         });
         assert!(
             highlighted,
@@ -6582,15 +6722,18 @@ mod tests {
         };
         let mut out = ctx.run_ui(input, |ui| t.ui(ui, screen));
         out.textures_delta.clear();
-        let normal_fills = out
+        let lane_fills = out
             .shapes
             .iter()
             .filter(|c| {
                 matches!(&c.shape, egui::Shape::Rect(r)
-                    if r.fill == draw::lane_bg(0) || r.fill == draw::lane_bg(1))
+                    if matches!(r.fill, draw::LANE_BG | draw::LANE_BG_SELECTED))
             })
             .count();
-        assert!(normal_fills >= 1, "lane backgrounds keep their normal fill");
+        assert!(
+            lane_fills >= 1,
+            "track blocks keep their unhighlighted fill"
+        );
         release_at(&ctx, &mut t, screen, to);
         assert!(t.move_drag.is_none());
     }

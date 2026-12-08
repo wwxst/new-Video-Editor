@@ -9,11 +9,17 @@ use egui::{
     StrokeKind, Ui,
 };
 
-/// Unified neutral timeline surface. Ordinary lanes, gaps, blank operation bands, ruler and
-/// cover all share this colour, so the timeline reads as one continuous canvas.
+/// Unified neutral timeline surface. Gaps, blank operation bands, ruler and cover use this colour.
 pub const CANVAS_BG: Color32 = Color32::from_rgb(0x26, 0x26, 0x26);
-/// The unique main video track is the only lane with a slightly lighter background.
+/// Independent background block used by every ordinary track (including empty ones).
+pub const LANE_BG: Color32 = Color32::from_rgb(0x29, 0x29, 0x29);
+/// The unique main video track uses a slightly lighter background block.
 pub const MAIN_LANE_BG: Color32 = Color32::from_rgb(0x2d, 0x2d, 0x2d);
+/// A track holding a selected clip keeps this brighter block across its whole row.
+pub const LANE_BG_SELECTED: Color32 = Color32::from_rgb(0x30, 0x30, 0x30);
+pub const MAIN_LANE_BG_SELECTED: Color32 = Color32::from_rgb(0x33, 0x33, 0x33);
+/// Corner radius of every track background block.
+pub const LANE_BG_RADIUS: u8 = 3;
 /// Left track-control column, deliberately close to the canvas colour.
 pub const CONTROLS_BG: Color32 = Color32::from_rgb(0x24, 0x24, 0x24);
 pub const RULER_BG: Color32 = CANVAS_BG;
@@ -46,10 +52,10 @@ pub const WAVE_BLUE: Color32 = Color32::from_rgb(0x2b, 0xb3, 0xff);
 /// Cyan-green used by the audio embedded inside a video clip.
 pub const WAVE_EMBEDDED: Color32 = Color32::from_rgb(0x3d, 0xd6, 0xb4);
 
-/// Ordinary lane background. All tracks share the canvas colour; the main track is highlighted
-/// separately by the caller. `index` is kept for call-site clarity and future independent state.
+/// Unselected ordinary lane background. Every track has an independent block; only the main track
+/// and selected tracks are chosen separately by the caller.
 pub fn lane_bg(_index: usize) -> Color32 {
-    CANVAS_BG
+    LANE_BG
 }
 
 /// Neutral white-grey horizontal line marking the gap a dragged clip will be inserted into.

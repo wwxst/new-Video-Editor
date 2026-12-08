@@ -523,10 +523,42 @@ fn cover_button_rect(
     if row.bottom() < cover.top() || row.top() > cover.bottom() {
         return None;
     }
-    let size = Vec2::new((l.cover.width() - 12.0).max(20.0), 22.0);
+    // A 36 x 40 entry leaves exactly 6 pt on each side of the 48 pt strip; on a narrower strip
+    // (tiny window) it shrinks to keep the same margins.
+    let width = (l.cover.width() - 12.0).clamp(16.0, 36.0);
+    let size = Vec2::new(width, 40.0);
     let rect = Rect::from_center_size(egui::pos2(l.cover.center().x, row.center().y), size)
-        .intersect(cover.shrink2(egui::vec2(4.0, 0.0)));
+        .intersect(cover);
     (rect.height() >= 8.0).then_some(rect)
+}
+
+/// The cover entry's icon: a 16 x 12 picture frame with a horizon and a sun, drawn as strokes so
+/// it stays crisp at small sizes. `left`/`top` is its top-left corner.
+fn draw_cover_icon(painter: &Painter, left: f32, top: f32, color: Color32) {
+    let frame = Rect::from_min_size(egui::pos2(left, top), Vec2::new(16.0, 12.0));
+    painter.rect_stroke(
+        frame,
+        CornerRadius::same(2),
+        Stroke::new(1.2, color),
+        egui::StrokeKind::Inside,
+    );
+    // Sun.
+    painter.circle_stroke(
+        egui::pos2(frame.left() + 4.5, frame.top() + 4.0),
+        1.6,
+        Stroke::new(1.0, color),
+    );
+    // Horizon: a small peak line across the lower half.
+    painter.add(egui::Shape::line(
+        vec![
+            egui::pos2(frame.left() + 2.5, frame.bottom() - 2.5),
+            egui::pos2(frame.left() + 7.0, frame.top() + 6.5),
+            egui::pos2(frame.left() + 10.0, frame.bottom() - 4.5),
+            egui::pos2(frame.left() + 12.0, frame.top() + 7.0),
+            egui::pos2(frame.right() - 2.5, frame.bottom() - 2.5),
+        ],
+        Stroke::new(1.0, color),
+    ));
 }
 
 /// What the **track** feedback layer shows. It is derived from the drag state alone and is mutually
@@ -1169,8 +1201,10 @@ impl Timeline {
         // The floating drag preview sits above every lane, so it is never clipped to one lane.
         self.draw_drag_overlay(ui, &l, body);
         self.move_conflict_hint(ui, &l, body);
-        self.control_panel(ui, &l, body, &rows);
+        // The cover paints its own plain surface first; the control panel then lays its existing
+        // low-contrast right-hand edge over it, and the cover draws no right-hand edge at all.
         self.cover_panel(ui, &l, &rows);
+        self.control_panel(ui, &l, body, &rows);
         // A lock/visibility toggle happens in the foreground layer. Drop any newly invalid
         // selection immediately; the canvas redraws the white border next frame.
         self.prune_selection();
@@ -3783,44 +3817,18 @@ impl Timeline {
             return;
         }
         let painter = ui.painter().with_clip_rect(l.cover);
-        // The cover continues both surfaces it spans: the ruler background above the body and the
-        // canvas background below it, so no new panel edge appears.
+        // The cover is plain timeline surface: the ruler strip above the body and the canvas
+        // background below it, with no lane bands, tint, border or shadow of its own.
         let cover_ruler =
             Rect::from_min_max(l.cover.min, egui::pos2(l.cover.right(), l.canvas.top()));
         let cover_body =
             Rect::from_min_max(egui::pos2(l.cover.left(), l.canvas.top()), l.cover.max);
         painter.rect_filled(cover_ruler, CornerRadius::ZERO, draw::RULER_BG);
         painter.rect_filled(cover_body, CornerRadius::ZERO, CANVAS_BG);
-        // Continue the lane band colours into the fixed strip, so it reads as the same surface as
-        // the canvas rather than a separate panel. Vertical scroll moves them through `rows`.
-        for (index, row) in rows.iter().enumerate() {
-            let clipped = Rect::from_min_max(
-                egui::pos2(l.cover.left(), row.top().max(cover_body.top())),
-                egui::pos2(l.cover.right(), row.bottom().min(cover_body.bottom())),
-            );
-            if clipped.height() > 0.0 {
-                painter.rect_filled(clipped, CornerRadius::ZERO, draw::lane_bg(index));
-            }
-        }
-        // A single faint left hairline continues the control-column edge; no right-hand line.
-        painter.line_segment(
-            [
-                egui::pos2(l.cover.left() + 0.5, l.cover.top()),
-                egui::pos2(l.cover.left() + 0.5, l.cover.bottom()),
-            ],
-            Stroke::new(1.0, Color32::from_rgb(0x1a, 0x1c, 0x21)),
-        );
+        // Only the main track's row carries the entry; every other row stays empty.
         let Some(main_index) = self.model.tracks.iter().position(|track| track.main) else {
             return;
         };
-        let Some(row) = rows.get(main_index) else {
-            return;
-        };
-        if row.bottom() < l.cover.top() || row.top() > l.cover.bottom() {
-            return;
-        }
-        // The button is centred on the main lane and clipped to the cover strip, so it follows
-        // vertical scroll exactly like the track controls do.
         let Some(rect) = cover_button_rect(&self.model.tracks, l, rows, main_index) else {
             return;
         };
@@ -3828,25 +3836,28 @@ impl Timeline {
         let response = ui.interact(rect, id, Sense::click());
         let hovered = response.hovered();
         let fill = if response.is_pointer_button_down_on() {
-            Color32::from_rgb(0x33, 0x37, 0x3f)
+            Color32::from_rgb(0x2b, 0x2f, 0x36)
         } else if hovered {
-            Color32::from_rgb(0x2c, 0x30, 0x37)
+            Color32::from_rgb(0x26, 0x2a, 0x30)
         } else {
-            Color32::from_rgb(0x23, 0x26, 0x2c)
+            Color32::from_rgb(0x1e, 0x21, 0x26)
         };
+        let ink = if hovered { draw::TEXT } else { DIM };
         painter.rect(
             rect,
-            CornerRadius::same(4),
+            CornerRadius::same(5),
             fill,
-            Stroke::new(1.0, Color32::from_rgb(0x3a, 0x3e, 0x46)),
+            Stroke::new(1.0, Color32::from_rgb(0x32, 0x36, 0x3d)),
             egui::StrokeKind::Inside,
         );
+        // Icon on top, label below: a small picture frame reads as "cover" at a glance.
+        draw_cover_icon(&painter, rect.center().x - 8.0, rect.center().y - 8.5, ink);
         painter.text(
-            rect.center(),
+            egui::pos2(rect.center().x, rect.center().y + 11.0),
             Align2::CENTER_CENTER,
             "封面",
             FontId::proportional(10.5),
-            if hovered { draw::TEXT } else { DIM },
+            ink,
         );
         if response.clicked() {
             // Placeholder entry: the cover editing flow is not built yet, so the click only
@@ -4741,6 +4752,12 @@ mod tests {
         assert!(l.cover.contains(main_rect.center()));
         // The button is centred on the main lane.
         assert!((main_rect.center().y - rows[main].center().y).abs() < 0.5);
+        // It is 36 x 40 and leaves 6 pt on each side of the 48 pt strip.
+        assert!((main_rect.width() - 36.0).abs() < 0.01);
+        assert!((main_rect.height() - 40.0).abs() < 0.01);
+        assert!((main_rect.left() - (l.cover.left() + 6.0)).abs() < 0.01);
+        assert!((main_rect.right() - (l.cover.right() - 6.0)).abs() < 0.01);
+        assert!((main_rect.center().x - l.cover.center().x).abs() < 0.01);
 
         // Other lanes: no button. Only the main lane gets an entry.
         for index in 0..t.model.tracks.len() {

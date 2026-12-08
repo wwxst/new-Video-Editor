@@ -4682,6 +4682,57 @@ mod tests {
         );
     }
 
+    /// The cover entry is actually painted: a filled rounded button, its icon strokes and the
+    /// "封面" label all appear inside the cover strip. This catches a layout that computes the rect
+    /// but never draws it.
+    #[test]
+    fn the_cover_entry_is_painted_inside_the_cover_strip() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 720.0));
+        let mut t = Timeline::from_model(model::TimelineModel::mock());
+        frame(&ctx, &mut t, screen, Vec::new());
+        let l = layout(screen);
+        let body = t.body_rect(l.underlay);
+        let main = t
+            .model
+            .tracks
+            .iter()
+            .position(|track| track.main)
+            .expect("main");
+        // Ensure the main lane is visible: scroll to the bottom.
+        let viewport = Timeline::content_viewport(&l, body);
+        t.scroll.y = t.max_scroll(viewport).y;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| t.ui(ui, screen),
+        );
+        out.textures_delta.clear();
+        let rows = t.lane_rows(body);
+        let button = cover_button_rect(&t.model.tracks, &l, &rows, main).expect("button rect");
+        // A filled rounded rect at the button position (hover/active-free base fill).
+        let filled = out.shapes.iter().any(|c| {
+            matches!(&c.shape, egui::Shape::Rect(r)
+                if (r.rect.center() - button.center()).length() < 1.0
+                    && r.fill == Color32::from_rgb(0x1e, 0x21, 0x26))
+        });
+        assert!(filled, "the cover button's fill is painted");
+        // The label inside the strip.
+        let labelled = out.shapes.iter().any(|c| match &c.shape {
+            egui::Shape::Text(text) => text.galley.job.text.contains("封面"),
+            _ => false,
+        });
+        assert!(labelled, "the cover label is painted");
+        // The icon strokes sit inside the button.
+        let icon = out.shapes.iter().any(|c| match &c.shape {
+            egui::Shape::Path(p) => p.points.iter().any(|pt| button.contains(*pt)),
+            _ => false,
+        });
+        assert!(icon, "the cover icon is painted inside the button");
+    }
+
     /// The cover column is one fixed part of the layout: it sits between the controls and the
     /// canvas, keeps its width under zoom, does not move under horizontal scroll, and the time
     /// axis starts at its right edge.

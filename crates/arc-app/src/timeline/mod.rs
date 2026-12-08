@@ -31,7 +31,13 @@ pub const CONTROL_W: f32 = 112.0;
 /// Fixed width of the cover column between the control column and the time canvas, in points.
 /// It is a layout region, not canvas padding: it never scrolls, never zooms, and the time axis
 /// starts at its right edge.
-pub const COVER_W: f32 = 48.0;
+pub const COVER_W: f32 = 56.0;
+/// Cover entry geometry. The 44 pt entry leaves exactly 6 pt on each side of the 56 pt strip.
+const COVER_BUTTON_W: f32 = 44.0;
+const COVER_BUTTON_H: f32 = 52.0;
+const COVER_ICON: f32 = 20.0;
+const COVER_ICON_GAP: f32 = 4.0;
+const COVER_LABEL_PT: f32 = 12.0;
 /// Toolbar height, in points.
 pub const TOOLBAR_H: f32 = 34.0;
 /// Ruler height, in points.
@@ -523,41 +529,41 @@ fn cover_button_rect(
     if row.bottom() < cover.top() || row.top() > cover.bottom() {
         return None;
     }
-    // A 36 x 40 entry leaves exactly 6 pt on each side of the 48 pt strip; on a narrower strip
+    // A 44 x 52 entry leaves exactly 6 pt on each side of the 56 pt strip; on a narrower strip
     // (tiny window) it shrinks to keep the same margins.
-    let width = (l.cover.width() - 12.0).clamp(16.0, 36.0);
-    let size = Vec2::new(width, 40.0);
+    let width = (l.cover.width() - 12.0).clamp(16.0, COVER_BUTTON_W);
+    let size = Vec2::new(width, COVER_BUTTON_H);
     let rect = Rect::from_center_size(egui::pos2(l.cover.center().x, row.center().y), size)
         .intersect(cover);
     (rect.height() >= 8.0).then_some(rect)
 }
 
-/// The cover entry's icon: a 16 x 12 picture frame with a horizon and a sun, drawn as strokes so
+/// The cover entry's icon: a 20 x 20 picture frame with a horizon and a sun, drawn as strokes so
 /// it stays crisp at small sizes. `left`/`top` is its top-left corner.
 fn draw_cover_icon(painter: &Painter, left: f32, top: f32, color: Color32) {
-    let frame = Rect::from_min_size(egui::pos2(left, top), Vec2::new(16.0, 12.0));
+    let frame = Rect::from_min_size(egui::pos2(left, top), Vec2::new(COVER_ICON, COVER_ICON));
     painter.rect_stroke(
         frame,
-        CornerRadius::same(2),
-        Stroke::new(1.2, color),
+        CornerRadius::same(3),
+        Stroke::new(1.4, color),
         egui::StrokeKind::Inside,
     );
     // Sun.
     painter.circle_stroke(
-        egui::pos2(frame.left() + 4.5, frame.top() + 4.0),
-        1.6,
-        Stroke::new(1.0, color),
+        egui::pos2(frame.left() + 5.5, frame.top() + 5.0),
+        2.0,
+        Stroke::new(1.1, color),
     );
     // Horizon: a small peak line across the lower half.
     painter.add(egui::Shape::line(
         vec![
-            egui::pos2(frame.left() + 2.5, frame.bottom() - 2.5),
-            egui::pos2(frame.left() + 7.0, frame.top() + 6.5),
-            egui::pos2(frame.left() + 10.0, frame.bottom() - 4.5),
-            egui::pos2(frame.left() + 12.0, frame.top() + 7.0),
-            egui::pos2(frame.right() - 2.5, frame.bottom() - 2.5),
+            egui::pos2(frame.left() + 3.0, frame.bottom() - 3.0),
+            egui::pos2(frame.left() + 8.5, frame.top() + 8.5),
+            egui::pos2(frame.left() + 12.5, frame.bottom() - 5.5),
+            egui::pos2(frame.left() + 15.0, frame.top() + 9.0),
+            egui::pos2(frame.right() - 3.0, frame.bottom() - 3.0),
         ],
-        Stroke::new(1.0, color),
+        Stroke::new(1.1, color),
     ));
 }
 
@@ -3845,18 +3851,24 @@ impl Timeline {
         let ink = if hovered { draw::TEXT } else { DIM };
         painter.rect(
             rect,
-            CornerRadius::same(5),
+            CornerRadius::same(6),
             fill,
             Stroke::new(1.0, Color32::from_rgb(0x32, 0x36, 0x3d)),
             egui::StrokeKind::Inside,
         );
-        // Icon on top, label below: a small picture frame reads as "cover" at a glance.
-        draw_cover_icon(&painter, rect.center().x - 8.0, rect.center().y - 8.5, ink);
+        // Icon on top, label below, 4 pt gap: the pair is centred as one block in the button.
+        let label_h = COVER_LABEL_PT + 4.0;
+        let block_h = COVER_ICON + COVER_ICON_GAP + label_h;
+        let block_top = rect.center().y - block_h * 0.5;
+        draw_cover_icon(&painter, rect.center().x - COVER_ICON * 0.5, block_top, ink);
         painter.text(
-            egui::pos2(rect.center().x, rect.center().y + 11.0),
+            egui::pos2(
+                rect.center().x,
+                block_top + COVER_ICON + COVER_ICON_GAP + label_h * 0.5,
+            ),
             Align2::CENTER_CENTER,
             "封面",
-            FontId::proportional(10.5),
+            FontId::proportional(COVER_LABEL_PT),
             ink,
         );
         if response.clicked() {
@@ -4803,9 +4815,9 @@ mod tests {
         assert!(l.cover.contains(main_rect.center()));
         // The button is centred on the main lane.
         assert!((main_rect.center().y - rows[main].center().y).abs() < 0.5);
-        // It is 36 x 40 and leaves 6 pt on each side of the 48 pt strip.
-        assert!((main_rect.width() - 36.0).abs() < 0.01);
-        assert!((main_rect.height() - 40.0).abs() < 0.01);
+        // It is 44 x 52 and leaves 6 pt on each side of the 56 pt strip.
+        assert!((main_rect.width() - 44.0).abs() < 0.01);
+        assert!((main_rect.height() - 52.0).abs() < 0.01);
         assert!((main_rect.left() - (l.cover.left() + 6.0)).abs() < 0.01);
         assert!((main_rect.right() - (l.cover.right() - 6.0)).abs() < 0.01);
         assert!((main_rect.center().x - l.cover.center().x).abs() < 0.01);

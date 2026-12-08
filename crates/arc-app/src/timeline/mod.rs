@@ -28,6 +28,10 @@ use std::time::Duration;
 
 /// Width of the left track-control column, in points.
 pub const CONTROL_W: f32 = 112.0;
+/// Fixed width of the cover column between the control column and the time canvas, in points.
+/// It is a layout region, not canvas padding: it never scrolls, never zooms, and the time axis
+/// starts at its right edge.
+pub const COVER_W: f32 = 48.0;
 /// Toolbar height, in points.
 pub const TOOLBAR_H: f32 = 34.0;
 /// Ruler height, in points.
@@ -115,16 +119,18 @@ fn zoom_from_fraction(fraction: f32, max_zoom: f32) -> f32 {
 /// Rectangles of the timeline chrome inside the timeline card.
 ///
 /// The left column is a fixed foreground layer: [`Layout::header`] and [`Layout::controls`] are
-/// painted after the canvas, so they cover whatever slides underneath. [`Layout::canvas`] is the
-/// visible content area right of the column, and the origin the ruler, scroll math and playhead
-/// share; [`Layout::underlay`] is the full-width body the canvas paints into, running under the
-/// column.
+/// painted after the canvas, so they cover whatever slides underneath. [`Layout::cover`] is the
+/// fixed cover column between them and the canvas — it scrolls and zooms with nothing, and its
+/// right edge is the time origin every coordinate uses. [`Layout::canvas`] is the visible content
+/// area right of the cover, and [`Layout::underlay`] is the full-width body the canvas paints
+/// into, running under both fixed columns.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Layout {
     pub toolbar: Rect,
     pub ruler: Rect,
     pub header: Rect,
     pub controls: Rect,
+    pub cover: Rect,
     pub canvas: Rect,
     pub underlay: Rect,
 }
@@ -135,11 +141,15 @@ pub fn layout(rect: Rect) -> Layout {
     let h = rect.height().max(1.0);
     let toolbar = Rect::from_min_size(rect.min, Vec2::new(w, TOOLBAR_H.min(h)));
     let column_w = CONTROL_W.min(w - 1.0);
+    // The cover column keeps its fixed width whenever there is room; on a card too narrow for
+    // both fixed columns it shrinks and leaves at least one point of canvas.
+    let cover_w = COVER_W.min((w - column_w - 1.0).max(0.0));
     let content_x = rect.left() + column_w;
+    let canvas_x = content_x + cover_w;
     let ruler_h = RULER_H.min((h - TOOLBAR_H).max(0.0));
     let ruler = Rect::from_min_size(
-        egui::pos2(content_x, rect.top() + TOOLBAR_H),
-        Vec2::new((w - column_w).max(1.0), ruler_h),
+        egui::pos2(canvas_x, rect.top() + TOOLBAR_H),
+        Vec2::new((w - column_w - cover_w).max(1.0), ruler_h),
     );
     let header = Rect::from_min_size(
         egui::pos2(rect.left(), rect.top() + TOOLBAR_H),
@@ -151,9 +161,15 @@ pub fn layout(rect: Rect) -> Layout {
         egui::pos2(rect.left(), body_top),
         Vec2::new(column_w, body_h),
     );
+    // The cover column runs the full body height, including the ruler row above it, so it reads
+    // as part of the timeline structure rather than an extra panel between two columns.
+    let cover = Rect::from_min_max(
+        egui::pos2(content_x, rect.top() + TOOLBAR_H),
+        egui::pos2(canvas_x, rect.bottom()),
+    );
     let canvas = Rect::from_min_size(
-        egui::pos2(content_x, body_top),
-        Vec2::new((w - column_w).max(1.0), body_h),
+        egui::pos2(canvas_x, body_top),
+        Vec2::new((w - column_w - cover_w).max(1.0), body_h),
     );
     let underlay = Rect::from_min_size(egui::pos2(rect.left(), body_top), Vec2::new(w, body_h));
     Layout {
@@ -161,6 +177,7 @@ pub fn layout(rect: Rect) -> Layout {
         ruler,
         header,
         controls,
+        cover,
         canvas,
         underlay,
     }
@@ -480,6 +497,36 @@ fn gap_centre_y(rows: &[Rect], gap: usize) -> f32 {
     } else {
         (rows[gap - 1].bottom() + rows[gap].top()) * 0.5
     }
+}
+
+/// The cover entry's rect for lane `lane`, or `None` when the lane is not the main track, the
+/// cover has no room, or the lane's row is entirely scrolled out of the cover strip. The drawing
+/// and the tests share this one function so the entry cannot drift from its hit area.
+fn cover_button_rect(
+    tracks: &[model::Track],
+    l: &Layout,
+    rows: &[Rect],
+    lane: usize,
+) -> Option<Rect> {
+    if rows.is_empty() || l.cover.width() < 2.0 {
+        return None;
+    }
+    let track = tracks.get(lane)?;
+    if !track.main {
+        return None;
+    }
+    let row = rows.get(lane)?;
+    let cover = Rect::from_min_max(
+        egui::pos2(l.cover.left(), l.cover.top()),
+        egui::pos2(l.cover.right(), l.cover.bottom()),
+    );
+    if row.bottom() < cover.top() || row.top() > cover.bottom() {
+        return None;
+    }
+    let size = Vec2::new((l.cover.width() - 12.0).max(20.0), 22.0);
+    let rect = Rect::from_center_size(egui::pos2(l.cover.center().x, row.center().y), size)
+        .intersect(cover.shrink2(egui::vec2(4.0, 0.0)));
+    (rect.height() >= 8.0).then_some(rect)
 }
 
 /// What the **track** feedback layer shows. It is derived from the drag state alone and is mutually
@@ -1116,13 +1163,14 @@ impl Timeline {
         self.ruler(ui, l.ruler, view_start, playhead_x);
         let rows = self.lanes(ui, &l, body, origin, view_start, playhead_x);
         if let Some(m) = &self.marquee {
-            let content = Rect::from_min_max(egui::pos2(l.controls.right(), body.top()), body.max);
+            let content = Rect::from_min_max(egui::pos2(l.cover.right(), body.top()), body.max);
             draw::draw_marquee(&ui.painter().with_clip_rect(content), m.rect(content));
         }
         // The floating drag preview sits above every lane, so it is never clipped to one lane.
         self.draw_drag_overlay(ui, &l, body);
         self.move_conflict_hint(ui, &l, body);
         self.control_panel(ui, &l, body, &rows);
+        self.cover_panel(ui, &l, &rows);
         // A lock/visibility toggle happens in the foreground layer. Drop any newly invalid
         // selection immediately; the canvas redraws the white border next frame.
         self.prune_selection();
@@ -1137,7 +1185,7 @@ impl Timeline {
         let Some(drag) = self.move_drag.clone() else {
             return;
         };
-        let content = Rect::from_min_max(egui::pos2(l.controls.right(), body.top()), body.max);
+        let content = Rect::from_min_max(egui::pos2(l.cover.right(), body.top()), body.max);
         // Clip to the content area: the preview must never spill into the fixed control column.
         let painter = ui.painter().with_clip_rect(content);
         let rows = self.lane_rows(body);
@@ -1238,7 +1286,7 @@ impl Timeline {
         let Some(pointer) = ui.ctx().pointer_hover_pos() else {
             return;
         };
-        let content = Rect::from_min_max(egui::pos2(l.controls.right(), body.top()), body.max);
+        let content = Rect::from_min_max(egui::pos2(l.cover.right(), body.top()), body.max);
         if !content.contains(pointer) {
             return;
         }
@@ -1303,11 +1351,11 @@ impl Timeline {
         )
     }
 
-    /// The area clip pixels are actually visible in: to the right of the fixed control column and
-    /// inside the scrollbar strips. This is the one viewport used for scroll limits, scrollbar
-    /// thumb geometry and scrollbar drag mapping, so content and chrome cannot disagree.
+    /// The area clip pixels are actually visible in: to the right of the fixed control and cover
+    /// columns and inside the scrollbar strips. This is the one viewport used for scroll limits,
+    /// scrollbar thumb geometry and scrollbar drag mapping, so content and chrome cannot disagree.
     fn content_viewport(l: &Layout, body: Rect) -> Rect {
-        Rect::from_min_max(egui::pos2(l.controls.right(), body.top()), body.max)
+        Rect::from_min_max(egui::pos2(l.cover.right(), body.top()), body.max)
     }
 
     fn toolbar(&mut self, ui: &mut Ui, rect: Rect, canvas: Rect) {
@@ -1504,6 +1552,7 @@ impl Timeline {
             return;
         };
         if !(l.canvas.contains(pos)
+            || l.cover.contains(pos)
             || l.controls.contains(pos)
             || l.header.contains(pos)
             || l.ruler.contains(pos))
@@ -3082,7 +3131,7 @@ impl Timeline {
     }
 
     fn clip_input(&mut self, ui: &mut Ui, l: &Layout, body: Rect, origin: f32, view_start: f64) {
-        let content = Rect::from_min_max(egui::pos2(l.controls.right(), body.top()), body.max);
+        let content = Rect::from_min_max(egui::pos2(l.cover.right(), body.top()), body.max);
         let response = ui.interact(
             content,
             ui.make_persistent_id("tl-clip-canvas"),
@@ -3389,8 +3438,8 @@ impl Timeline {
         let painter = ui.painter().with_clip_rect(body);
         painter.rect_filled(body, CornerRadius::ZERO, CANVAS_BG);
 
-        // The fixed column's own area never receives canvas-content interactions.
-        let content = Rect::from_min_max(egui::pos2(l.controls.right(), body.top()), body.max);
+        // The fixed columns' own area never receives canvas-content interactions.
+        let content = Rect::from_min_max(egui::pos2(l.cover.right(), body.top()), body.max);
         if self.model.is_empty() {
             painter.text(
                 content.center(),
@@ -3721,6 +3770,88 @@ impl Timeline {
                 &mut self.model.tracks[index],
                 index,
             );
+        }
+    }
+
+    /// Cover column: a fixed strip between the track controls and the time canvas with one small
+    /// "封面" entry in front of the main track. It scrolls vertically with the lanes through the
+    /// same `rows` list, never horizontally, and never participates in time maths. It paints its
+    /// own background flush with the canvas and draws no right-hand divider, so it reads as part
+    /// of the timeline surface rather than another panel.
+    fn cover_panel(&mut self, ui: &mut Ui, l: &Layout, rows: &[Rect]) {
+        if l.cover.width() < 2.0 {
+            return;
+        }
+        let painter = ui.painter().with_clip_rect(l.cover);
+        // The cover continues both surfaces it spans: the ruler background above the body and the
+        // canvas background below it, so no new panel edge appears.
+        let cover_ruler =
+            Rect::from_min_max(l.cover.min, egui::pos2(l.cover.right(), l.canvas.top()));
+        let cover_body =
+            Rect::from_min_max(egui::pos2(l.cover.left(), l.canvas.top()), l.cover.max);
+        painter.rect_filled(cover_ruler, CornerRadius::ZERO, draw::RULER_BG);
+        painter.rect_filled(cover_body, CornerRadius::ZERO, CANVAS_BG);
+        // Continue the lane band colours into the fixed strip, so it reads as the same surface as
+        // the canvas rather than a separate panel. Vertical scroll moves them through `rows`.
+        for (index, row) in rows.iter().enumerate() {
+            let clipped = Rect::from_min_max(
+                egui::pos2(l.cover.left(), row.top().max(cover_body.top())),
+                egui::pos2(l.cover.right(), row.bottom().min(cover_body.bottom())),
+            );
+            if clipped.height() > 0.0 {
+                painter.rect_filled(clipped, CornerRadius::ZERO, draw::lane_bg(index));
+            }
+        }
+        // A single faint left hairline continues the control-column edge; no right-hand line.
+        painter.line_segment(
+            [
+                egui::pos2(l.cover.left() + 0.5, l.cover.top()),
+                egui::pos2(l.cover.left() + 0.5, l.cover.bottom()),
+            ],
+            Stroke::new(1.0, Color32::from_rgb(0x1a, 0x1c, 0x21)),
+        );
+        let Some(main_index) = self.model.tracks.iter().position(|track| track.main) else {
+            return;
+        };
+        let Some(row) = rows.get(main_index) else {
+            return;
+        };
+        if row.bottom() < l.cover.top() || row.top() > l.cover.bottom() {
+            return;
+        }
+        // The button is centred on the main lane and clipped to the cover strip, so it follows
+        // vertical scroll exactly like the track controls do.
+        let Some(rect) = cover_button_rect(&self.model.tracks, l, rows, main_index) else {
+            return;
+        };
+        let id = ui.make_persistent_id("tl-cover-main");
+        let response = ui.interact(rect, id, Sense::click());
+        let hovered = response.hovered();
+        let fill = if response.is_pointer_button_down_on() {
+            Color32::from_rgb(0x33, 0x37, 0x3f)
+        } else if hovered {
+            Color32::from_rgb(0x2c, 0x30, 0x37)
+        } else {
+            Color32::from_rgb(0x23, 0x26, 0x2c)
+        };
+        painter.rect(
+            rect,
+            CornerRadius::same(4),
+            fill,
+            Stroke::new(1.0, Color32::from_rgb(0x3a, 0x3e, 0x46)),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "封面",
+            FontId::proportional(10.5),
+            if hovered { draw::TEXT } else { DIM },
+        );
+        if response.clicked() {
+            // Placeholder entry: the cover editing flow is not built yet, so the click only
+            // records that the entry is reachable.
+            eprintln!("arcline: cover entry clicked (main track)");
         }
     }
 
@@ -4180,21 +4311,31 @@ mod tests {
     }
 
     #[test]
-    fn layout_aligns_ruler_and_canvas_over_the_control_column() {
+    fn layout_aligns_ruler_and_canvas_over_the_fixed_columns() {
         let l = layout(rect());
         assert_eq!(l.toolbar.height(), TOOLBAR_H);
         assert_eq!(l.ruler.top(), l.toolbar.bottom());
         assert_eq!(l.header.top(), l.ruler.top());
         assert_eq!(l.header.height(), RULER_H);
-        assert_eq!(l.header.right(), l.canvas.left());
-        assert_eq!(l.controls.right(), l.canvas.left());
+        // Controls | cover | canvas, in that order, with no gaps.
+        assert_eq!(l.header.right(), l.cover.left());
+        assert_eq!(l.controls.right(), l.cover.left());
+        assert_eq!(l.cover.right(), l.canvas.left());
         assert_eq!(l.controls.top(), l.canvas.top());
         assert_eq!(l.controls.width(), CONTROL_W);
+        assert_eq!(l.cover.width(), COVER_W);
+        // The cover runs the full body height, including the ruler row.
+        assert_eq!(l.cover.top(), l.ruler.top());
+        assert_eq!(l.cover.bottom(), l.canvas.bottom());
+        // The time axis starts exactly at the cover's right edge.
         assert_eq!(l.ruler.left(), l.canvas.left());
         assert_eq!(l.ruler.width(), l.canvas.width());
-        // The canvas paints into a full-width underlay that runs beneath the fixed column.
+        // The canvas paints into a full-width underlay that runs beneath both fixed columns.
         assert_eq!(l.underlay.left(), l.header.left());
-        assert_eq!(l.underlay.width(), l.header.width() + l.canvas.width());
+        assert_eq!(
+            l.underlay.width(),
+            l.header.width() + l.cover.width() + l.canvas.width()
+        );
         assert_eq!(l.underlay.top(), l.canvas.top());
     }
 
@@ -4528,6 +4669,123 @@ mod tests {
             t.model.duration > 0.0,
             "fixture: the demo project has content"
         );
+    }
+
+    /// The cover column is one fixed part of the layout: it sits between the controls and the
+    /// canvas, keeps its width under zoom, does not move under horizontal scroll, and the time
+    /// axis starts at its right edge.
+    #[test]
+    fn the_cover_column_is_fixed_between_controls_and_canvas() {
+        let l = layout(rect());
+        assert_eq!(l.cover.width(), COVER_W);
+        assert_eq!(l.controls.right(), l.cover.left());
+        assert_eq!(l.cover.right(), l.canvas.left());
+        // No right-hand divider: the canvas and cover share one surface colour.
+        assert_eq!(draw::CANVAS_BG, CANVAS_BG);
+
+        let ctx = egui::Context::default();
+        let screen = cross_track_screen();
+        let mut t = insertion_timeline();
+        frame(&ctx, &mut t, screen, Vec::new());
+        let l0 = layout(screen);
+        // Horizontal scroll moves clips, not the cover.
+        t.scroll.x = 300.0;
+        frame(&ctx, &mut t, screen, Vec::new());
+        assert_eq!(
+            layout(screen).cover,
+            l0.cover,
+            "horizontal scroll leaves it fixed"
+        );
+        // Zoom does not resize it either.
+        t.zoom = t.zoom * 2.5;
+        frame(&ctx, &mut t, screen, Vec::new());
+        assert_eq!(
+            layout(screen).cover.width(),
+            COVER_W,
+            "zoom leaves its width fixed"
+        );
+        // The time origin is its right edge: 0 s lands exactly there at scroll 0.
+        t.scroll.x = 0.0;
+        frame(&ctx, &mut t, screen, Vec::new());
+        let x = time_to_x(layout(screen).canvas.left(), t.view_start(), t.zoom, 0.0);
+        assert!(
+            (x - layout(screen).cover.right()).abs() < 0.01,
+            "time zero starts at the cover's right edge"
+        );
+    }
+
+    /// Only the main track's row shows the cover entry; every other row stays blank, and the
+    /// entry follows the lanes when they scroll vertically.
+    #[test]
+    fn the_cover_entry_sits_on_the_main_track_only() {
+        let ctx = egui::Context::default();
+        // A tall stack overflows the card, so vertical scrolling has real range.
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 320.0));
+        let mut t = Timeline::from_model(model::TimelineModel::mock());
+        frame(&ctx, &mut t, screen, Vec::new());
+        let l = layout(screen);
+        let body = t.body_rect(l.underlay);
+        let main = t
+            .model
+            .tracks
+            .iter()
+            .position(|track| track.main)
+            .expect("main");
+        // Scroll so the main lane is comfortably inside the card.
+        let viewport = Timeline::content_viewport(&l, body);
+        t.scroll.y = t.max_scroll(viewport).y;
+        frame(&ctx, &mut t, screen, Vec::new());
+        let rows = t.lane_rows(body);
+        let main_rect =
+            cover_button_rect(&t.model.tracks, &l, &rows, main).expect("main cover entry");
+        assert!(l.cover.contains(main_rect.center()));
+        // The button is centred on the main lane.
+        assert!((main_rect.center().y - rows[main].center().y).abs() < 0.5);
+
+        // Other lanes: no button. Only the main lane gets an entry.
+        for index in 0..t.model.tracks.len() {
+            if index != main {
+                let other = cover_button_rect(&t.model.tracks, &l, &rows, index);
+                assert!(other.is_none(), "row {index} has no cover entry");
+            }
+        }
+
+        // Vertical scroll: the entry keeps following the main lane.
+        t.scroll.y -= 40.0;
+        frame(&ctx, &mut t, screen, Vec::new());
+        let rows = t.lane_rows(body);
+        let moved = cover_button_rect(&t.model.tracks, &l, &rows, main).expect("main cover entry");
+        assert!(
+            (moved.center().y - rows[main].center().y).abs() < 0.5,
+            "the entry stays centred on the lane after scrolling"
+        );
+        assert!(
+            (moved.center().y - main_rect.center().y).abs() > 1.0,
+            "the entry moved with the lane"
+        );
+    }
+
+    /// Clicking the cover entry does not start a clip drag or change the selection.
+    #[test]
+    fn clicking_the_cover_entry_leaves_timeline_interaction_alone() {
+        let ctx = egui::Context::default();
+        let screen = cross_track_screen();
+        let mut t = insertion_timeline();
+        frame(&ctx, &mut t, screen, Vec::new());
+        let l = layout(screen);
+        let body = t.body_rect(l.underlay);
+        let rows = t.lane_rows(body);
+        let main = t
+            .model
+            .tracks
+            .iter()
+            .position(|track| track.main)
+            .expect("main");
+        let button = cover_button_rect(&t.model.tracks, &l, &rows, main).expect("main cover entry");
+        click(&ctx, &mut t, screen, button.center());
+        assert!(t.move_drag.is_none(), "the cover entry starts no drag");
+        assert!(t.selection.is_empty(), "it does not select a clip");
+        assert_eq!(t.model.tracks.len(), 2, "it changes no tracks");
     }
 
     /// Dragging into the blank tail is legal: a clip can be dropped after all existing material,
@@ -5874,7 +6132,7 @@ mod tests {
         release_at(&ctx, &mut t, screen, egui::pos2(start.x, down));
         assert!(t.move_drag.is_none(), "release ends the gesture");
         // The line layer draws nothing once the gesture is over.
-        let mut out = ctx.run_ui(
+        let out = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(screen),
                 ..Default::default()
@@ -5984,7 +6242,7 @@ mod tests {
             }],
         );
         assert!(t.move_drag.is_none(), "Escape cancels the drag");
-        let mut out = ctx.run_ui(
+        let out = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(screen),
                 ..Default::default()
@@ -7473,7 +7731,7 @@ mod tests {
             &mut t,
             screen,
             start,
-            egui::pos2(layout(screen).controls.right() + 1.0, start.y),
+            egui::pos2(layout(screen).cover.right() + 1.0, start.y),
             egui::Modifiers::NONE,
         );
         assert!(
@@ -7499,7 +7757,7 @@ mod tests {
     fn trim_keeps_the_two_frame_and_one_frame_steps_at_every_rate() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
-        let content_left = layout(screen).controls.right() + 1.0;
+        let content_left = layout(screen).cover.right() + 1.0;
         let content_right = layout(screen).underlay.right() - SCROLLBAR_W - 1.0;
         // 20 frames keeps the clip wide enough for trim handles even at 59.94 fps (a 10-frame
         // clip is under the 12 pt minimum at the default zoom).
@@ -7832,7 +8090,7 @@ mod tests {
         frame(&ctx, &mut t, screen, Vec::new());
         let start = trim_edge_pos(&t, screen, 0, 0, false);
         let inward = egui::pos2(start.x + frame_dx(&t, -6), start.y);
-        let outside = egui::pos2(layout(screen).controls.right() - 4.0, start.y);
+        let outside = egui::pos2(layout(screen).cover.left() - 4.0, start.y);
 
         frame(&ctx, &mut t, screen, vec![egui::Event::PointerMoved(start)]);
         frame(

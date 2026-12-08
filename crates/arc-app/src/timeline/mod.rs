@@ -366,6 +366,8 @@ struct MovePlan {
     positions: Vec<Option<usize>>,
     /// Pushed clips as `(track, clip index, new start)`, for the preview.
     push: Vec<(usize, usize, Time)>,
+    /// Frame offset that actually corresponds to `moves`, after same-track tail snapping.
+    delta_frames: i64,
 }
 
 /// Is this view lane a persisted core track (not a read-only Effect/Sticker presentation lane)?
@@ -2949,13 +2951,19 @@ impl Timeline {
         let Some((delta, guide, plan)) = chosen else {
             return;
         };
-        drag.delta_frames = delta;
+        drag.delta_frames = plan.delta_frames;
         drag.valid = true;
         drag.validation_error = None;
         drag.target_positions = plan.positions;
         drag.push = plan.push;
         drag.plan = plan.moves;
-        self.snap_guide = guide;
+        // When tail snapping changes the effective offset, show the guide at the actual landing
+        // time rather than at the raw pointer-snap candidate.
+        self.snap_guide = if plan.delta_frames == delta {
+            guide
+        } else {
+            Some(self.model.frame_rate.time_of_frame(plan.delta_frames))
+        };
     }
 
     /// Build the exact Engine batch for a move: the dragged clips plus every clip they displace.
@@ -2970,7 +2978,17 @@ impl Timeline {
         target_track: usize,
     ) -> Result<MovePlan, String> {
         let shift = target_track as isize - drag.base_track as isize;
-        let delta = self.model.frame_rate.time_of_frame(delta_frames);
+        // Single-clip, same-track overlap uses tail snapping: the clip snaps just after the
+        // overlapped neighbour instead of swapping or pushing it. Multi-selection and cross-track
+        // moves keep the existing plan.
+        let (delta_frames, delta) = if drag.items.len() == 1 && shift == 0 {
+            self.same_track_tail_delta(drag, delta_frames)?
+        } else {
+            (
+                delta_frames,
+                self.model.frame_rate.time_of_frame(delta_frames),
+            )
+        };
         let moving: std::collections::HashSet<ClipId> =
             drag.items.iter().map(|item| item.id.clone()).collect();
         // Destination track and destination interval of every dragged item.
@@ -3081,7 +3099,84 @@ impl Timeline {
             moves,
             positions,
             push,
+            delta_frames,
         })
+    }
+
+    /// Tail-snap offset for a single clip dragged on its own track.
+    ///
+    /// If the requested start overlaps an existing clip B, C's start becomes B's end (snapped
+    /// back to a project frame). Later clips are never moved. If the snapped C would overlap
+    /// another clip, the drop is invalid and the caller restores the original position.
+    fn same_track_tail_delta(
+        &self,
+        drag: &MoveDrag,
+        requested_frames: i64,
+    ) -> Result<(i64, Time), String> {
+        let Some(item) = drag.items.first() else {
+            return Ok((
+                requested_frames,
+                self.model.frame_rate.time_of_frame(requested_frames),
+            ));
+        };
+        let requested = self.model.frame_rate.time_of_frame(requested_frames);
+        let duration = item
+            .end
+            .checked_sub(item.start)
+            .map_err(|_| "Target time is invalid".to_string())?;
+        let requested_end = requested
+            .checked_add(duration)
+            .map_err(|_| "Target time is invalid".to_string())?;
+        let Some(track) = self.model.tracks.get(item.r.track) else {
+            return Ok((
+                requested_frames,
+                self.model.frame_rate.time_of_frame(requested_frames),
+            ));
+        };
+        // Pick the first clip whose interval overlaps the requested one. There is no directional
+        // preference and no search for another gap: one collision decides one tail snap.
+        let obstacle = track.clips.iter().find(|clip| {
+            if clip.id.as_ref() == Some(&item.id) {
+                return false;
+            }
+            let Ok(end) = clip.start_time.checked_add(clip.duration_time) else {
+                return false;
+            };
+            requested < end && requested_end > clip.start_time
+        });
+        let Some(obstacle) = obstacle else {
+            return Ok((
+                requested_frames,
+                self.model.frame_rate.time_of_frame(requested_frames),
+            ));
+        };
+        let tail = obstacle
+            .start_time
+            .checked_add(obstacle.duration_time)
+            .map_err(|_| "Target time is invalid".to_string())?;
+        // Frame alignment: the Engine works in project frames, so the tail is rounded to the
+        // nearest frame before building the command.
+        let tail_frames = self
+            .frame_of(tail)
+            .ok_or_else(|| "Target time is invalid".to_string())?;
+        let tail_time = self.model.frame_rate.time_of_frame(tail_frames);
+        // If the tail-snapped C collides with any other clip, the drop stays invalid.
+        let tail_end = tail_time
+            .checked_add(duration)
+            .map_err(|_| "Target time is invalid".to_string())?;
+        let conflicts = track.clips.iter().any(|clip| {
+            if clip.id.as_ref() == Some(&item.id) {
+                return false;
+            }
+            let Ok(end) = clip.start_time.checked_add(clip.duration_time) else {
+                return false;
+            };
+            tail_time < end && tail_end > clip.start_time
+        });
+        if conflicts {
+            return Err("目标位置已有素材".into());
+        }
+        Ok((tail_frames, tail_time))
     }
 
     /// Engine dry run for one move offset on one target track, memoized per gesture.
@@ -10241,10 +10336,10 @@ mod tests {
         assert!(!t.session.as_ref().unwrap().borrow().can_undo());
     }
 
-    /// A same-track overlap is resolved by pushing the occupant in the same atomic batch, so one
-    /// undo restores both clips.
+    /// A single-clip same-track overlap snaps the dragged clip after the occupant. The occupant
+    /// keeps its place and one undo restores the dragged clip.
     #[test]
-    fn final_overlap_is_resolved_by_push_atomically() {
+    fn final_overlap_is_resolved_by_tail_snap_atomically() {
         let ctx = egui::Context::default();
         let mut model = model::TimelineModel::empty();
         model.duration = 3.0;
@@ -10275,10 +10370,13 @@ mod tests {
             .iter()
             .find(|clip| clip.name == "b.wav")
             .expect("b");
-        assert!(a.start > 0.0, "the dragged clip moved");
         assert!(
-            b.start >= a.start + a.duration - 1e-6,
-            "the occupant was pushed after the dragged clip"
+            (a.start - b.end()).abs() < 1e-6,
+            "the dragged clip snapped after the occupant"
+        );
+        assert!(
+            (b.start - 1.0).abs() < 1e-6,
+            "the occupant stayed at its original position"
         );
         t.session
             .as_ref()
@@ -10293,6 +10391,45 @@ mod tests {
             .find(|clip| clip.name == "a.wav")
             .expect("a");
         assert_eq!(a.start, 0.0, "one undo restores the dragged clip");
+    }
+
+    /// If the tail position after the overlapped clip is occupied too, the drop is a conflict:
+    /// nothing is swapped, inserted, pushed or overwritten, and the clip returns to its start.
+    #[test]
+    fn same_track_tail_snap_conflict_returns_to_original_position() {
+        let ctx = egui::Context::default();
+        let mut model = model::TimelineModel::empty();
+        model.duration = 4.0;
+        let mut track = model::Track::new("Audio");
+        track.add_clip(model::Clip::new(model::TrackKind::Audio, "a.wav", 0.0, 1.0));
+        track.add_clip(model::Clip::new(model::TrackKind::Audio, "b.wav", 1.0, 1.0));
+        track.add_clip(model::Clip::new(model::TrackKind::Audio, "c.wav", 2.0, 1.0));
+        model.tracks.push(track);
+        let mut t = Timeline::from_model(model);
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        frame(&ctx, &mut t, screen, Vec::new());
+        let (_, c) = audio_controls_at(&t, screen);
+        let start = egui::pos2(c.region.center().x, c.region.bottom() - 2.0);
+        drag(
+            &ctx,
+            &mut t,
+            screen,
+            start,
+            start + egui::vec2(58.0, 0.0),
+            egui::Modifiers::NONE,
+        );
+        let track = &t.model.tracks[0];
+        let starts: Vec<(&str, f64)> = track
+            .clips
+            .iter()
+            .map(|clip| (clip.name.as_str(), clip.start))
+            .collect();
+        assert_eq!(
+            starts,
+            vec![("a.wav", 0.0), ("b.wav", 1.0), ("c.wav", 2.0)],
+            "a conflict leaves every clip untouched"
+        );
+        assert!(!t.session.as_ref().expect("session").borrow().can_undo());
     }
 
     #[test]

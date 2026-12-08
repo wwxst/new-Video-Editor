@@ -9,15 +9,19 @@ use egui::{
     StrokeKind, Ui,
 };
 
-pub const CANVAS_BG: Color32 = Color32::from_rgb(0x16, 0x18, 0x1c);
-pub const LANE_BG_A: Color32 = Color32::from_rgb(0x19, 0x1b, 0x20);
-pub const LANE_BG_B: Color32 = Color32::from_rgb(0x1c, 0x1e, 0x24);
-pub const RULER_BG: Color32 = Color32::from_rgb(0x18, 0x1a, 0x1f);
-pub const TOOLBAR_BG: Color32 = Color32::from_rgb(0x18, 0x1a, 0x1f);
-pub const CONTROLS_BG: Color32 = Color32::from_rgb(0x17, 0x19, 0x1e);
+/// Unified neutral timeline surface. Ordinary lanes, gaps, blank operation bands, ruler and
+/// cover all share this colour, so the timeline reads as one continuous canvas.
+pub const CANVAS_BG: Color32 = Color32::from_rgb(0x26, 0x26, 0x26);
+/// The unique main video track is the only lane with a slightly lighter background.
+pub const MAIN_LANE_BG: Color32 = Color32::from_rgb(0x2d, 0x2d, 0x2d);
+/// Left track-control column, deliberately close to the canvas colour.
+pub const CONTROLS_BG: Color32 = Color32::from_rgb(0x24, 0x24, 0x24);
+pub const RULER_BG: Color32 = CANVAS_BG;
+pub const TOOLBAR_BG: Color32 = Color32::from_rgb(0x1f, 0x1f, 0x1f);
 pub const TEXT: Color32 = Color32::from_rgb(0xdf, 0xe2, 0xe7);
 pub const DIM: Color32 = Color32::from_rgb(0x86, 0x8c, 0x95);
-pub const FAINT: Color32 = Color32::from_rgb(0x3a, 0x3e, 0x46);
+pub const FAINT: Color32 = Color32::from_rgb(0x30, 0x30, 0x30);
+pub const DIVIDER: Color32 = FAINT;
 pub const ACCENT: Color32 = Color32::from_rgb(0x4c, 0x8d, 0xff);
 pub const PLAYHEAD: Color32 = Color32::from_rgb(0xe8, 0x5d, 0x5d);
 /// Light accent line shown while a move/trim drag is snapped to a target.
@@ -42,8 +46,10 @@ pub const WAVE_BLUE: Color32 = Color32::from_rgb(0x2b, 0xb3, 0xff);
 /// Cyan-green used by the audio embedded inside a video clip.
 pub const WAVE_EMBEDDED: Color32 = Color32::from_rgb(0x3d, 0xd6, 0xb4);
 
-pub fn lane_bg(index: usize) -> Color32 {
-    if index % 2 == 0 { LANE_BG_A } else { LANE_BG_B }
+/// Ordinary lane background. All tracks share the canvas colour; the main track is highlighted
+/// separately by the caller. `index` is kept for call-site clarity and future independent state.
+pub fn lane_bg(_index: usize) -> Color32 {
+    CANVAS_BG
 }
 
 /// Neutral white-grey horizontal line marking the gap a dragged clip will be inserted into.
@@ -54,29 +60,14 @@ pub const INSERTION_LINE_W: f32 = 2.0;
 /// Very light accent wash marking the lane a drop will land on. Premultiplied so it can be a const.
 pub const TARGET_LANE_WASH: Color32 = Color32::from_rgba_premultiplied(0x09, 0x0b, 0x14, 20);
 
-/// Boundary between the fixed control column and the scrolling canvas: a hairline at the column's
-/// right edge plus a short, soft shadow that falls on the canvas, so the column reads as a layer
-/// above the timeline instead of an equal neighbour.
-pub fn draw_panel_edge(painter: &Painter, column: Rect, bounds: Rect) {
+/// Weak boundary between the fixed control column and the scrolling canvas. One hairline only:
+/// no shadow, no dark band, no extra panel edge.
+pub fn draw_panel_edge(painter: &Painter, column: Rect, _bounds: Rect) {
     let x = column.right() - 0.5;
     painter.line_segment(
         [egui::pos2(x, column.top()), egui::pos2(x, column.bottom())],
-        Stroke::new(1.0, Color32::from_rgb(0x0e, 0x0f, 0x12)),
+        Stroke::new(1.0, DIVIDER),
     );
-    const STEPS: usize = 6;
-    for i in 0..STEPS {
-        let alpha = 44 - 7 * i as u8;
-        let x0 = column.right() + i as f32;
-        let strip = Rect::from_min_max(
-            egui::pos2(x0, column.top()),
-            egui::pos2(x0 + 1.0, column.bottom()),
-        )
-        .intersect(bounds);
-        if strip.width() <= 0.0 || strip.height() <= 0.0 {
-            continue;
-        }
-        painter.rect_filled(strip, CornerRadius::ZERO, Color32::from_black_alpha(alpha));
-    }
 }
 
 /// Clip body: the kind's colour and a subtle top highlight.

@@ -3496,14 +3496,19 @@ impl Timeline {
             if lane.bottom() < body.top() || lane.top() > body.bottom() {
                 continue;
             }
-            // Backgrounds span the full body width; the fixed column is painted over them later.
-            // They keep their normal colours for the whole gesture: the line and segment layers
-            // carry the drag feedback, not a background change.
+            // One continuous neutral canvas for ordinary tracks; only the unique main track is
+            // very slightly lighter. The highlight spans the full visible body width regardless
+            // of clip contents and remains even when the main track is empty.
             let clipped = Rect::from_min_max(
                 egui::pos2(body.left(), lane.top().max(body.top())),
                 egui::pos2(body.right(), lane.bottom().min(body.bottom())),
             );
-            painter.rect_filled(clipped, CornerRadius::ZERO, draw::lane_bg(index));
+            let bg = if self.model.tracks.get(index).is_some_and(|track| track.main) {
+                draw::MAIN_LANE_BG
+            } else {
+                draw::lane_bg(index)
+            };
+            painter.rect_filled(clipped, CornerRadius::ZERO, bg);
             self.lane_content(ui, body, content, *lane, index, origin, view_start);
         }
 
@@ -3799,7 +3804,7 @@ impl Timeline {
                 column.rect_filled(
                     clipped,
                     CornerRadius::ZERO,
-                    Color32::from_rgb(0x1c, 0x1f, 0x24),
+                    Color32::from_rgb(0x2a, 0x2a, 0x2a),
                 );
             }
             draw::draw_track_controls(
@@ -3842,11 +3847,11 @@ impl Timeline {
         let response = ui.interact(rect, id, Sense::click());
         let hovered = response.hovered();
         let fill = if response.is_pointer_button_down_on() {
-            Color32::from_rgb(0x2b, 0x2f, 0x36)
+            Color32::from_rgb(0x4a, 0x4a, 0x4a)
         } else if hovered {
-            Color32::from_rgb(0x26, 0x2a, 0x30)
+            Color32::from_rgb(0x42, 0x42, 0x42)
         } else {
-            Color32::from_rgb(0x1e, 0x21, 0x26)
+            Color32::from_rgb(0x36, 0x36, 0x36)
         };
         let ink = if hovered { draw::TEXT } else { DIM };
         painter.rect_filled(rect, CornerRadius::same(5), fill);
@@ -4722,7 +4727,7 @@ mod tests {
         let filled = out.shapes.iter().any(|c| {
             matches!(&c.shape, egui::Shape::Rect(r)
                 if (r.rect.center() - button.center()).length() < 1.0
-                    && r.fill == Color32::from_rgb(0x1e, 0x21, 0x26))
+                    && r.fill == Color32::from_rgb(0x36, 0x36, 0x36))
         });
         assert!(filled, "the cover button's fill is painted");
         // The label inside the strip.
@@ -6495,6 +6500,64 @@ mod tests {
             expected_min.y
         );
         release_at(&ctx, &mut t, screen, to);
+    }
+
+    /// The timeline is one neutral surface: all ordinary lanes share the canvas colour, only the
+    /// unique main track is slightly lighter, and the fixed columns stay close to the canvas.
+    #[test]
+    fn timeline_uses_one_neutral_background_except_main_track() {
+        assert_eq!(draw::CANVAS_BG, Color32::from_rgb(0x26, 0x26, 0x26));
+        assert_eq!(draw::MAIN_LANE_BG, Color32::from_rgb(0x2d, 0x2d, 0x2d));
+        assert_eq!(draw::CONTROLS_BG, Color32::from_rgb(0x24, 0x24, 0x24));
+        assert_eq!(draw::RULER_BG, draw::CANVAS_BG);
+        assert_eq!(draw::DIVIDER, Color32::from_rgb(0x30, 0x30, 0x30));
+        for index in 0..12 {
+            assert_eq!(
+                draw::lane_bg(index),
+                draw::CANVAS_BG,
+                "ordinary lane {index} must not introduce a stripe"
+            );
+        }
+    }
+
+    /// The main lane highlight is painted across the whole visible body and survives an empty
+    /// main track; ordinary lanes stay on the neutral canvas colour.
+    #[test]
+    fn main_lane_highlight_is_painted_across_the_full_body() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 640.0));
+        let mut t = insertion_timeline();
+        // Empty the main track: the highlight must not depend on clips.
+        t.model.tracks[0].clips.clear();
+        frame(&ctx, &mut t, screen, Vec::new());
+        let l = layout(screen);
+        let body = t.body_rect(l.underlay);
+        let rows = t.lane_rows(body);
+        let main = t
+            .model
+            .tracks
+            .iter()
+            .position(|track| track.main)
+            .expect("main");
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| t.ui(ui, screen),
+        );
+        out.textures_delta.clear();
+        let main_row = rows[main];
+        let highlighted = out.shapes.iter().any(|c| {
+            matches!(&c.shape, egui::Shape::Rect(r)
+                if r.fill == draw::MAIN_LANE_BG
+                    && (r.rect.top() - main_row.top()).abs() < 0.5
+                    && (r.rect.width() - body.width()).abs() < 0.5)
+        });
+        assert!(
+            highlighted,
+            "the main lane keeps a full-width highlight when empty"
+        );
     }
 
     /// Lane backgrounds keep their normal colours for the whole gesture: the drag is shown by the

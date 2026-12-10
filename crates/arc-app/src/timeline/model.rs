@@ -643,7 +643,7 @@ impl TimelineModel {
 }
 
 /// Vertical gap between adjacent lanes.
-pub const LANE_GAP: f32 = 4.0;
+pub const LANE_GAP: f32 = 2.0;
 
 /// Highest horizontal zoom: pixels per project frame. The zoom ceiling is
 /// `frame_rate * MAX_FRAME_PX`, so 24 fps reaches 4800 px/s, 30 fps 6000 px/s and 59.94 fps
@@ -988,8 +988,8 @@ mod tests {
                 .iter()
                 .all(|t| t.kind() == Some(TrackKind::Audio))
         );
-        // 24 + 24 + 24 + 76 + 76 + 76 + 50 + 50 = 400, plus 7 gaps of 4.
-        assert_eq!(model.content_height(), 428.0);
+        // 24 + 24 + 24 + 76 + 76 + 76 + 50 + 50 = 400, plus 7 gaps of 2.
+        assert_eq!(model.content_height(), 414.0);
     }
 
     #[test]

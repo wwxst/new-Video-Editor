@@ -217,6 +217,10 @@ struct MoveDrag {
     start_pointer: egui::Pos2,
     /// Latest pointer position, so the floating preview follows the mouse 1:1 in both axes.
     pointer: egui::Pos2,
+    /// Extra horizontal shift applied to the preview when the gesture is clamped at time zero.
+    /// It keeps the ghost on the legal boundary while the pointer continues left into the cover
+    /// or control column, and returns to zero as soon as the pointer moves right again.
+    ghost_clamp_x: f32,
     /// Offset from the pointer to the grabbed clip's top-left corner at press time. The preview
     /// keeps this offset, so the clip never jumps under the cursor and never snaps to a lane.
     grab_offset: Vec2,
@@ -1242,8 +1246,9 @@ impl Timeline {
                 .is_some_and(|track| track.muted)
         };
         // Follow the pointer 1:1 in both axes, keeping the grab offset and the selection's own
-        // layout. The lane under the pointer decides the drop target, never the preview position.
-        let anchor = drag.pointer - drag.grab_offset;
+        // layout. When time zero clamps the gesture, `ghost_clamp_x` shifts the preview to the
+        // legal boundary so the material visibly stops instead of leaving the timeline.
+        let anchor = drag.pointer - drag.grab_offset + egui::vec2(drag.ghost_clamp_x, 0.0);
         for (item, offset) in drag.items.iter().zip(&drag.item_offsets) {
             let Some(clip) = self
                 .model
@@ -2682,6 +2687,7 @@ impl Timeline {
             base_track: hit.r.track,
             start_pointer: start,
             pointer: start,
+            ghost_clamp_x: 0.0,
             grab_offset: egui::vec2(start.x - grabbed_rect.min.x, start.y - grabbed_rect.min.y),
             item_offsets,
             grab_height: grabbed_rect.height(),
@@ -2707,10 +2713,29 @@ impl Timeline {
             return;
         };
         drag.pointer = pointer;
-        // The horizontal check stays strict so the preview never leaves the canvas sideways. The
-        // vertical axis may leave the body: crossing a region boundary is exactly the gesture that
-        // opens a new lane.
-        if pointer.x < content.left() || pointer.x > content.right() {
+        // The vertical axis may leave the body: crossing a region boundary is exactly the gesture
+        // that opens a new lane. Horizontally, only the right edge is a hard limit; moving left
+        // past the content start clamps the *time* to zero instead of failing the gesture, so the
+        // pointer may enter the cover or control column while the material stays at the boundary.
+        let past_right = pointer.x > content.right();
+        let rows = self.lane_rows(body);
+        let pointer_dx = (pointer.x - drag.start_pointer.x) as f64;
+        // Target start = original start + time offset, never below zero. With several selected
+        // clips the earliest one limits the whole group, preserving their relative spacing.
+        let rate = self.model.frame_rate.rate().to_f64_lossy();
+        let raw_delta = ((pointer_dx / self.zoom as f64) * rate).round() as i64;
+        let earliest = drag
+            .items
+            .iter()
+            .filter_map(|item| self.frame_of(item.start))
+            .min()
+            .unwrap_or(0);
+        let raw_delta = raw_delta.max(-earliest);
+        // When the pointer travels further left than the clamped time allows, keep the ghost on
+        // the legal boundary by shifting it right by the leftover screen distance.
+        let clamped_pointer_dx = raw_delta as f64 * self.zoom as f64 / rate;
+        drag.ghost_clamp_x = ((pointer_dx - clamped_pointer_dx) as f32).min(0.0);
+        if past_right {
             drag.valid = false;
             drag.new_track = None;
             drag.validation_error = Some("Pointer outside the timeline".into());
@@ -2719,11 +2744,6 @@ impl Timeline {
             self.move_drag = Some(drag);
             return;
         }
-        let rows = self.lane_rows(body);
-        let pointer_dx = (pointer.x - drag.start_pointer.x) as f64;
-        let raw_delta = ((pointer_dx / self.zoom as f64)
-            * self.model.frame_rate.rate().to_f64_lossy())
-        .round() as i64;
         // The material's own vertical centre is the single trigger basis. The ghost keeps the grab
         // offset, so this is the centre of what the user sees under the cursor, not the pointer.
         let centre_y = drag.pointer.y - drag.grab_offset.y + drag.grab_height * 0.5;
@@ -10121,9 +10141,9 @@ mod tests {
         assert!(!t.session.as_ref().expect("session").borrow().can_undo());
     }
 
-    /// An impossible target (before time zero) is refused and commits nothing.
+    /// Dragging a clip that already starts at zero further left clamps at zero instead of failing.
     #[test]
-    fn an_impossible_target_does_not_commit() {
+    fn a_left_drag_past_zero_clamps_and_commits_nothing_new() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
         let mut timeline_model = model::TimelineModel::empty();
@@ -10138,11 +10158,15 @@ mod tests {
         press_at(&ctx, &mut t, screen, from);
         move_pointer(&ctx, &mut t, screen, to);
         let drag = t.move_drag.as_ref().expect("move");
-        assert!(!drag.valid, "a negative start is refused");
-        assert_eq!(t.snap_guide, None, "an illegal target gets no guide");
+        assert!(drag.valid, "the gesture clamps at zero instead of failing");
+        assert!(drag.validation_error.is_none());
+        assert_eq!(t.snap_guide, None, "a zero-delta clamp needs no guide");
         release_at(&ctx, &mut t, screen, to);
         assert_eq!(t.model.tracks[0].clips[0].start_time, Time::ZERO);
-        assert!(!t.session.as_ref().expect("session").borrow().can_undo());
+        assert!(
+            !t.session.as_ref().expect("session").borrow().can_undo(),
+            "a clamped zero-distance move commits nothing"
+        );
     }
 
     #[test]
@@ -10391,6 +10415,107 @@ mod tests {
             .find(|clip| clip.name == "a.wav")
             .expect("a");
         assert_eq!(a.start, 0.0, "one undo restores the dragged clip");
+    }
+
+    /// Dragging left past time zero clamps the material at the boundary instead of failing. The
+    /// pointer may enter the cover or control column; the ghost stays at the legal edge, and moving
+    /// right again resumes following immediately.
+    #[test]
+    fn dragging_left_past_zero_clamps_instead_of_failing() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        // A single audio clip starting at 1 s: its left edge can reach zero but not pass it.
+        let mut model = model::TimelineModel::empty();
+        model.duration = 6.0;
+        let mut track = model::Track::new("Audio");
+        track.add_clip(model::Clip::new(model::TrackKind::Audio, "a.wav", 1.0, 1.0));
+        model.tracks.push(track);
+        let mut t = Timeline::from_model(model);
+        frame(&ctx, &mut t, screen, Vec::new());
+        let l = layout(screen);
+        let body = t.body_rect(l.underlay);
+        let rows = t.lane_rows(body);
+        let start = clip_pos(&t, screen, 0, 0, 8.0);
+        let start = egui::pos2(start.x, rows[0].top() + 10.0);
+        press_at(&ctx, &mut t, screen, start);
+        move_pointer(&ctx, &mut t, screen, start + egui::vec2(20.0, 0.0));
+
+        // Push the pointer deep into the control column: still a valid drag, clamped at zero.
+        let into_controls = egui::pos2(l.controls.center().x, start.y);
+        move_pointer(&ctx, &mut t, screen, into_controls);
+        let drag = t.move_drag.as_ref().expect("drag stays alive");
+        assert!(drag.valid, "a left clamp is not a failure");
+        assert!(drag.validation_error.is_none(), "no conflict is reported");
+        assert!(
+            drag.ghost_clamp_x < -1.0,
+            "the ghost is held at the boundary while the pointer keeps going left"
+        );
+        let planned = drag
+            .plan
+            .first()
+            .map(|(_, _, start)| start.to_f64_lossy())
+            .expect("a move is planned");
+        assert!(
+            (planned - 0.0).abs() < 1e-9,
+            "the clip stops at zero, got {planned}"
+        );
+
+        // Moving right again restores free following without a jump.
+        let right = egui::pos2(l.canvas.left() + 40.0, start.y);
+        move_pointer(&ctx, &mut t, screen, right);
+        let drag = t.move_drag.as_ref().expect("drag");
+        assert!(
+            (drag.ghost_clamp_x - 0.0).abs() < 0.5,
+            "the clamp is released as soon as the pointer is right of the boundary"
+        );
+        assert!(drag.valid);
+
+        release_at(&ctx, &mut t, screen, right);
+        let clip = &t.model.tracks[0].clips[0];
+        assert!(clip.start >= 0.0, "release never commits a negative start");
+    }
+
+    /// A multi-selection dragged left stops when its earliest clip reaches zero, keeping the
+    /// group's internal spacing.
+    #[test]
+    fn multi_selection_left_clamp_preserves_relative_spacing() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let mut model = model::TimelineModel::empty();
+        model.duration = 8.0;
+        let mut track = model::Track::new("Audio");
+        track.add_clip(model::Clip::new(model::TrackKind::Audio, "a.wav", 1.0, 1.0));
+        track.add_clip(model::Clip::new(model::TrackKind::Audio, "b.wav", 3.0, 1.0));
+        model.tracks.push(track);
+        let mut t = Timeline::from_model(model);
+        frame(&ctx, &mut t, screen, Vec::new());
+        let rows = t.lane_rows(t.body_rect(layout(screen).underlay));
+        t.selection
+            .replace(vec![cid(&t, 0, 0), cid(&t, 0, 1)], Some(cid(&t, 0, 0)));
+        let start = clip_pos(&t, screen, 0, 0, 8.0);
+        let start = egui::pos2(start.x, rows[0].top() + 10.0);
+        press_at(&ctx, &mut t, screen, start);
+        move_pointer(&ctx, &mut t, screen, egui::pos2(0.0, start.y));
+        let drag = t.move_drag.as_ref().expect("drag");
+        assert!(drag.valid, "the group clamps, it does not fail");
+        let mut starts: Vec<f64> = drag
+            .plan
+            .iter()
+            .map(|(_, _, start)| start.to_f64_lossy())
+            .collect();
+        starts.sort_by(|a, b| a.total_cmp(b));
+        assert_eq!(starts.len(), 2);
+        assert!(
+            (starts[0] - 0.0).abs() < 1e-9,
+            "earliest clip stops at zero, got {starts:?} delta={} clamp={}",
+            drag.delta_frames,
+            drag.ghost_clamp_x
+        );
+        assert!(
+            (starts[1] - 2.0).abs() < 1e-9,
+            "the 2 s relative spacing is preserved, got {}",
+            starts[1]
+        );
     }
 
     /// If the tail position after the overlapped clip is occupied too, the drop is a conflict:

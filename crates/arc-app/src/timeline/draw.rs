@@ -537,14 +537,15 @@ fn draw_frame_ticks(
             };
             draw_tick(painter, rect, x, height, TICK);
             draw_tick_label(painter, rect, x, &label);
-            // Individual frame ticks between two labelled ticks; skipped when they would be
-            // closer than ~3 pt and read as a solid line.
-            if px_per_frame >= 3.0 {
-                for k in 1..step {
-                    let mx = x + k as f32 * px_per_frame;
-                    if mx > rect.right() {
-                        break;
-                    }
+        }
+        // A label tick can be offscreen while the following frame ticks are still visible.
+        if px_per_frame >= 3.0 {
+            for k in 1..step {
+                let mx = x + k as f32 * px_per_frame;
+                if mx > rect.right() {
+                    break;
+                }
+                if mx >= rect.left() {
                     draw_tick(painter, rect, mx, TICK_FRAME_H, FAINT);
                 }
             }

@@ -724,8 +724,6 @@ pub struct Timeline {
     drag_extra_width: f32,
     /// Instant of the previous auto-scroll tick, for elapsed-time-based speed.
     last_scroll_tick: Option<Instant>,
-    /// True when the previous frame hit the legal time ceiling and stopped requesting repaints.
-    scroll_at_limit: bool,
 }
 
 impl std::fmt::Debug for Timeline {
@@ -768,7 +766,6 @@ impl Clone for Timeline {
             media: None,
             drag_extra_width: 0.0,
             last_scroll_tick: None,
-            scroll_at_limit: false,
         }
     }
 }
@@ -796,7 +793,6 @@ impl Default for Timeline {
             media: None,
             drag_extra_width: 0.0,
             last_scroll_tick: None,
-            scroll_at_limit: false,
         }
     }
 }
@@ -1142,13 +1138,16 @@ impl Timeline {
     /// duration.
     const CANVAS_TAIL_W: f32 = 180.0;
 
-    /// Scrollable canvas width: all real material plus the fixed right-hand tail. Empty timelines
-    /// keep a zero canvas so they show no scrollbars.
-    fn canvas_content_width(&self) -> f32 {
+    /// The cover scrolls before time zero, so its width counts just like the tail after the
+    /// material. Empty timelines keep a zero canvas so they show no scrollbars.
+    fn canvas_content_width(&self, l: &Layout) -> f32 {
         if self.model.tracks.is_empty() {
             return 0.0;
         }
-        self.model.content_width(self.zoom) + Self::CANVAS_TAIL_W + self.drag_extra_width
+        l.cover.width()
+            + self.model.content_width(self.zoom)
+            + Self::CANVAS_TAIL_W
+            + self.drag_extra_width
     }
 
     /// Scrollable canvas height: the lane stack plus the blank operation band at both ends.
@@ -1163,8 +1162,8 @@ impl Timeline {
     /// rect, i.e. the canvas *minus* the scrollbar strips, so the content's last pixel can reach
     /// the last painted pixel. Using the full canvas here would hide the last lane behind the
     /// horizontal bar and clip the final clip at the vertical bar.
-    pub fn max_scroll(&self, viewport: Rect) -> Vec2 {
-        let content_w = self.canvas_content_width();
+    fn max_scroll(&self, l: &Layout, viewport: Rect) -> Vec2 {
+        let content_w = self.canvas_content_width(l);
         let content_h = self.canvas_content_height();
         Vec2::new(
             (content_w - viewport.width()).max(0.0),
@@ -1176,14 +1175,12 @@ impl Timeline {
     fn end_drag_scroll_state(&mut self) {
         self.drag_extra_width = 0.0;
         self.last_scroll_tick = None;
-        self.scroll_at_limit = false;
     }
 
     /// Edge auto-scroll while a move or a trim is in flight. Runs before the frame's time mapping,
     /// so the material, ruler, playhead and snap guide all read the advanced view in one frame.
-    /// Speed is points per second times the real elapsed time, ramping quadratically near either
-    /// edge, and stops at time zero or the Engine's sequence ceiling.
-    fn auto_scroll_during_drag(&mut self, ui: &Ui, viewport: Rect) {
+    /// Speed is points per second times elapsed time, ramping quadratically near either edge.
+    fn auto_scroll_during_drag(&mut self, ui: &Ui, l: &Layout, viewport: Rect) {
         let moving = self.move_drag.is_some();
         let trimming = self.trim_drag.is_some();
         if !moving && !trimming {
@@ -1224,57 +1221,50 @@ impl Timeline {
         self.last_scroll_tick = Some(now);
         let advance = speed_pt_per_s * dt.max(1.0 / 240.0);
 
-        if direction < 0.0 {
-            // Left: stop at the very start of the timeline. The cover scrolls back in with it.
-            if self.scroll.x <= 0.0 {
-                self.scroll_at_limit = true;
-                return;
-            }
-            self.scroll_at_limit = false;
-            self.scroll.x = (self.scroll.x - advance).max(0.0);
-            ui.ctx().request_repaint();
-            return;
+        let (mut lo, mut hi) = (0.0_f32, self.max_scroll(l, viewport).x);
+        if direction > 0.0 {
+            // Grant at most one viewport of temporary room beyond the ordinary canvas. Holding
+            // the pointer at the right edge never grants more on subsequent frames.
+            self.drag_extra_width = viewport.width();
+            hi = self.max_scroll(l, viewport).x;
         }
-
-        // Right: bounded by the Engine's maximum sequence time, never by the project length.
         let rate = self.model.frame_rate;
-        let ceiling_frames = rate
-            .frame_at(
-                Time::secs(arc_core::time::MAX_SEQUENCE_SECONDS),
-                arc_core::Round::Floor,
-            )
-            .unwrap_or(i64::MAX);
-        let earliest = self
-            .move_drag
-            .as_ref()
-            .map(|drag| {
-                drag.items
-                    .iter()
-                    .filter_map(|item| self.frame_of(item.start))
-                    .min()
-                    .unwrap_or(0)
-            })
-            .unwrap_or(0);
-        let at_ceiling = earliest.saturating_add(
-            ((self.scroll.x + advance) as f64 / self.zoom as f64 * rate.rate().to_f64_lossy())
-                .round() as i64,
-        ) >= ceiling_frames;
-        if at_ceiling {
-            self.scroll_at_limit = true;
-            return;
-        }
-        self.scroll_at_limit = false;
-        let base = if self.model.tracks.is_empty() {
-            0.0
-        } else {
-            self.model.content_width(self.zoom) + Self::CANVAS_TAIL_W
+        let seconds_per_frame = 1.0 / rate.rate().to_f64_lossy();
+        let effective_x = pointer.x.clamp(viewport.left(), viewport.right());
+        let scroll_for_delta = |start_x, start_scroll, frames| {
+            start_scroll + (frames as f64 * seconds_per_frame * f64::from(self.zoom)) as f32
+                - (effective_x - start_x)
         };
-        let needed = self.scroll.x + advance + viewport.width();
-        if needed > base + self.drag_extra_width {
-            self.drag_extra_width = (needed - base).max(self.drag_extra_width);
+        if let Some(drag) = &self.trim_drag {
+            // Invert the preview's pointer-to-frame offset: once the trim hits a track/source
+            // bound, scrolling must not continue to leave the handle behind.
+            let furthest = if direction < 0.0 {
+                -rate.max_frames()
+            } else {
+                rate.max_frames()
+            };
+            let bound = self.clamp_trim_delta(drag, furthest);
+            let stop = scroll_for_delta(drag.start_pointer_x, drag.start_scroll_x, bound);
+            if direction < 0.0 {
+                lo = lo.max(stop.min(self.scroll.x));
+            } else {
+                hi = hi.min(stop.max(self.scroll.x));
+            }
+        } else if direction > 0.0
+            && let Some(drag) = &self.move_drag
+        {
+            let stop = scroll_for_delta(
+                drag.start_pointer.x,
+                drag.start_scroll_x,
+                self.max_move_delta(drag),
+            );
+            hi = hi.min(stop.max(self.scroll.x));
         }
-        self.scroll.x += advance;
-        ui.ctx().request_repaint();
+        let next = (self.scroll.x + direction * advance).clamp(lo, hi.max(lo));
+        if next != self.scroll.x {
+            self.scroll.x = next;
+            ui.ctx().request_repaint();
+        }
     }
 
     /// Draw and drive the timeline. `rect` is the timeline card's content area.
@@ -1305,32 +1295,38 @@ impl Timeline {
         ui.painter()
             .rect_filled(l.underlay, CornerRadius::ZERO, CANVAS_BG);
 
-        self.toolbar(ui, l.toolbar, l.canvas);
-        self.wheel(ui, &l);
-
-        // Clamp scroll against the current content, then resolve the view.
         let body = self.body_rect(l.underlay);
         let viewport = Self::content_viewport(&l, body);
-        // Auto-scroll a live move *before* the view is resolved, so the ruler, playhead, clips,
-        // snap guide and hit tests all read the same scroll offset in this frame.
-        self.auto_scroll_during_drag(ui, viewport);
-        let max = self.max_scroll(viewport);
+        if viewport.width() <= 0.0 {
+            return;
+        }
+        let origin = l.canvas.left();
+        self.toolbar(ui, l.toolbar, viewport, origin);
+        self.wheel(ui, &l);
+
+        // Auto-scroll before resolving the view, so the ruler, playhead, clips, snap guide and hit
+        // tests all use the same scroll offset in this frame.
+        self.auto_scroll_during_drag(ui, &l, viewport);
+        let max = self.max_scroll(&l, viewport);
         self.scroll = Vec2::new(
             self.scroll.x.clamp(0.0, max.x),
             self.scroll.y.clamp(0.0, max.y),
         );
         let view_start = self.view_start();
+        let ruler = self.ruler_rect(&l, viewport);
 
-        let origin = l.canvas.left();
-
-        // Resolve the playhead before painting: a drag in this frame must move the handle and the
-        // line together, and both are painted from this one x.
-        self.drag_playhead(ui, l.ruler, view_start, origin);
+        // Resolve the playhead before painting: the handle and line share the same time mapping.
+        self.drag_playhead(ui, ruler, view_start, origin);
         let playhead_x = self.playhead_x(origin, view_start);
 
         self.prune_selection();
         self.clip_input(ui, &l, body, origin, view_start);
-        self.ruler(ui, l.ruler, view_start, playhead_x);
+        self.ruler(
+            ui,
+            ruler,
+            x_to_time(origin, view_start, self.zoom, ruler.left()),
+            playhead_x,
+        );
         let rows = self.lanes(ui, &l, body, origin, view_start, playhead_x);
         if let Some(m) = &self.marquee {
             let content = Rect::from_min_max(egui::pos2(l.controls.right(), body.top()), body.max);
@@ -1371,20 +1367,8 @@ impl Timeline {
                 .get(track)
                 .is_some_and(|track| track.muted)
         };
-        // The preview is anchored on the *resolved* target time, not the raw pointer. That is the
-        // single horizontal coordinate the commit will use, so the ghost and the drop can never
-        // disagree, including after auto-scroll, snapping or a tail snap.
-        let mut anchor = drag.pointer - drag.grab_offset + egui::vec2(drag.ghost_clamp_x, 0.0);
-        if let Some((_, _, start)) = drag.plan.first()
-            && drag.valid
-        {
-            let snapped_x = origin + ((start.to_f64_lossy() - view_start) as f32 * zoom);
-            anchor.x = snapped_x;
-        }
-        let right_limit = content.right() - drag.grab_offset.x - 2.0;
-        if anchor.x > right_limit {
-            anchor.x = right_limit;
-        }
+        let anchor = drag.pointer - drag.grab_offset + egui::vec2(drag.ghost_clamp_x, 0.0);
+        let delta = rate.time_of_frame(drag.delta_frames);
         for (item, offset) in drag.items.iter().zip(&drag.item_offsets) {
             let Some(clip) = self
                 .model
@@ -1396,11 +1380,23 @@ impl Timeline {
             };
             let clip_h = clip.kind.clip_height();
             let w = (clip.duration as f32 * zoom).max(3.0);
-            // The segment layer follows the pointer 1:1 in both axes, keeping the grab offset and
-            // the selection's own layout. Where the drop lands is the track and line layers'
-            // business; the preview never pulls or clips the ghost to a lane, so a new-track
-            // gesture still shows the real material under the cursor.
-            let target = Rect::from_min_size(anchor + *offset, Vec2::new(w, clip_h));
+            // Y floats under the pointer. X comes from this clip's own landing, using the same
+            // time mapping as the timeline. Selection order and the grabbed clip do not matter.
+            let mut min = anchor + *offset;
+            if drag.valid {
+                let start = if drag.new_track.is_some() {
+                    item.start.checked_add(delta).ok()
+                } else {
+                    drag.plan
+                        .iter()
+                        .find(|(id, _, _)| id == &item.id)
+                        .map(|(_, _, start)| *start)
+                };
+                if let Some(start) = start {
+                    min.x = time_to_x(origin, view_start, zoom, start.to_f64_lossy());
+                }
+            }
+            let target = Rect::from_min_size(min, Vec2::new(w, clip_h));
             if drag.valid {
                 draw::draw_clip_body(&painter, target, clip.kind);
                 paint_clip_content(
@@ -1534,11 +1530,20 @@ impl Timeline {
         )
     }
 
-    /// The area clip pixels are actually visible in: to the right of the fixed control and cover
-    /// columns and inside the scrollbar strips. This is the one viewport used for scroll limits,
-    /// scrollbar thumb geometry and scrollbar drag mapping, so content and chrome cannot disagree.
+    /// The scrolling viewport starts at the fixed control column and includes the cover while
+    /// it is visible. Use it for hit testing, scroll limits and scrollbar geometry.
     fn content_viewport(l: &Layout, body: Rect) -> Rect {
         Rect::from_min_max(egui::pos2(l.controls.right(), body.top()), body.max)
+    }
+
+    /// The ruler starts at the visible part of the time axis: no ticks or seek targets over the
+    /// cover, but no reserved gap after it leaves. Its left edge is not the time origin.
+    fn ruler_rect(&self, l: &Layout, viewport: Rect) -> Rect {
+        let left = self.cover_rect(l).right().max(viewport.left());
+        Rect::from_min_max(
+            egui::pos2(left.min(viewport.right()), l.ruler.top()),
+            egui::pos2(viewport.right(), l.ruler.bottom()),
+        )
     }
 
     /// The cover as timeline content: it sits just before time zero and scrolls with the view.
@@ -1549,7 +1554,7 @@ impl Timeline {
         )
     }
 
-    fn toolbar(&mut self, ui: &mut Ui, rect: Rect, canvas: Rect) {
+    fn toolbar(&mut self, ui: &mut Ui, rect: Rect, viewport: Rect, origin: f32) {
         let y = rect.center().y;
         let mut x = rect.left() + 8.0;
         if tb(ui, &mut x, y, ToolbarIcon::Select, self.select_mode)
@@ -1673,7 +1678,7 @@ impl Timeline {
             response.on_hover_text("Timeline zoom");
         }
         if (requested - self.zoom).abs() > 0.001 {
-            self.set_zoom(requested, canvas);
+            self.set_zoom(requested, viewport, origin);
         }
 
         ui.painter().line_segment(
@@ -1714,17 +1719,16 @@ impl Timeline {
 
     /// Change the horizontal scale. The playhead stays under its current pixel when it is visible;
     /// otherwise the canvas centre is the anchor, so a toolbar zoom never jumps.
-    fn set_zoom(&mut self, zoom: f32, canvas: Rect) {
+    fn set_zoom(&mut self, zoom: f32, viewport: Rect, origin: f32) {
         let zoom = zoom.clamp(MIN_ZOOM, self.max_zoom());
         if (zoom - self.zoom).abs() < 0.001 {
             return;
         }
-        let origin = canvas.left();
         let playhead_x = time_to_x(origin, self.view_start(), self.zoom, self.model.playhead);
-        let anchor = if playhead_x >= canvas.left() && playhead_x <= canvas.right() {
+        let anchor = if playhead_x >= viewport.left() && playhead_x <= viewport.right() {
             playhead_x
         } else {
-            canvas.center().x
+            viewport.center().x
         };
         let time = x_to_time(origin, self.view_start(), self.zoom, anchor);
         self.zoom = zoom;
@@ -1769,7 +1773,7 @@ impl Timeline {
     fn ruler(&self, ui: &mut Ui, rect: Rect, view_start: f64, playhead_x: f32) {
         let visible = playhead_x >= rect.left() - 2.0 && playhead_x <= rect.right() + 2.0;
         draw::draw_ruler(
-            ui.painter(),
+            &ui.painter().with_clip_rect(rect),
             rect,
             view_start,
             self.zoom,
@@ -2147,7 +2151,7 @@ impl Timeline {
         }
     }
 
-    fn update_trim_drag(&mut self, pointer: egui::Pos2, body: Rect) {
+    fn update_trim_drag(&mut self, pointer: egui::Pos2, body: Rect, content: Rect) {
         let Some(mut drag) = self.trim_drag.take() else {
             return;
         };
@@ -2167,8 +2171,9 @@ impl Timeline {
         let fps = rate.rate().to_f64_lossy();
         // The view may have auto-scrolled under the pointer, so include the scroll delta: the
         // trimmed edge tracks the pointer instead of lagging behind the moving view.
+        let effective_x = pointer.x.clamp(content.left(), content.right());
         let pointer_dx =
-            (pointer.x - drag.start_pointer_x + (self.scroll.x - drag.start_scroll_x)) as f64;
+            (effective_x - drag.start_pointer_x + (self.scroll.x - drag.start_scroll_x)) as f64;
         let raw_delta = ((pointer_dx / self.zoom as f64) * fps).round() as i64;
         // Clamp the pointer offset to the largest legal edge before validating. The Engine keeps
         // its own final check; this only makes the preview stop at the boundary instead of
@@ -2398,7 +2403,21 @@ impl Timeline {
                 edges.push(frame);
             }
         }
+        let limit = self.max_move_delta(drag);
         self.snap_candidates(&edges, pointer_dx, &exclude)
+            .into_iter()
+            .filter(|(delta, _)| *delta <= limit)
+            .collect()
+    }
+
+    fn max_move_delta(&self, drag: &MoveDrag) -> i64 {
+        let last = drag
+            .items
+            .iter()
+            .filter_map(|item| self.frame_of(item.end))
+            .max()
+            .unwrap_or(0);
+        self.model.frame_rate.max_frames() - last
     }
 
     fn trim_snap_candidates(
@@ -2447,7 +2466,7 @@ impl Timeline {
         };
         match drag.edge {
             arc_core::Edge::Out => {
-                let mut max_end = i64::MAX;
+                let mut max_end = rate.max_frames();
                 // Neighbouring clip on the same track bounds the out edge.
                 if let Some(next_start) = self.next_clip_start_frame(drag.r) {
                     max_end = max_end.min(next_start);
@@ -2482,12 +2501,18 @@ impl Timeline {
                     min_start = min_start.max(prev_end);
                 }
                 // The source handle bounds how far left the in edge can go: source_in >= 0 after a
-                // shift of `delta * speed`.
-                let source_frames = (drag.original.source_in.to_f64_lossy()
-                    * rate.rate().to_f64_lossy())
-                    / drag.original.speed.to_f64_lossy().max(f64::MIN_POSITIVE);
-                let by_handle = orig_start - source_frames.floor() as i64;
-                min_start = min_start.max(by_handle);
+                // shift of `delta * speed`. Stills and generated text have no finite source, so
+                // they can extend left through any blank space instead.
+                if matches!(
+                    self.source_limit(drag.r),
+                    SourceLimit::Duration(_) | SourceLimit::Unknown
+                ) {
+                    let source_frames = (drag.original.source_in.to_f64_lossy()
+                        * rate.rate().to_f64_lossy())
+                        / drag.original.speed.to_f64_lossy().max(f64::MIN_POSITIVE);
+                    let by_handle = orig_start - source_frames.floor() as i64;
+                    min_start = min_start.max(by_handle);
+                }
                 let max_start = orig_end - 1;
                 let target_start = orig_start + delta;
                 (target_start.clamp(min_start.min(max_start), max_start)) - orig_start
@@ -2621,14 +2646,21 @@ impl Timeline {
             .checked_sub(new_start)
             .map_err(|_| "Duration must be positive".to_string())?;
         let new_source_in = if drag.edge == arc_core::Edge::In {
-            let shift = new_start
-                .checked_sub(drag.original.start_time)
-                .map_err(|_| "Source range is invalid".to_string())?;
-            shift
-                .checked_mul(drag.original.speed)
-                .ok()
-                .and_then(|delta| drag.original.source_in.checked_add(delta).ok())
-                .ok_or_else(|| "Source range is invalid".to_string())?
+            // Generated text and still images have no finite source. Their `source_in` is zero and
+            // must stay zero when the in edge extends left; deriving it from the timeline shift
+            // creates a negative source position and makes the Engine reject a legal trim.
+            if matches!(self.source_limit(drag.r), SourceLimit::Unbounded) {
+                drag.original.source_in
+            } else {
+                let shift = new_start
+                    .checked_sub(drag.original.start_time)
+                    .map_err(|_| "Source range is invalid".to_string())?;
+                shift
+                    .checked_mul(drag.original.speed)
+                    .ok()
+                    .and_then(|delta| drag.original.source_in.checked_add(delta).ok())
+                    .ok_or_else(|| "Source range is invalid".to_string())?
+            }
         } else {
             drag.original.source_in
         };
@@ -2859,7 +2891,7 @@ impl Timeline {
         });
     }
 
-    fn update_move_drag(&mut self, pointer: egui::Pos2, body: Rect) {
+    fn update_move_drag(&mut self, pointer: egui::Pos2, body: Rect, content: Rect) {
         // Auto-scroll already ran for this frame before the view was resolved in `ui()`. The
         // pointer-to-time mapping below uses that same scroll offset, so preview and commit agree.
         let Some(mut drag) = self.move_drag.take() else {
@@ -2873,8 +2905,11 @@ impl Timeline {
         // Time offset from the gesture start. The view may have auto-scrolled under the pointer,
         // so the scroll delta is added: a still pointer over a scrolling view moves the material
         // forward by exactly the scrolled distance.
+        // Once the pointer passes either content edge, auto-scroll carries the movement. Clamp the
+        // coordinate used for time so the drag stops exactly when scrolling reaches its limit.
+        let effective_x = pointer.x.clamp(content.left(), content.right());
         let pointer_dx =
-            (pointer.x - drag.start_pointer.x + (self.scroll.x - drag.start_scroll_x)) as f64;
+            (effective_x - drag.start_pointer.x + (self.scroll.x - drag.start_scroll_x)) as f64;
         // Target start = original start + time offset, never below zero. With several selected
         // clips the earliest one limits the whole group, preserving their relative spacing.
         let rate = self.model.frame_rate.rate().to_f64_lossy();
@@ -2885,7 +2920,7 @@ impl Timeline {
             .filter_map(|item| self.frame_of(item.start))
             .min()
             .unwrap_or(0);
-        let raw_delta = raw_delta.max(-earliest);
+        let raw_delta = raw_delta.clamp(-earliest, self.max_move_delta(&drag));
         // When the pointer travels further left than the clamped time allows, keep the ghost on
         // the legal boundary by shifting it right by the leftover screen distance.
         let clamped_pointer_dx = raw_delta as f64 * self.zoom as f64 / rate;
@@ -3120,14 +3155,14 @@ impl Timeline {
         drag.validation_error = None;
         drag.target_positions = plan.positions;
         drag.push = plan.push;
-        drag.plan = plan.moves;
-        // When tail snapping changes the effective offset, show the guide at the actual landing
-        // time rather than at the raw pointer-snap candidate.
+        // When tail snapping changes the effective offset, the guide marks the absolute landing
+        // time of the single moved clip, not its displacement from the grab.
         self.snap_guide = if plan.delta_frames == delta {
             guide
         } else {
-            Some(self.model.frame_rate.time_of_frame(plan.delta_frames))
+            plan.moves.first().map(|(_, _, start)| *start)
         };
+        drag.plan = plan.moves;
     }
 
     /// Build the exact Engine batch for a move: the dragged clips plus every clip they displace.
@@ -3549,13 +3584,13 @@ impl Timeline {
         }
         if self.move_drag.is_some() {
             if let Some(pos) = response.interact_pointer_pos() {
-                self.update_move_drag(pos, body);
+                self.update_move_drag(pos, body, content);
             }
         }
         if self.trim_drag.is_some()
             && let Some(pos) = response.interact_pointer_pos()
         {
-            self.update_trim_drag(pos, body);
+            self.update_trim_drag(pos, body, content);
         }
 
         if response.drag_stopped() {
@@ -4169,7 +4204,7 @@ impl Timeline {
         let canvas = l.canvas;
         let viewport = Self::content_viewport(l, body);
         let content_h = self.canvas_content_height();
-        let content_w = self.canvas_content_width();
+        let content_w = self.canvas_content_width(l);
         if content_h > viewport.height() {
             let bar = Rect::from_min_max(
                 egui::pos2(canvas.right() - SCROLLBAR_W, canvas.top()),
@@ -4181,7 +4216,7 @@ impl Timeline {
             let id = ui.make_persistent_id("tl-scroll-v");
             let response = ui.interact(hit, id, Sense::drag());
             if response.dragged() {
-                let max = self.max_scroll(viewport).y.max(1.0);
+                let max = self.max_scroll(l, viewport).y.max(1.0);
                 let travel = (bar.height() - thumb.height()).max(1.0);
                 self.scroll.y += response.drag_delta().y / travel * max;
             }
@@ -4198,12 +4233,12 @@ impl Timeline {
             let id = ui.make_persistent_id("tl-scroll-h");
             let response = ui.interact(hit, id, Sense::drag());
             if response.dragged() {
-                let max = self.max_scroll(viewport).x.max(1.0);
+                let max = self.max_scroll(l, viewport).x.max(1.0);
                 let travel = (bar.width() - thumb.width()).max(1.0);
                 self.scroll.x += response.drag_delta().x / travel * max;
             }
         }
-        let max = self.max_scroll(viewport);
+        let max = self.max_scroll(l, viewport);
         self.scroll = Vec2::new(
             self.scroll.x.clamp(0.0, max.x),
             self.scroll.y.clamp(0.0, max.y),
@@ -4786,16 +4821,16 @@ mod tests {
         let l = layout(rect());
         let body = t.body_rect(l.underlay);
         let viewport = Timeline::content_viewport(&l, body);
-        let max = t.max_scroll(viewport);
-        // The horizontal canvas includes the fixed blank tail to the right of the material.
-        let content_w = t.model.content_width(t.zoom) + Timeline::CANVAS_TAIL_W;
+        let max = t.max_scroll(&l, viewport);
+        // The cover counts before time zero and the blank tail counts after the material.
+        let content_w = COVER_W + t.model.content_width(t.zoom) + Timeline::CANVAS_TAIL_W;
         assert!((max.x - (content_w - viewport.width()).max(0.0)).abs() < 0.01);
 
         // In the real card the canvas is much shorter than the sample lanes; a short viewport must scroll.
         let short = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1200.0, 300.0));
         let l = layout(short);
         let small = Timeline::content_viewport(&l, t.body_rect(l.underlay));
-        let max = t.max_scroll(small);
+        let max = t.max_scroll(&l, small);
         assert!(
             max.y > 0.0,
             "the sample tracks overflow a {small:?} viewport"
@@ -4833,7 +4868,7 @@ mod tests {
         };
         wheel(&ctx, &mut t, -10_000.0);
         assert!(
-            (t.scroll.y - t.max_scroll(viewport).y).abs() < 0.5,
+            (t.scroll.y - t.max_scroll(&l, viewport).y).abs() < 0.5,
             "the wheel must stop at the viewport max, scroll.y={}",
             t.scroll.y
         );
@@ -4858,7 +4893,7 @@ mod tests {
         let l = layout(screen);
         let body = t.body_rect(l.underlay);
         let viewport = Timeline::content_viewport(&l, body);
-        t.scroll.y = t.max_scroll(viewport).y;
+        t.scroll.y = t.max_scroll(&l, viewport).y;
         frame(&ctx, &mut t, screen, Vec::new());
 
         let rows = t.lane_rows(body);
@@ -4893,7 +4928,7 @@ mod tests {
         let l = layout(screen);
         let body = t.body_rect(l.underlay);
         let viewport = Timeline::content_viewport(&l, body);
-        t.scroll.x = t.max_scroll(viewport).x;
+        t.scroll.x = t.max_scroll(&l, viewport).x;
         frame(&ctx, &mut t, screen, Vec::new());
 
         let last_end = t
@@ -4904,20 +4939,11 @@ mod tests {
             .map(|clip| clip.end())
             .fold(0.0f64, f64::max);
         let last_x = time_to_x(l.canvas.left(), t.view_start(), t.zoom, last_end);
-        // At the maximum scroll the final clip end is fully visible inside the viewport.
+        assert!(t.scroll.x > 0.0, "the project must overflow the viewport");
         assert!(
-            last_x <= viewport.right() + 0.5,
-            "the final clip end {last_x} must be inside {}",
-            viewport.right()
-        );
-        assert!(
-            last_x >= viewport.left(),
-            "the final clip end {last_x} must be right of {}",
-            viewport.left()
-        );
-        assert!(
-            last_x <= viewport.right() + 0.5,
-            "the final clip must not run under the vertical scrollbar"
+            (viewport.right() - last_x - 180.0).abs() < 0.5,
+            "at maximum scroll the last clip must have the full 180 pt tail (was {} pt)",
+            viewport.right() - last_x,
         );
     }
 
@@ -4966,15 +4992,15 @@ mod tests {
         let l = layout(rect());
         let body = t.body_rect(l.underlay);
         let viewport = Timeline::content_viewport(&l, body);
-        let material_w = t.model.content_width(t.zoom);
+        let material_w = COVER_W + t.model.content_width(t.zoom);
         assert_eq!(
-            t.canvas_content_width(),
+            t.canvas_content_width(&l),
             material_w + Timeline::CANVAS_TAIL_W,
             "the tail is appended after the material"
         );
         // The extra scroll room is exactly the part of the tail that does not fit, so the last
         // material pixel can still be brought to the left of the vertical scrollbar.
-        let tail_room = t.max_scroll(viewport).x - (material_w - viewport.width()).max(0.0);
+        let tail_room = t.max_scroll(&l, viewport).x - (material_w - viewport.width()).max(0.0);
         assert!(
             (tail_room - Timeline::CANVAS_TAIL_W).abs() < 0.01,
             "scrolling exposes the tail: {tail_room} vs {}",
@@ -5006,7 +5032,7 @@ mod tests {
             .expect("main");
         // Ensure the main lane is visible: scroll to the bottom.
         let viewport = Timeline::content_viewport(&l, body);
-        t.scroll.y = t.max_scroll(viewport).y;
+        t.scroll.y = t.max_scroll(&l, viewport).y;
         let mut out = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -5100,7 +5126,7 @@ mod tests {
             .expect("main");
         // Scroll so the main lane is comfortably inside the card.
         let viewport = Timeline::content_viewport(&l, body);
-        t.scroll.y = t.max_scroll(viewport).y;
+        t.scroll.y = t.max_scroll(&l, viewport).y;
         frame(&ctx, &mut t, screen, Vec::new());
         let rows = t.lane_rows(body);
         let main_rect =
@@ -7889,13 +7915,14 @@ mod tests {
         assert!(drag.new_track.is_none(), "no lane is created");
     }
 
-    /// The floating preview follows the pointer 1:1 in both axes with the grab offset preserved:
-    /// it is not pulled to a lane centre or a gap centre.
+    /// At a frame-aligned displacement the preview keeps the grab offset in both axes. In
+    /// particular it is not pulled to a lane centre or a gap centre.
     #[test]
     fn drag_preview_follows_the_pointer_in_both_axes() {
         let ctx = egui::Context::default();
         let screen = cross_track_screen();
         let mut t = insertion_timeline();
+        t.snap = false;
         frame(&ctx, &mut t, screen, Vec::new());
         let l = layout(screen);
         let body = t.body_rect(l.underlay);
@@ -7904,7 +7931,7 @@ mod tests {
         // Grab the clip header, then move diagonally: the pointer y is below the lane centre, so a
         // lane-snapped preview would differ from a pointer-anchored one.
         let start = egui::pos2(base.x, rows[1].top() + 8.0);
-        let to = egui::pos2(start.x + 37.0, rows[1].top() + 34.0);
+        let to = egui::pos2(start.x + t.zoom, rows[1].top() + 34.0);
         press_at(&ctx, &mut t, screen, start);
         let input = egui::RawInput {
             screen_rect: Some(screen),
@@ -10486,7 +10513,8 @@ mod tests {
         track.add_clip(model::Clip::new(model::TrackKind::Audio, "a.wav", 0.0, 2.0));
         model.tracks.push(track);
         let mut t = Timeline::from_model(model);
-        let base_canvas = t.canvas_content_width();
+        let l = layout(screen);
+        let base_canvas = t.canvas_content_width(&l);
         frame(&ctx, &mut t, screen, Vec::new());
         let start = clip_body_pos(&t, screen, 0, 0, 20.0);
         press_at(&ctx, &mut t, screen, start);
@@ -10501,7 +10529,7 @@ mod tests {
             "the short project scrolls past its 2 s end"
         );
         assert!(
-            t.canvas_content_width() > base_canvas,
+            t.canvas_content_width(&l) > base_canvas,
             "the presentation canvas extended during the drag"
         );
         // The real project duration is untouched by the temporary canvas.
@@ -10642,83 +10670,384 @@ mod tests {
         release_at(&ctx, &mut t, screen, edge);
     }
 
-    /// Trimming an edge near the left edge also auto-scrolls, and the trimmed edge follows the
-    /// moving view rather than lagging behind it.
+    /// The left trim must actually grow as it scrolls, then stop with its in edge at time zero.
     #[test]
     fn trimming_scrolls_with_the_left_edge() {
         let ctx = egui::Context::default();
-        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
-        let mut model = model::TimelineModel::empty();
-        model.duration = 120.0;
-        let mut track = model::Track::new("Audio");
-        track.add_clip(model::Clip::new(model::TrackKind::Audio, "a.wav", 0.0, 4.0));
-        model.tracks.push(track);
-        let mut t = Timeline::from_model(model);
-        t.scroll.x = 50.0;
-        t.selection.select_only(cid(&t, 0, 0));
-        frame(&ctx, &mut t, screen, Vec::new());
-        let l = layout(screen);
-        let body = t.body_rect(l.underlay);
-        let viewport = Timeline::content_viewport(&l, body);
-        let start = trim_edge_pos(&t, screen, 0, 0, true);
-        let edge = egui::pos2(viewport.left() + 2.0, start.y);
-        press_at(&ctx, &mut t, screen, start);
-        move_pointer(&ctx, &mut t, screen, edge);
-        move_pointer(&ctx, &mut t, screen, edge);
-        assert!(t.scroll.x < 50.0, "trimming auto-scrolls left");
-        assert!(t.trim_drag.as_ref().is_some_and(|drag| drag.valid));
-        release_at(&ctx, &mut t, screen, edge);
-    }
-
-    /// Image and text clips trim both ways; video clips stop at the media and neighbour bounds
-    /// without pushing or covering anything.
-    #[test]
-    fn clips_trim_in_both_directions_within_bounds() {
-        let ctx = egui::Context::default();
-        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
-        // Text clip: unbounded source, neighbour to the right.
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 420.0));
         let mut model = model::TimelineModel::empty();
         model.duration = 20.0;
-        let mut track = model::Track::new("S1");
+        let mut track = model::Track::new("Titles");
+        track.add_clip(model::Clip::new(model::TrackKind::Text, "title", 2.0, 4.0));
+        track.add_clip(model::Clip::new(model::TrackKind::Text, "later", 19.0, 1.0));
+        model.tracks.push(track);
+        let mut t = Timeline::from_model(model);
+        t.snap = false;
+        t.scroll.x = 158.0;
+        t.selection.select_only(cid(&t, 0, 0));
+        frame(&ctx, &mut t, screen, Vec::new());
+        let start = trim_edge_pos(&t, screen, 0, 0, true);
+        let edge = egui::pos2(layout(screen).controls.right() + 2.0, start.y);
+        press_at(&ctx, &mut t, screen, start);
+        move_pointer(&ctx, &mut t, screen, edge);
+        let first = t.model.tracks[0].clips[0].start_time;
+        assert!(
+            Time::ZERO < first && first < Time::secs(2),
+            "first trim: {first:?}"
+        );
+        for _ in 0..60 {
+            move_pointer(&ctx, &mut t, screen, edge);
+        }
+        assert!(t.scroll.x < 158.0, "the view scrolled left with the handle");
+        assert_eq!(t.model.tracks[0].clips[0].start_time, Time::ZERO);
+        let at_limit = t.scroll.x;
+        move_pointer(&ctx, &mut t, screen, edge);
+        assert_eq!(t.scroll.x, at_limit, "the view stops at the trim bound");
+        release_at(&ctx, &mut t, screen, edge);
+        let clip = &t.model.tracks[0].clips[0];
+        assert_eq!(clip.start_time, Time::ZERO);
+        assert_eq!(clip.duration_time, Time::secs(6));
+    }
+
+    #[test]
+    fn text_trim_reaches_the_neighbour_without_moving_it() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 420.0));
+        let mut model = model::TimelineModel::empty();
+        model.duration = 7.0;
+        let mut track = model::Track::new("Titles");
         track.add_clip(model::Clip::new(model::TrackKind::Text, "t", 2.0, 2.0));
         track.add_clip(model::Clip::new(model::TrackKind::Text, "n", 6.0, 1.0));
         model.tracks.push(track);
         let mut t = Timeline::from_model(model);
         t.selection.select_only(cid(&t, 0, 0));
         frame(&ctx, &mut t, screen, Vec::new());
-        // Out edge extends up to the neighbour but never past it.
         let out = trim_edge_pos(&t, screen, 0, 0, false);
+        let to = egui::pos2(screen.right() - SCROLLBAR_W - 2.0, out.y);
         press_at(&ctx, &mut t, screen, out);
-        move_pointer(&ctx, &mut t, screen, egui::pos2(out.x + 400.0, out.y));
-        let drag = t.trim_drag.as_ref().expect("trim");
-        let preview_end = drag
-            .delta_frames
-            .checked_add(t.frame_of(drag.original.start_time).unwrap_or(0))
-            .map(|_| ());
-        let _ = preview_end;
-        let clip = &t.model.tracks[0].clips[0];
-        assert!(
-            clip.start + clip.duration <= 6.0 + 1e-6,
-            "the out edge stops at the neighbour, got end {}",
-            clip.start + clip.duration
+        move_pointer(&ctx, &mut t, screen, to);
+        assert_eq!(t.model.tracks[0].clips[0].duration_time, Time::secs(4));
+        let scroll = t.scroll.x;
+        move_pointer(&ctx, &mut t, screen, to);
+        assert_eq!(
+            t.scroll.x, scroll,
+            "the view does not outpace a blocked trim"
         );
-        release_at(&ctx, &mut t, screen, egui::pos2(out.x + 400.0, out.y));
+        release_at(&ctx, &mut t, screen, to);
+        let clips = &t.model.tracks[0].clips;
+        assert_eq!(clips[0].start_time, Time::secs(2));
+        assert_eq!(clips[0].duration_time, Time::secs(4));
+        assert_eq!(clips[1].start_time, Time::secs(6));
+        assert_eq!(clips[1].duration_time, Time::secs(1));
+    }
 
-        // In edge extends left to time zero, leaving the right edge fixed.
+    #[test]
+    fn right_trim_auto_scroll_reaches_the_last_legal_frame() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 420.0));
+        let mut model = model::TimelineModel::empty();
+        let cap = arc_core::time::MAX_SEQUENCE_SECONDS;
+        model.duration = (cap - 6) as f64;
+        let mut track = model::Track::new("Titles");
+        track.add_clip(model::Clip::new(
+            model::TrackKind::Text,
+            "end",
+            (cap - 10) as f64,
+            4.0,
+        ));
+        model.tracks.push(track);
+        let mut t = Timeline::from_model(model);
+        t.snap = false;
         t.selection.select_only(cid(&t, 0, 0));
+        let l = layout(screen);
+        let viewport = Timeline::content_viewport(&l, t.body_rect(l.underlay));
+        t.scroll.x = t.max_scroll(&l, viewport).x;
         frame(&ctx, &mut t, screen, Vec::new());
-        let before = t.model.tracks[0].clips[0].clone();
-        let before_end = before.start + before.duration;
-        let in_edge = trim_edge_pos(&t, screen, 0, 0, true);
-        press_at(&ctx, &mut t, screen, in_edge);
-        move_pointer(&ctx, &mut t, screen, egui::pos2(0.0, in_edge.y));
-        let clip = &t.model.tracks[0].clips[0];
-        assert!(clip.start >= 0.0, "the in edge stops at zero");
+        let start = trim_edge_pos(&t, screen, 0, 0, false);
+        let edge = egui::pos2(viewport.right() - 2.0, start.y);
+        press_at(&ctx, &mut t, screen, start);
+        move_pointer(&ctx, &mut t, screen, edge);
+        let first = t.model.tracks[0].clips[0].duration_time;
+        assert!(Time::secs(4) < first && first < Time::secs(10));
+        let scroll = t.scroll.x;
+        for _ in 0..100 {
+            move_pointer(&ctx, &mut t, screen, edge);
+        }
         assert!(
-            (clip.start + clip.duration - before_end).abs() < 1e-6,
-            "the other edge stays fixed"
+            t.scroll.x > scroll,
+            "holding the trim at the edge advances the view"
         );
-        release_at(&ctx, &mut t, screen, egui::pos2(0.0, in_edge.y));
+        assert_eq!(t.model.tracks[0].clips[0].duration_time, Time::secs(10));
+        let at_limit = t.scroll.x;
+        move_pointer(&ctx, &mut t, screen, edge);
+        assert_eq!(t.scroll.x, at_limit);
+        release_at(&ctx, &mut t, screen, edge);
+        let clip = &t.model.tracks[0].clips[0];
+        assert_eq!(clip.start_time, Time::secs(cap - 10));
+        assert_eq!(clip.duration_time, Time::secs(10));
+    }
+
+    #[test]
+    fn right_auto_scroll_stops_after_one_viewport_of_extension() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 420.0));
+        let mut model = model::TimelineModel::empty();
+        model.duration = 2.0;
+        let mut track = model::Track::new("Audio");
+        track.add_clip(model::Clip::new(model::TrackKind::Audio, "a.wav", 0.0, 2.0));
+        model.tracks.push(track);
+        let mut t = Timeline::from_model(model);
+        t.zoom = 58.0;
+        t.snap = false;
+        frame(&ctx, &mut t, screen, Vec::new());
+        let start = clip_body_pos(&t, screen, 0, 0, 20.0);
+        press_at(&ctx, &mut t, screen, start);
+        let edge = egui::pos2(screen.right() - SCROLLBAR_W - 2.0, start.y);
+        move_pointer(&ctx, &mut t, screen, edge);
+        move_pointer(&ctx, &mut t, screen, edge);
+        // A short canvas fits the viewport at rest. Adding one viewport leaves exactly its
+        // original width as travel: 72 pt cover + 116 pt material + 180 pt tail.
+        let stop = 368.0;
+        assert!(
+            t.scroll.x > 0.0 && t.scroll.x < stop,
+            "scroll must start gradually"
+        );
+        for _ in 0..160 {
+            move_pointer(&ctx, &mut t, screen, edge);
+        }
+        assert_eq!(t.scroll.x, stop);
+        for _ in 0..8 {
+            move_pointer(&ctx, &mut t, screen, edge);
+            assert_eq!(
+                t.scroll.x, stop,
+                "holding at the edge does not extend the limit"
+            );
+        }
+        assert_eq!(
+            t.model.duration, 2.0,
+            "temporary space is not project duration"
+        );
+        release_at(&ctx, &mut t, screen, edge);
+        let rate = t.model.frame_rate;
+        let expected_frames =
+            (((edge.x - start.x + stop) / 58.0) as f64 * rate.rate().to_f64_lossy()).round() as i64;
+        let clip = &t.model.tracks[0].clips[0];
+        assert_eq!(clip.start_time, rate.time_of_frame(expected_frames));
+        assert_eq!(clip.duration_time, Time::secs(2));
+        assert_eq!(t.drag_extra_width, 0.0);
+    }
+
+    #[test]
+    fn stills_and_titles_extend_left_while_media_respects_source_zero() {
+        for kind in [
+            model::TrackKind::Text,
+            model::TrackKind::Image,
+            model::TrackKind::Video,
+            model::TrackKind::Audio,
+        ] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 420.0));
+            let mut model = model::TimelineModel::empty();
+            model.duration = 6.0;
+            let mut track = model::Track::new("Track");
+            track.add_clip(model::Clip::new(kind, "clip", 4.0, 2.0));
+            model.tracks.push(track);
+            let mut t = Timeline::from_model(model);
+            t.zoom = 58.0;
+            t.snap = false;
+            t.selection.select_only(cid(&t, 0, 0));
+            frame(&ctx, &mut t, screen, Vec::new());
+            let edge = trim_edge_pos(&t, screen, 0, 0, true);
+            let to = edge - egui::vec2(116.0, 0.0);
+            let state = |t: &Timeline| {
+                let c = &t.model.tracks[0].clips[0];
+                (c.start_time, c.duration_time, c.source_in)
+            };
+            let original = (Time::secs(4), Time::secs(2), Time::ZERO);
+            let static_source = matches!(kind, model::TrackKind::Text | model::TrackKind::Image);
+            let expected = if static_source {
+                (Time::secs(2), Time::secs(4), Time::ZERO)
+            } else {
+                original
+            };
+            assert_eq!(state(&t), original);
+            press_at(&ctx, &mut t, screen, edge);
+            move_pointer(&ctx, &mut t, screen, to);
+            assert_eq!(
+                state(&t),
+                expected,
+                "{kind:?} preview after dragging left 2 s"
+            );
+            release_at(&ctx, &mut t, screen, to);
+            assert_eq!(state(&t), expected, "{kind:?} commits the exact preview");
+            assert_eq!(
+                t.session.as_ref().expect("session").borrow().can_undo(),
+                static_source
+            );
+            if static_source {
+                t.undo_history();
+                assert_eq!(state(&t), original);
+                t.redo_history();
+                assert_eq!(state(&t), expected);
+            }
+        }
+    }
+
+    /// Check painted ticks and clips, then click in the pixels formerly reserved for the cover.
+    #[test]
+    fn ruler_and_clips_share_the_space_reclaimed_from_the_cover() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 420.0));
+        let mut model = model::TimelineModel::empty();
+        model.frame_rate = FrameRate::Fps24;
+        model.duration = 20.0;
+        let mut track = model::Track::new("Titles");
+        track.add_clip(model::Clip::new(model::TrackKind::Text, "title", 1.0, 3.0));
+        track.add_clip(model::Clip::new(model::TrackKind::Text, "later", 19.0, 1.0));
+        model.tracks.push(track);
+        let mut t = Timeline::from_model(model);
+        t.zoom = 80.0;
+        t.model.playhead = 2.0;
+        let l = layout(screen);
+        let left = l.controls.right();
+        let has_tick = |out: &egui::FullOutput, x: f32, color| {
+            out.shapes.iter().any(|c| {
+                matches!(&c.shape, egui::Shape::LineSegment { points: [a, b], stroke }
+                    if (a.x - x).abs() < 0.1 && (b.x - x).abs() < 0.1
+                        && b.y == l.ruler.bottom() && stroke.color == color
+                        && c.clip_rect.left() <= x)
+            })
+        };
+        t.scroll.x = 36.0;
+        let partial = frame_mod(&ctx, &mut t, screen, Vec::new(), egui::Modifiers::NONE);
+        assert!(
+            has_tick(&partial, left + 36.0, draw::TICK),
+            "time zero follows the partially visible cover"
+        );
+        click(
+            &ctx,
+            &mut t,
+            screen,
+            egui::pos2(left + 20.0, l.ruler.center().y),
+        );
+        assert_eq!(t.model.playhead, 2.0, "the cover is not a seek target");
+
+        t.scroll.x = 138.0;
+        let full = frame_mod(&ctx, &mut t, screen, Vec::new(), egui::Modifiers::NONE);
+        let x = left + 14.0; // 72 pt of cover + 80 pt of time - 138 pt of scroll
+        assert!(
+            has_tick(&full, x, draw::TICK),
+            "the 1 s tick is inside the reclaimed space"
+        );
+        assert!(
+            full.shapes.iter().any(|c| {
+                matches!(&c.shape, egui::Shape::Rect(r)
+                if (r.rect.left() - x).abs() < 0.1 && (r.rect.width() - 240.0).abs() < 0.1
+                    && r.fill == model::TrackKind::Text.clip_color() && c.clip_rect.left() <= x)
+            }),
+            "the 1 s clip begins at the same pixel as the tick"
+        );
+        click(&ctx, &mut t, screen, egui::pos2(x, l.ruler.center().y));
+        assert_eq!(t.model.playhead, 1.0);
+        let playhead = painted_playhead(&ctx, &mut t, screen, Vec::new());
+        assert!((playhead.line_x - x).abs() < 0.1 && (playhead.handle_x - x).abs() < 0.1);
+        let title = cid(&t, 0, 0);
+        let hit = clip_body_pos(&t, screen, 0, 0, 24.0);
+        assert!(
+            hit.x < left + 72.0,
+            "the clip click is inside the reclaimed space"
+        );
+        click(&ctx, &mut t, screen, hit);
+        assert!(t.selection.is_primary(&title));
+
+        // Frame mode must keep the intervening ticks when the preceding label is offscreen.
+        t.zoom = 240.0;
+        t.scroll.x = 95.0;
+        let frames = frame_mod(&ctx, &mut t, screen, Vec::new(), egui::Modifiers::NONE);
+        assert!(
+            has_tick(&frames, left + 7.0, draw::FAINT),
+            "frame 3 is visible just right of the controls"
+        );
+    }
+
+    #[test]
+    fn multi_selection_ghosts_land_at_their_painted_times() {
+        for new_track in [false, true] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1800.0, 420.0));
+            let mut model = model::TimelineModel::empty();
+            model.frame_rate = FrameRate::Fps24;
+            model.duration = 6.0;
+            let mut track = model::Track::new("Titles");
+            track.user_created = true;
+            track.add_clip(model::Clip::new(model::TrackKind::Text, "a", 1.0, 1.0));
+            track.add_clip(model::Clip::new(model::TrackKind::Text, "b", 5.0, 1.0));
+            model.tracks.push(track);
+            let (mut project, _) = model.to_project();
+            let ids = [
+                ClipId::parse("cl_first").expect("id"),
+                ClipId::parse("cl_second").expect("id"),
+            ];
+            let clips = &mut project
+                .sequences
+                .get_mut(&project.settings.sequence)
+                .unwrap()
+                .tracks[0]
+                .clips;
+            clips[0].id = ids[0].clone();
+            clips[1].id = ids[1].clone();
+            let mut t = Timeline::from_project_parts(
+                model,
+                project,
+                vec![ids.iter().cloned().map(Some).collect()],
+            );
+            t.zoom = 240.0;
+            t.snap = false;
+            t.selection.replace(ids.to_vec(), Some(ids[1].clone()));
+            frame(&ctx, &mut t, screen, Vec::new());
+            let l = layout(screen);
+            let body = t.body_rect(l.underlay);
+            let row = t.lane_rows(body)[0];
+            let from = clip_body_pos(&t, screen, 0, 1, 24.0);
+            let dy = if new_track { -row.height() } else { 4.0 };
+            let to = from + egui::vec2(244.0, dy); // rounds to 24 frames, not 244 pt
+            press_at(&ctx, &mut t, screen, from);
+            let out = frame_mod(
+                &ctx,
+                &mut t,
+                screen,
+                vec![egui::Event::PointerMoved(to)],
+                egui::Modifiers::NONE,
+            );
+            let mut xs: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Rect(r)
+                        if r.stroke.color == Color32::WHITE && r.stroke.width == 1.5 =>
+                    {
+                        Some(r.rect.left())
+                    }
+                    _ => None,
+                })
+                .collect();
+            xs.sort_by(f32::total_cmp);
+            let origin = l.controls.right() + 72.0;
+            assert_eq!(
+                xs,
+                [origin + 480.0, origin + 1440.0],
+                "white ghosts, new lane: {new_track}"
+            );
+            release_at(&ctx, &mut t, screen, to);
+            assert_eq!(t.model.tracks.len(), if new_track { 2 } else { 1 });
+            for (id, expected) in ids.iter().zip([2, 6]) {
+                let r = t.clip_ref(id).expect("the moved clip is still present");
+                assert_eq!(
+                    t.model.tracks[r.track].clips[r.clip].start_time,
+                    Time::secs(expected)
+                );
+            }
+        }
     }
 
     /// The auto-scroll speed ramps with edge proximity and keeps moving while the pointer rests
@@ -11608,7 +11937,7 @@ mod tests {
 
         for zoom in [MIN_ZOOM, 58.0, 120.0, 480.0, t.max_zoom()] {
             t.zoom = zoom;
-            let max = t.max_scroll(Timeline::content_viewport(&l, body)).x;
+            let max = t.max_scroll(&l, Timeline::content_viewport(&l, body)).x;
             // Place the playhead at 25 %, 50 % and 75 % of the visible canvas width, which stays
             // inside the view even at the extreme zoom levels.
             for fraction in [0.25f64, 0.5, 0.75] {
@@ -11647,7 +11976,7 @@ mod tests {
         let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
         let l = layout(screen);
         let max = t
-            .max_scroll(Timeline::content_viewport(&l, t.body_rect(l.underlay)))
+            .max_scroll(&l, Timeline::content_viewport(&l, t.body_rect(l.underlay)))
             .x;
         assert!(max > 400.0);
         painted_playhead(&ctx, &mut t, screen, Vec::new());

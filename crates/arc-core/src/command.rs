@@ -807,31 +807,21 @@ pub fn apply_command(
             ripple,
         } => {
             let to = to.resolve(rate).map_err(|e| e.at("to"))?;
-            // An outward trim grows the source range. `validate_clip` can only compare that range
-            // against a probed media duration; when the asset has no probe data the duration is
-            // unknown and must not be treated as infinitely extendable. Stills and titles have no
-            // source duration, so they are exempt. Inward trims stay allowed: they cannot invent
-            // media, and the in-edge is bounded by `source_in >= 0` in the resulting validation.
-            let unknown_duration = if *edge == Edge::Out {
-                let seq = p.sequence().ok_or_else(|| {
-                    err(ErrorKind::InvalidCommand, "project has no active sequence")
-                })?;
-                let (ti, ci) = locate(seq, clip)?;
-                let c = seq
-                    .tracks
-                    .get(ti)
-                    .and_then(|track| track.clips.get(ci))
-                    .ok_or_else(|| err(ErrorKind::UnknownClip, "clip vanished"))?;
-                c.asset.as_ref().is_some_and(|asset_id| {
-                    p.assets
-                        .get(asset_id)
-                        .is_some_and(|asset| asset.kind != AssetKind::Image && asset.probe.is_none())
-                })
-            } else {
-                false
-            };
-            let seq = seq_mut(p)?;
+            let seq = p
+                .sequence()
+                .ok_or_else(|| err(ErrorKind::InvalidCommand, "project has no active sequence"))?;
             let (ti, ci) = locate(seq, clip)?;
+            // Only time-varying media has a source timeline. Titles and stills can grow into
+            // blank timeline space without moving their source position. Unprobed media still has
+            // a source position, but cannot prove that a rightward extension is available.
+            let source = seq.tracks[ti].clips[ci]
+                .asset
+                .as_ref()
+                .and_then(|id| p.assets.get(id))
+                .filter(|asset| asset.kind != AssetKind::Image);
+            let has_source_range = source.is_some();
+            let unknown_duration = source.is_some_and(|asset| asset.probe.is_none());
+            let seq = seq_mut(p)?;
             // The lock check keeps its existing precedence over the new source bound.
             ensure_unlocked(seq, ti)?;
             let t = seq
@@ -881,8 +871,10 @@ pub fn apply_command(
                         )
                         .at("to"));
                     }
-                    let shift = to.checked_sub(c.start)?; // timeline delta
-                    c.source_in = c.source_in.checked_add(shift.checked_mul(c.speed)?)?;
+                    if has_source_range {
+                        let shift = to.checked_sub(c.start)?;
+                        c.source_in = c.source_in.checked_add(shift.checked_mul(c.speed)?)?;
+                    }
                     c.start = to;
                     c.duration = old_end.checked_sub(to)?;
                     sort_track(t);

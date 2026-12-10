@@ -24,7 +24,7 @@ use model::TimelineModel;
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Width of the left track-control column, in points.
 pub const CONTROL_W: f32 = 112.0;
@@ -717,6 +717,13 @@ pub struct Timeline {
     /// Decoder workers and texture caches; created on the first painted frame so an unpainted
     /// timeline (tests, headless use) never starts threads.
     media: Option<MediaHub>,
+    /// Extra right-hand canvas while a drag auto-scrolls past the project end. Presentation only:
+    /// it never changes the project duration, and it resets when the gesture ends.
+    drag_extra_width: f32,
+    /// Instant of the previous auto-scroll tick, for elapsed-time-based speed.
+    last_scroll_tick: Option<Instant>,
+    /// True when the previous frame hit the legal time ceiling and stopped requesting repaints.
+    scroll_at_limit: bool,
 }
 
 impl std::fmt::Debug for Timeline {
@@ -757,6 +764,9 @@ impl Clone for Timeline {
             link: self.link,
             // The clone starts its own decode workers on its first painted frame.
             media: None,
+            drag_extra_width: 0.0,
+            last_scroll_tick: None,
+            scroll_at_limit: false,
         }
     }
 }
@@ -782,6 +792,9 @@ impl Default for Timeline {
             snap: true,
             link: false,
             media: None,
+            drag_extra_width: 0.0,
+            last_scroll_tick: None,
+            scroll_at_limit: false,
         }
     }
 }
@@ -1133,7 +1146,7 @@ impl Timeline {
         if self.model.tracks.is_empty() {
             return 0.0;
         }
-        self.model.content_width(self.zoom) + Self::CANVAS_TAIL_W
+        self.model.content_width(self.zoom) + Self::CANVAS_TAIL_W + self.drag_extra_width
     }
 
     /// Scrollable canvas height: the lane stack plus the blank operation band at both ends.
@@ -1157,6 +1170,13 @@ impl Timeline {
         )
     }
 
+    /// Drop the temporary auto-scroll canvas and its timing state when the gesture ends.
+    fn end_drag_scroll_state(&mut self) {
+        self.drag_extra_width = 0.0;
+        self.last_scroll_tick = None;
+        self.scroll_at_limit = false;
+    }
+
     /// Right-edge auto-scroll while a move is in flight. The scroll advances before the frame's
     /// time mapping, so the material stays under the pointer and its target time grows with the
     /// view. Speed ramps up as the pointer nears the edge and keeps running while it rests there,
@@ -1174,19 +1194,67 @@ impl Timeline {
         }
         const EDGE_BAND: f32 = 48.0;
         let distance = pointer.x - viewport.right();
-
         if distance < -EDGE_BAND {
+            self.last_scroll_tick = None;
             return;
         }
-        let over = (distance + EDGE_BAND) / EDGE_BAND;
-        let speed = (over.clamp(0.0, 3.0)).powi(2) * 14.0;
-        if speed <= 0.0 {
+        let over = ((distance + EDGE_BAND) / EDGE_BAND).clamp(0.0, 3.0);
+        // Points per second, ramping quadratically with edge proximity. Multiplying by the real
+        // elapsed time keeps the speed identical at 60, 120 or variable frame rates.
+        let speed_pt_per_s = over.powi(2) * 840.0;
+        if speed_pt_per_s <= 0.0 {
             return;
         }
-        self.scroll.x += speed;
+        let now = Instant::now();
+        // Real elapsed time between ticks. The first tick of a gesture falls back to egui's own
+        // frame delta, so a single-frame drag still advances by a frame's worth.
+        let frame_dt = ui.input(|i| i.stable_dt).clamp(1.0 / 240.0, 0.1);
+        let dt = self
+            .last_scroll_tick
+            .map(|last| now.duration_since(last).as_secs_f32().min(0.1))
+            .unwrap_or(frame_dt);
+        self.last_scroll_tick = Some(now);
+        let advance = speed_pt_per_s * dt.max(1.0 / 240.0);
+
+        // The legal ceiling is the Engine's maximum sequence time. Stop scrolling there instead
+        // of extending the canvas forever or asking for repaints that change nothing.
+        let rate = self.model.frame_rate;
+        let ceiling_frames = rate
+            .frame_at(
+                Time::secs(arc_core::time::MAX_SEQUENCE_SECONDS),
+                arc_core::Round::Floor,
+            )
+            .unwrap_or(i64::MAX);
+        let earliest = drag
+            .items
+            .iter()
+            .filter_map(|item| self.frame_of(item.start))
+            .min()
+            .unwrap_or(0);
+        let at_ceiling = earliest.saturating_add(
+            ((self.scroll.x + advance) as f64 / self.zoom as f64 * rate.rate().to_f64_lossy())
+                .round() as i64,
+        ) >= ceiling_frames;
+        if at_ceiling {
+            self.scroll_at_limit = true;
+            return;
+        }
+        self.scroll_at_limit = false;
+
+        // Grow the presentation canvas so the view can keep scrolling past the project end. This
+        // is temporary: the project duration is untouched, and the extra width resets on release.
+        let base = if self.model.tracks.is_empty() {
+            0.0
+        } else {
+            self.model.content_width(self.zoom) + Self::CANVAS_TAIL_W
+        };
+        let needed = self.scroll.x + advance + viewport.width();
+        if needed > base + self.drag_extra_width {
+            self.drag_extra_width = (needed - base).max(self.drag_extra_width);
+        }
+        self.scroll.x += advance;
         // Keep animating while the pointer rests on the edge.
         ui.ctx().request_repaint();
-        let _ = drag;
     }
 
     /// Draw and drive the timeline. `rect` is the timeline card's content area.
@@ -1223,6 +1291,9 @@ impl Timeline {
         // Clamp scroll against the current content, then resolve the view.
         let body = self.body_rect(l.underlay);
         let viewport = Self::content_viewport(&l, body);
+        // Auto-scroll a live move *before* the view is resolved, so the ruler, playhead, clips,
+        // snap guide and hit tests all read the same scroll offset in this frame.
+        self.auto_scroll_during_move(ui, viewport);
         let max = self.max_scroll(viewport);
         self.scroll = Vec2::new(
             self.scroll.x.clamp(0.0, max.x),
@@ -1280,11 +1351,16 @@ impl Timeline {
                 .get(track)
                 .is_some_and(|track| track.muted)
         };
-        // Follow the pointer 1:1 in both axes, keeping the grab offset and the selection's own
-        // layout. When time zero clamps the gesture, `ghost_clamp_x` shifts the preview to the
-        // legal boundary. Past the right edge the ghost is held at the visible edge while the
-        // view auto-scrolls, so the material never disappears behind the scrollbar.
+        // The preview is anchored on the *resolved* target time, not the raw pointer. That is the
+        // single horizontal coordinate the commit will use, so the ghost and the drop can never
+        // disagree, including after auto-scroll, snapping or a tail snap.
         let mut anchor = drag.pointer - drag.grab_offset + egui::vec2(drag.ghost_clamp_x, 0.0);
+        if let Some((_, _, start)) = drag.plan.first()
+            && drag.valid
+        {
+            let snapped_x = origin + ((start.to_f64_lossy() - view_start) as f32 * zoom);
+            anchor.x = snapped_x;
+        }
         let right_limit = content.right() - drag.grab_offset.x - 2.0;
         if anchor.x > right_limit {
             anchor.x = right_limit;
@@ -1942,6 +2018,7 @@ impl Timeline {
     fn cancel_active_gestures(&mut self) -> bool {
         let mut cancelled = false;
         self.snap_guide = None;
+        self.end_drag_scroll_state();
         if self.move_drag.take().is_some() {
             cancelled = true;
         }
@@ -2749,13 +2826,9 @@ impl Timeline {
         });
     }
 
-    fn update_move_drag(&mut self, ui: &Ui, pointer: egui::Pos2, body: Rect, content: Rect) {
-        // Auto-scroll before mapping the pointer to time, so the same frame already accounts for
-        // the advanced view and the material stays under the cursor. It runs while the drag is
-        // still in the field; the local `drag` is taken afterwards.
-        self.auto_scroll_during_move(ui, content);
-        let max = self.max_scroll(content);
-        self.scroll.x = self.scroll.x.clamp(0.0, max.x);
+    fn update_move_drag(&mut self, pointer: egui::Pos2, body: Rect) {
+        // Auto-scroll already ran for this frame before the view was resolved in `ui()`. The
+        // pointer-to-time mapping below uses that same scroll offset, so preview and commit agree.
         let Some(mut drag) = self.move_drag.take() else {
             return;
         };
@@ -3039,8 +3112,24 @@ impl Timeline {
         // Single-clip, same-track overlap uses tail snapping: the clip snaps just after the
         // overlapped neighbour instead of swapping or pushing it. Multi-selection and cross-track
         // moves keep the existing plan.
+        // The tail helper works in absolute timeline time; the rest of this function works with
+        // a relative frame offset from each clip's original start. Convert to absolute, snap, then
+        // convert back, so the two units never mix.
         let (delta_frames, delta) = if drag.items.len() == 1 && shift == 0 {
-            self.same_track_tail_delta(drag, delta_frames)?
+            let item = &drag.items[0];
+            let requested_start = item
+                .start
+                .checked_add(self.model.frame_rate.time_of_frame(delta_frames))
+                .map_err(|_| "Target time is invalid".to_string())?;
+            let tail = self.same_track_tail_time(drag, requested_start)?;
+            let tail_frames = self
+                .frame_of(tail)
+                .ok_or_else(|| "Target time is invalid".to_string())?;
+            let origin_frames = self
+                .frame_of(item.start)
+                .ok_or_else(|| "Target time is invalid".to_string())?;
+            let relative = tail_frames - origin_frames;
+            (relative, self.model.frame_rate.time_of_frame(relative))
         } else {
             (
                 delta_frames,
@@ -3166,18 +3255,10 @@ impl Timeline {
     /// If the requested start overlaps an existing clip B, C's start becomes B's end (snapped
     /// back to a project frame). Later clips are never moved. If the snapped C would overlap
     /// another clip, the drop is invalid and the caller restores the original position.
-    fn same_track_tail_delta(
-        &self,
-        drag: &MoveDrag,
-        requested_frames: i64,
-    ) -> Result<(i64, Time), String> {
+    fn same_track_tail_time(&self, drag: &MoveDrag, requested: Time) -> Result<Time, String> {
         let Some(item) = drag.items.first() else {
-            return Ok((
-                requested_frames,
-                self.model.frame_rate.time_of_frame(requested_frames),
-            ));
+            return Ok(requested);
         };
-        let requested = self.model.frame_rate.time_of_frame(requested_frames);
         let duration = item
             .end
             .checked_sub(item.start)
@@ -3186,10 +3267,7 @@ impl Timeline {
             .checked_add(duration)
             .map_err(|_| "Target time is invalid".to_string())?;
         let Some(track) = self.model.tracks.get(item.r.track) else {
-            return Ok((
-                requested_frames,
-                self.model.frame_rate.time_of_frame(requested_frames),
-            ));
+            return Ok(requested);
         };
         // Pick the first clip whose interval overlaps the requested one. There is no directional
         // preference and no search for another gap: one collision decides one tail snap.
@@ -3203,10 +3281,7 @@ impl Timeline {
             requested < end && requested_end > clip.start_time
         });
         let Some(obstacle) = obstacle else {
-            return Ok((
-                requested_frames,
-                self.model.frame_rate.time_of_frame(requested_frames),
-            ));
+            return Ok(requested);
         };
         let tail = obstacle
             .start_time
@@ -3234,7 +3309,7 @@ impl Timeline {
         if conflicts {
             return Err("目标位置已有素材".into());
         }
-        Ok((tail_frames, tail_time))
+        Ok(tail_time)
     }
 
     /// Engine dry run for one move offset on one target track, memoized per gesture.
@@ -3265,6 +3340,7 @@ impl Timeline {
 
     fn finish_move_drag(&mut self) {
         self.snap_guide = None;
+        self.end_drag_scroll_state();
         let Some(drag) = self.move_drag.take() else {
             return;
         };
@@ -3440,7 +3516,7 @@ impl Timeline {
         }
         if self.move_drag.is_some() {
             if let Some(pos) = response.interact_pointer_pos() {
-                self.update_move_drag(ui, pos, body, content);
+                self.update_move_drag(pos, body);
             }
         }
         if self.trim_drag.is_some()
@@ -10329,6 +10405,125 @@ mod tests {
         t
     }
 
+    /// A real short project — one 2 s clip and a 2 s duration — must still auto-scroll and extend
+    /// its presentation canvas. This is the case a fixed `duration + 180pt` canvas could not serve.
+    #[test]
+    fn a_two_second_project_auto_scrolls_and_extends_its_canvas() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let mut model = model::TimelineModel::empty();
+        model.duration = 2.0;
+        let mut track = model::Track::new("Audio");
+        track.add_clip(model::Clip::new(model::TrackKind::Audio, "a.wav", 0.0, 2.0));
+        model.tracks.push(track);
+        let mut t = Timeline::from_model(model);
+        let base_canvas = t.canvas_content_width();
+        frame(&ctx, &mut t, screen, Vec::new());
+        let start = clip_body_pos(&t, screen, 0, 0, 20.0);
+        press_at(&ctx, &mut t, screen, start);
+        let body = t.body_rect(layout(screen).underlay);
+        let edge = egui::pos2(body.right() - 3.0, start.y);
+        move_pointer(&ctx, &mut t, screen, edge);
+        for _ in 0..6 {
+            move_pointer(&ctx, &mut t, screen, edge);
+        }
+        assert!(
+            t.scroll.x > 0.0,
+            "the short project scrolls past its 2 s end"
+        );
+        assert!(
+            t.canvas_content_width() > base_canvas,
+            "the presentation canvas extended during the drag"
+        );
+        // The real project duration is untouched by the temporary canvas.
+        assert_eq!(t.model.duration, 2.0);
+        let drag = t.move_drag.as_ref().expect("drag");
+        assert!(drag.valid);
+        release_at(&ctx, &mut t, screen, edge);
+        assert_eq!(
+            t.drag_extra_width, 0.0,
+            "the extra canvas resets on release"
+        );
+        // Scrolling never changes a clip's length: only its start moved.
+        let clip = &t.model.tracks[0].clips[0];
+        assert!(
+            (clip.duration - 2.0).abs() < 1e-9,
+            "the clip keeps its 2 s duration, got {}",
+            clip.duration
+        );
+    }
+
+    /// The scroll advance is elapsed-time based, so a slow tick moves further than a fast one.
+    #[test]
+    fn auto_scroll_advance_follows_elapsed_time_not_frame_count() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let mut t = auto_scroll_timeline(58.0);
+        frame(&ctx, &mut t, screen, Vec::new());
+        let start = clip_body_pos(&t, screen, 0, 0, 20.0);
+        press_at(&ctx, &mut t, screen, start);
+        let body = t.body_rect(layout(screen).underlay);
+        let edge = egui::pos2(body.right() - 3.0, start.y);
+        move_pointer(&ctx, &mut t, screen, edge);
+        // Prime at the edge, then force a long tick and compare against a short one.
+        move_pointer(&ctx, &mut t, screen, edge);
+        let before = t.scroll.x;
+        t.last_scroll_tick = Some(Instant::now() - Duration::from_millis(100));
+        move_pointer(&ctx, &mut t, screen, edge);
+        let long_tick = t.scroll.x - before;
+        let before = t.scroll.x;
+        t.last_scroll_tick = Some(Instant::now());
+        move_pointer(&ctx, &mut t, screen, edge);
+        let short_tick = t.scroll.x - before;
+        assert!(
+            long_tick > short_tick,
+            "a 100 ms tick advances further than a ~0 ms tick ({long_tick} vs {short_tick})"
+        );
+        release_at(&ctx, &mut t, screen, edge);
+    }
+
+    /// A clip that does not start at zero moves both ways under the same rules.
+    #[test]
+    fn a_non_zero_start_clip_drags_left_and_right() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let mut model = model::TimelineModel::empty();
+        model.duration = 10.0;
+        let mut track = model::Track::new("Audio");
+        track.add_clip(model::Clip::new(model::TrackKind::Audio, "a.wav", 3.0, 2.0));
+        model.tracks.push(track);
+        let mut t = Timeline::from_model(model);
+        frame(&ctx, &mut t, screen, Vec::new());
+        let start = clip_body_pos(&t, screen, 0, 0, 20.0);
+        press_at(&ctx, &mut t, screen, start);
+
+        // Left: the start follows the pointer down toward zero and clamps there.
+        let rows = t.lane_rows(t.body_rect(layout(screen).underlay));
+        move_pointer(&ctx, &mut t, screen, start - egui::vec2(60.0, 0.0));
+        let left_start = t
+            .move_drag
+            .as_ref()
+            .and_then(|d| d.plan.first())
+            .map(|(_, _, s)| s.to_f64_lossy())
+            .expect("left plan");
+        assert!(left_start < 3.0, "the clip moved left, got {left_start}");
+
+        // Right again: it follows back immediately.
+        move_pointer(&ctx, &mut t, screen, start + egui::vec2(60.0, 0.0));
+        let right_start = t
+            .move_drag
+            .as_ref()
+            .and_then(|d| d.plan.first())
+            .map(|(_, _, s)| s.to_f64_lossy())
+            .expect("right plan");
+        assert!(
+            right_start > left_start,
+            "moving right follows immediately ({left_start} -> {right_start})"
+        );
+        let _ = rows;
+        release_at(&ctx, &mut t, screen, start + egui::vec2(60.0, 0.0));
+    }
+
     /// The auto-scroll speed ramps with edge proximity and keeps moving while the pointer rests
     /// on the edge, without the drag being rejected.
     #[test]
@@ -10343,6 +10538,8 @@ mod tests {
         // Just inside the band: some scrolling.
         let body = t.body_rect(layout(screen).underlay);
         let near = egui::pos2(body.right() - 30.0, start.y);
+        // The press frame creates the gesture; scrolling starts from the next update.
+        move_pointer(&ctx, &mut t, screen, near);
         move_pointer(&ctx, &mut t, screen, near);
         let slow = t.scroll.x;
         assert!(slow > 0.0, "entering the band starts scrolling");
@@ -10410,6 +10607,8 @@ mod tests {
                 press_at(&ctx, &mut t, screen, start);
                 let body = t.body_rect(layout(screen).underlay);
                 let edge = egui::pos2(body.right() - 3.0, start.y);
+                // Prime the gesture, then update at the edge.
+                move_pointer(&ctx, &mut t, screen, edge);
                 move_pointer(&ctx, &mut t, screen, edge);
                 let drag = t.move_drag.as_ref().expect("drag");
                 assert!(drag.valid, "zoom {zoom} snap {snap} stays valid");
@@ -10464,6 +10663,7 @@ mod tests {
         let body = t.body_rect(layout(screen).underlay);
         let edge = egui::pos2(body.right() - 4.0, start.y);
         move_pointer(&ctx, &mut t, screen, edge);
+        move_pointer(&ctx, &mut t, screen, edge);
         assert!(t.scroll.x > 0.0);
         frame(
             &ctx,
@@ -10508,6 +10708,7 @@ mod tests {
         // Just past the content's right edge but still inside the window.
         let body = t.body_rect(layout(screen).underlay);
         let overflow = egui::pos2(body.right() - 2.0, start.y);
+        move_pointer(&ctx, &mut t, screen, overflow);
         move_pointer(&ctx, &mut t, screen, overflow);
         let drag = t.move_drag.as_ref().expect("drag stays alive");
         assert!(drag.valid, "the right overflow is not a failure");

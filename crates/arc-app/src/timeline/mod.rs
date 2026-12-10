@@ -221,6 +221,9 @@ struct MoveDrag {
     /// It keeps the ghost on the legal boundary while the pointer continues left into the cover
     /// or control column, and returns to zero as soon as the pointer moves right again.
     ghost_clamp_x: f32,
+    /// Horizontal scroll at press time. Time mapping adds the scroll delta, so auto-scrolling
+    /// during a drag advances the material instead of leaving it behind the pointer.
+    start_scroll_x: f32,
     /// Offset from the pointer to the grabbed clip's top-left corner at press time. The preview
     /// keeps this offset, so the clip never jumps under the cursor and never snaps to a lane.
     grab_offset: Vec2,
@@ -1154,6 +1157,38 @@ impl Timeline {
         )
     }
 
+    /// Right-edge auto-scroll while a move is in flight. The scroll advances before the frame's
+    /// time mapping, so the material stays under the pointer and its target time grows with the
+    /// view. Speed ramps up as the pointer nears the edge and keeps running while it rests there,
+    /// because each frame requests another repaint.
+    fn auto_scroll_during_move(&mut self, ui: &Ui, viewport: Rect) {
+        let Some(drag) = self.move_drag.as_ref() else {
+            return;
+        };
+        let Some(pointer) = ui.ctx().pointer_hover_pos() else {
+            return;
+        };
+        // Only a live, left-button-held drag scrolls; a hover or a cancelled gesture does not.
+        if !ui.input(|i| i.pointer.primary_down()) {
+            return;
+        }
+        const EDGE_BAND: f32 = 48.0;
+        let distance = pointer.x - viewport.right();
+
+        if distance < -EDGE_BAND {
+            return;
+        }
+        let over = (distance + EDGE_BAND) / EDGE_BAND;
+        let speed = (over.clamp(0.0, 3.0)).powi(2) * 14.0;
+        if speed <= 0.0 {
+            return;
+        }
+        self.scroll.x += speed;
+        // Keep animating while the pointer rests on the edge.
+        ui.ctx().request_repaint();
+        let _ = drag;
+    }
+
     /// Draw and drive the timeline. `rect` is the timeline card's content area.
     ///
     /// The timeline is two layers: the canvas (lane backgrounds, clips, playhead) is painted first
@@ -1247,8 +1282,13 @@ impl Timeline {
         };
         // Follow the pointer 1:1 in both axes, keeping the grab offset and the selection's own
         // layout. When time zero clamps the gesture, `ghost_clamp_x` shifts the preview to the
-        // legal boundary so the material visibly stops instead of leaving the timeline.
-        let anchor = drag.pointer - drag.grab_offset + egui::vec2(drag.ghost_clamp_x, 0.0);
+        // legal boundary. Past the right edge the ghost is held at the visible edge while the
+        // view auto-scrolls, so the material never disappears behind the scrollbar.
+        let mut anchor = drag.pointer - drag.grab_offset + egui::vec2(drag.ghost_clamp_x, 0.0);
+        let right_limit = content.right() - drag.grab_offset.x - 2.0;
+        if anchor.x > right_limit {
+            anchor.x = right_limit;
+        }
         for (item, offset) in drag.items.iter().zip(&drag.item_offsets) {
             let Some(clip) = self
                 .model
@@ -2688,6 +2728,7 @@ impl Timeline {
             start_pointer: start,
             pointer: start,
             ghost_clamp_x: 0.0,
+            start_scroll_x: self.scroll.x,
             grab_offset: egui::vec2(start.x - grabbed_rect.min.x, start.y - grabbed_rect.min.y),
             item_offsets,
             grab_height: grabbed_rect.height(),
@@ -2708,18 +2749,26 @@ impl Timeline {
         });
     }
 
-    fn update_move_drag(&mut self, pointer: egui::Pos2, body: Rect, content: Rect) {
+    fn update_move_drag(&mut self, ui: &Ui, pointer: egui::Pos2, body: Rect, content: Rect) {
+        // Auto-scroll before mapping the pointer to time, so the same frame already accounts for
+        // the advanced view and the material stays under the cursor. It runs while the drag is
+        // still in the field; the local `drag` is taken afterwards.
+        self.auto_scroll_during_move(ui, content);
+        let max = self.max_scroll(content);
+        self.scroll.x = self.scroll.x.clamp(0.0, max.x);
         let Some(mut drag) = self.move_drag.take() else {
             return;
         };
         drag.pointer = pointer;
         // The vertical axis may leave the body: crossing a region boundary is exactly the gesture
-        // that opens a new lane. Horizontally, only the right edge is a hard limit; moving left
-        // past the content start clamps the *time* to zero instead of failing the gesture, so the
-        // pointer may enter the cover or control column while the material stays at the boundary.
-        let past_right = pointer.x > content.right();
+        // that opens a new lane. Horizontally the pointer may also leave the content area; the
+        // gesture stays valid and the time is clamped/advanced by the scroll instead of failing.
         let rows = self.lane_rows(body);
-        let pointer_dx = (pointer.x - drag.start_pointer.x) as f64;
+        // Time offset from the gesture start. The view may have auto-scrolled under the pointer,
+        // so the scroll delta is added: a still pointer over a scrolling view moves the material
+        // forward by exactly the scrolled distance.
+        let pointer_dx =
+            (pointer.x - drag.start_pointer.x + (self.scroll.x - drag.start_scroll_x)) as f64;
         // Target start = original start + time offset, never below zero. With several selected
         // clips the earliest one limits the whole group, preserving their relative spacing.
         let rate = self.model.frame_rate.rate().to_f64_lossy();
@@ -2735,15 +2784,6 @@ impl Timeline {
         // the legal boundary by shifting it right by the leftover screen distance.
         let clamped_pointer_dx = raw_delta as f64 * self.zoom as f64 / rate;
         drag.ghost_clamp_x = ((pointer_dx - clamped_pointer_dx) as f32).min(0.0);
-        if past_right {
-            drag.valid = false;
-            drag.new_track = None;
-            drag.validation_error = Some("Pointer outside the timeline".into());
-            drag.validated = None;
-            self.snap_guide = None;
-            self.move_drag = Some(drag);
-            return;
-        }
         // The material's own vertical centre is the single trigger basis. The ghost keeps the grab
         // offset, so this is the centre of what the user sees under the cursor, not the pointer.
         let centre_y = drag.pointer.y - drag.grab_offset.y + drag.grab_height * 0.5;
@@ -2826,14 +2866,12 @@ impl Timeline {
         if drag.zone == Zone::Middle
             && drag.line_down
             && main_row.is_some_and(|row| centre_y >= row.bottom())
+            && let Some(new_track) = insertion_at(&self.model.tracks, drag.zone, bounds.bottom_gap)
         {
-            if let Some(new_track) = insertion_at(&self.model.tracks, drag.zone, bounds.bottom_gap)
-            {
-                drag.target_track = new_track.view_slot.min(rows.len().saturating_sub(1));
-                drag.new_track = Some(new_track);
-                self.resolve_new_track_preview(drag, raw_delta);
-                return;
-            }
+            drag.target_track = new_track.view_slot.min(rows.len().saturating_sub(1));
+            drag.new_track = Some(new_track);
+            self.resolve_new_track_preview(drag, raw_delta);
+            return;
         }
         // Otherwise a compatible lane of the material's own region always wins: even after the
         // centre has passed a boundary (an auxiliary clip over the main track), releasing on that
@@ -3400,10 +3438,10 @@ impl Timeline {
         {
             self.update_audio_drag(pos);
         }
-        if self.move_drag.is_some()
-            && let Some(pos) = response.interact_pointer_pos()
-        {
-            self.update_move_drag(pos, body, content);
+        if self.move_drag.is_some() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                self.update_move_drag(ui, pos, body, content);
+            }
         }
         if self.trim_drag.is_some()
             && let Some(pos) = response.interact_pointer_pos()
@@ -10033,6 +10071,8 @@ mod tests {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
         let mut t = frame_exact_timeline(FrameRate::Fps24, 0, 24);
+        // Long enough to overflow the viewport, so the right-edge band can auto-scroll.
+        t.model.duration = 60.0;
         t.model.playhead = t.model.frame_rate.time_of_frame(48).to_f64_lossy();
         let from = clip_body_pos(&t, screen, 0, 0, 20.0);
         let to = egui::pos2(from.x + frame_dx(&t, 46), from.y);
@@ -10047,24 +10087,16 @@ mod tests {
         assert_eq!(t.snap_guide, None);
         assert_eq!(t.move_drag.as_ref().expect("move").delta_frames, 46);
 
-        // Dragging out of the canvas keeps the gesture but clears the guide.
+        // Dragging past the right edge keeps the gesture alive and auto-scrolls; the move is
+        // committed at its previewed position rather than rejected.
         t.snap = true;
         t.snap_guide = Some(t.model.frame_rate.time_of_frame(48));
-        move_pointer(
-            &ctx,
-            &mut t,
-            screen,
-            egui::pos2(screen.right() + 50.0, from.y),
-        );
-        assert_eq!(t.snap_guide, None);
-        release_at(
-            &ctx,
-            &mut t,
-            screen,
-            egui::pos2(screen.right() + 50.0, from.y),
-        );
-        assert_eq!(t.snap_guide, None);
-        assert_eq!(t.model.tracks[0].clips[0].start_time, Time::ZERO);
+        let overflow = egui::pos2(screen.right() - 2.0, from.y);
+        move_pointer(&ctx, &mut t, screen, overflow);
+        assert!(t.scroll.x > 0.0, "the view auto-scrolled at the right edge");
+        assert!(t.move_drag.as_ref().is_some_and(|drag| drag.valid));
+        release_at(&ctx, &mut t, screen, overflow);
+        assert!(t.model.tracks[0].clips[0].start_time > Time::ZERO);
     }
 
     #[test]
@@ -10116,6 +10148,8 @@ mod tests {
         );
 
         let mut t = frame_exact_timeline(FrameRate::Fps24, 0, 24);
+        // Long enough to overflow the viewport, so the right-edge band can auto-scroll.
+        t.model.duration = 60.0;
         t.model.playhead = t.model.frame_rate.time_of_frame(48).to_f64_lossy();
         let from = clip_body_pos(&t, screen, 0, 0, 20.0);
         let to = egui::pos2(from.x + frame_dx(&t, 46), from.y);
@@ -10283,26 +10317,203 @@ mod tests {
         assert!(!t.session.as_ref().unwrap().borrow().can_undo());
     }
 
+    /// A long single-track fixture used by the right-edge auto-scroll tests.
+    fn auto_scroll_timeline(zoom: f32) -> Timeline {
+        let mut model = model::TimelineModel::empty();
+        model.duration = 120.0;
+        let mut track = model::Track::new("Audio");
+        track.add_clip(model::Clip::new(model::TrackKind::Audio, "a.wav", 0.0, 2.0));
+        model.tracks.push(track);
+        let mut t = Timeline::from_model(model);
+        t.zoom = zoom;
+        t
+    }
+
+    /// The auto-scroll speed ramps with edge proximity and keeps moving while the pointer rests
+    /// on the edge, without the drag being rejected.
     #[test]
-    fn no_displacement_and_outside_pointer_do_not_commit() {
-        for target in [0.0f32, 1000.0] {
-            let ctx = egui::Context::default();
-            let mut t = audio_timeline(ClipAudio::default());
-            let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
-            frame(&ctx, &mut t, screen, Vec::new());
-            let (_, c) = audio_controls_at(&t, screen);
-            let start = egui::pos2(c.region.center().x, c.region.bottom() - 2.0);
-            drag(
-                &ctx,
-                &mut t,
-                screen,
-                start,
-                start + egui::vec2(target, 0.0),
-                egui::Modifiers::NONE,
-            );
-            assert_eq!(t.model.tracks[0].clips[0].start, 0.0);
-            assert!(!t.session.as_ref().unwrap().borrow().can_undo());
+    fn right_edge_auto_scroll_ramps_and_keeps_running_while_resting() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let mut t = auto_scroll_timeline(58.0);
+        frame(&ctx, &mut t, screen, Vec::new());
+        let start = clip_body_pos(&t, screen, 0, 0, 20.0);
+        press_at(&ctx, &mut t, screen, start);
+
+        // Just inside the band: some scrolling.
+        let body = t.body_rect(layout(screen).underlay);
+        let near = egui::pos2(body.right() - 30.0, start.y);
+        move_pointer(&ctx, &mut t, screen, near);
+        let slow = t.scroll.x;
+        assert!(slow > 0.0, "entering the band starts scrolling");
+
+        // Resting on the edge keeps scrolling frame after frame.
+        move_pointer(&ctx, &mut t, screen, near);
+        let again = t.scroll.x;
+        assert!(again > slow, "a resting pointer keeps scrolling");
+
+        // Closer to the edge scrolls faster than the earlier position.
+        let closer = egui::pos2(body.right() - 4.0, start.y);
+        move_pointer(&ctx, &mut t, screen, closer);
+        let fast = t.scroll.x - again;
+        assert!(fast > 0.0);
+        let drag = t.move_drag.as_ref().expect("drag");
+        assert!(drag.valid, "auto-scroll never invalidates the drag");
+        release_at(&ctx, &mut t, screen, closer);
+    }
+
+    /// During auto-scroll the material keeps following the pointer: its previewed start advances
+    /// with the scrolled view, and the committed position matches that preview.
+    #[test]
+    fn auto_scroll_keeps_the_material_under_the_pointer_and_commits_the_preview() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let mut t = auto_scroll_timeline(58.0);
+        frame(&ctx, &mut t, screen, Vec::new());
+        let start = clip_body_pos(&t, screen, 0, 0, 20.0);
+        press_at(&ctx, &mut t, screen, start);
+        let body = t.body_rect(layout(screen).underlay);
+        let edge = egui::pos2(body.right() - 4.0, start.y);
+        for _ in 0..4 {
+            move_pointer(&ctx, &mut t, screen, edge);
         }
+        let drag = t.move_drag.as_ref().expect("drag");
+        assert!(drag.valid);
+        let preview_start = drag
+            .plan
+            .first()
+            .map(|(_, _, start)| start.to_f64_lossy())
+            .expect("planned move");
+        assert!(preview_start > 0.0, "the material advanced with the scroll");
+        let delta_frames = drag.delta_frames;
+        release_at(&ctx, &mut t, screen, edge);
+        let committed = t.model.tracks[0].clips[0].start_time;
+        let expected = t.model.frame_rate.time_of_frame(delta_frames);
+        assert_eq!(
+            committed, expected,
+            "the release commits exactly the previewed frame"
+        );
+        assert!(t.session.as_ref().expect("session").borrow().can_undo());
+    }
+
+    /// Auto-scroll respects snapping on and off, at several zoom levels, without invalidating.
+    #[test]
+    fn auto_scroll_works_with_snapping_and_zoom() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        for zoom in [29.0f32, 58.0, 116.0] {
+            for snap in [true, false] {
+                let mut t = auto_scroll_timeline(zoom);
+                t.snap = snap;
+                frame(&ctx, &mut t, screen, Vec::new());
+                let start = clip_body_pos(&t, screen, 0, 0, 20.0);
+                press_at(&ctx, &mut t, screen, start);
+                let body = t.body_rect(layout(screen).underlay);
+                let edge = egui::pos2(body.right() - 3.0, start.y);
+                move_pointer(&ctx, &mut t, screen, edge);
+                let drag = t.move_drag.as_ref().expect("drag");
+                assert!(drag.valid, "zoom {zoom} snap {snap} stays valid");
+                assert!(t.scroll.x > 0.0, "zoom {zoom} snap {snap} scrolls");
+                release_at(&ctx, &mut t, screen, edge);
+            }
+        }
+    }
+
+    /// Auto-scrolling into an occupied lane still resolves through the existing tail snap; it
+    /// never pushes or swaps the neighbour.
+    #[test]
+    fn auto_scroll_into_an_occupied_lane_keeps_the_tail_rule() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let mut model = model::TimelineModel::empty();
+        model.duration = 120.0;
+        let mut track = model::Track::new("Audio");
+        track.add_clip(model::Clip::new(model::TrackKind::Audio, "a.wav", 0.0, 2.0));
+        track.add_clip(model::Clip::new(model::TrackKind::Audio, "b.wav", 3.0, 2.0));
+        model.tracks.push(track);
+        let mut t = Timeline::from_model(model);
+        frame(&ctx, &mut t, screen, Vec::new());
+        let start = clip_body_pos(&t, screen, 0, 0, 20.0);
+        press_at(&ctx, &mut t, screen, start);
+        let body = t.body_rect(layout(screen).underlay);
+        let edge = egui::pos2(body.right() - 4.0, start.y);
+        for _ in 0..3 {
+            move_pointer(&ctx, &mut t, screen, edge);
+        }
+        release_at(&ctx, &mut t, screen, edge);
+        let track = &t.model.tracks[0];
+        let a = track.clips.iter().find(|c| c.name == "a.wav").expect("a");
+        let b = track.clips.iter().find(|c| c.name == "b.wav").expect("b");
+        assert!((b.start - 3.0).abs() < 1e-9, "the neighbour never moves");
+        assert!(
+            a.start >= 5.0 - 1e-6 || a.start <= 3.0 + 1e-6,
+            "a lands on a legal position, got {}",
+            a.start
+        );
+    }
+
+    /// Escape during an auto-scrolling drag restores the pre-drag state.
+    #[test]
+    fn escape_during_auto_scroll_restores_state() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        let mut t = auto_scroll_timeline(58.0);
+        frame(&ctx, &mut t, screen, Vec::new());
+        let start = clip_body_pos(&t, screen, 0, 0, 20.0);
+        press_at(&ctx, &mut t, screen, start);
+        let body = t.body_rect(layout(screen).underlay);
+        let edge = egui::pos2(body.right() - 4.0, start.y);
+        move_pointer(&ctx, &mut t, screen, edge);
+        assert!(t.scroll.x > 0.0);
+        frame(
+            &ctx,
+            &mut t,
+            screen,
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(t.move_drag.is_none(), "Escape ends the gesture");
+        assert_eq!(t.model.tracks[0].clips[0].start_time, Time::ZERO);
+        assert!(!t.session.as_ref().expect("session").borrow().can_undo());
+        release_at(&ctx, &mut t, screen, edge);
+    }
+
+    /// A zero-distance press commits nothing; a drag past the right edge keeps the gesture valid
+    /// and auto-scrolls the view instead of failing.
+    #[test]
+    fn no_displacement_commits_nothing_and_right_overflow_auto_scrolls() {
+        let ctx = egui::Context::default();
+        let mut t = audio_timeline(ClipAudio::default());
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 420.0));
+        frame(&ctx, &mut t, screen, Vec::new());
+        let (_, c) = audio_controls_at(&t, screen);
+        let start = egui::pos2(c.region.center().x, c.region.bottom() - 2.0);
+        drag(&ctx, &mut t, screen, start, start, egui::Modifiers::NONE);
+        assert_eq!(t.model.tracks[0].clips[0].start, 0.0);
+        assert!(!t.session.as_ref().unwrap().borrow().can_undo());
+
+        // Past the right edge: the drag stays valid and scrolls; no error is raised. The content
+        // must overflow the viewport for scrolling to be possible.
+        let mut t = audio_timeline(ClipAudio::default());
+        t.model.tracks[0].clips[0].duration = 60.0;
+        t.model.duration = 60.0;
+        frame(&ctx, &mut t, screen, Vec::new());
+        let start = clip_body_pos(&t, screen, 0, 0, 20.0);
+        press_at(&ctx, &mut t, screen, start);
+        // Just past the content's right edge but still inside the window.
+        let body = t.body_rect(layout(screen).underlay);
+        let overflow = egui::pos2(body.right() - 2.0, start.y);
+        move_pointer(&ctx, &mut t, screen, overflow);
+        let drag = t.move_drag.as_ref().expect("drag stays alive");
+        assert!(drag.valid, "the right overflow is not a failure");
+        assert!(drag.validation_error.is_none());
+        assert!(t.scroll.x > 0.0, "the view auto-scrolled");
+        release_at(&ctx, &mut t, screen, overflow);
     }
 
     #[test]

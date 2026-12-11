@@ -654,7 +654,7 @@ impl MediaHub {
 
     /// Read a video header on this thread. The worker calls it; the UI thread never does.
     fn read_video_meta(path: &Path) -> Option<VideoMeta> {
-        let meta = VideoDecoder::open(path).ok().map(|decoder| {
+        VideoDecoder::open(path).ok().map(|decoder| {
             let info = decoder.info();
             let rate = info
                 .frame_rate
@@ -667,8 +667,7 @@ impl MediaHub {
                     .map(|duration| duration.to_f64_lossy())
                     .unwrap_or(0.0),
             }
-        });
-        meta
+        })
     }
 
     /// Source rate plus VFR flag, read from the cached header.
@@ -2205,13 +2204,20 @@ mod tests {
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
         ));
         let _ = std::fs::remove_file(&path);
         // 12 frames of 24 fps video with a sine tone: header metadata plus a real audio stream.
-        write_counter_video(&path, 12, Ratio::new(24, 1).unwrap(), 320, 180, true)
-            .expect("counter video");
+        write_counter_video(
+            &path,
+            12,
+            Ratio::new(24, 1).expect("24 fps"),
+            320,
+            180,
+            true,
+        )
+        .expect("counter video");
         // Land the file in the fixture path the sample writer expects (it appends nothing).
         let audio_ok = arc_media::AudioDecoder::open(&path, 8_000).is_ok();
         assert!(audio_ok, "fixture must carry an audio stream");

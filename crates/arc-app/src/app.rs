@@ -69,7 +69,8 @@ fn next_frame(always_redraw: bool, delay: Duration, now: Instant) -> NextFrame {
     if always_redraw || delay.is_zero() {
         NextFrame::Now
     } else {
-        now.checked_add(delay).map_or(NextFrame::Idle, NextFrame::At)
+        now.checked_add(delay)
+            .map_or(NextFrame::Idle, NextFrame::At)
     }
 }
 
@@ -109,10 +110,7 @@ impl App {
         // A `--project` that cannot be opened must never look like a successful open of the demo:
         // the demo timeline is what the shell falls back to, and the reason is shown in a modal and
         // on stderr. Failing silently here used to drop a locked or corrupt project on the floor.
-        let opened = opts
-            .project
-            .as_deref()
-            .map(|path| Shell::open_project(path));
+        let opened = opts.project.as_deref().map(Shell::open_project);
         let (shell, open_error) = match opened {
             None => (Shell::default(), None),
             Some(Ok(shell)) => (shell, None),

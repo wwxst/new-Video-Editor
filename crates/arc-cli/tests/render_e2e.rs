@@ -692,7 +692,9 @@ fn a_source_beyond_the_texture_limit_is_downscaled_not_rejected() {
     // 9000x1000 fitted into 1920x1080 is 1920x213: a wide red band, not the black background.
     let reds = f
         .rgba
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|px| px[0] > 180 && px[1] < 70 && px[2] < 70)
         .count();
     assert!(

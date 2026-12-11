@@ -88,7 +88,11 @@ impl Selection {
     }
 
     fn fix_primary(&mut self) {
-        if self.primary.as_ref().is_none_or(|p| !self.items.contains(p)) {
+        if self
+            .primary
+            .as_ref()
+            .is_none_or(|p| !self.items.contains(p))
+        {
             self.primary = self.items.last().cloned();
         }
     }

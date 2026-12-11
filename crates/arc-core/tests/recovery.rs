@@ -147,14 +147,8 @@ fn create_refuses_existing_project_unless_overwrite() {
         FrameRate::Fps30,
         arc_core::model::Resolution { w: 640, h: 360 },
     );
-    let err = EngineHost::create(
-        &path,
-        b.clone(),
-        catalog(),
-        Durability::Default,
-        false,
-    )
-    .expect_err("exists");
+    let err = EngineHost::create(&path, b.clone(), catalog(), Durability::Default, false)
+        .expect_err("exists");
     assert!(
         matches!(
             err,
@@ -171,8 +165,8 @@ fn create_refuses_existing_project_unless_overwrite() {
         "PROJECT A"
     );
 
-    let host = EngineHost::create(&path, b, catalog(), Durability::Default, true)
-        .expect("overwrite");
+    let host =
+        EngineHost::create(&path, b, catalog(), Durability::Default, true).expect("overwrite");
     assert_eq!(host.published().project.meta.name, "PROJECT B");
     assert_eq!(host.published().revision, 0);
     host.shutdown();
@@ -212,7 +206,12 @@ fn create_does_not_resurrect_a_stale_sidecar() {
         }],
     );
     drop(a);
-    assert!(ProjectPaths::new(&path).sidecar.join("snapshot-1.json").exists());
+    assert!(
+        ProjectPaths::new(&path)
+            .sidecar
+            .join("snapshot-1.json")
+            .exists()
+    );
 
     // The user deletes the container; the sidecar survives.
     std::fs::remove_file(&path).expect("delete container");
@@ -459,7 +458,14 @@ fn snapshots_from_another_project_are_ignored() {
     let opened = EngineHost::open(&a_path, catalog(), Durability::Default).expect("open");
     assert_eq!(opened.published().project.meta.name, "PROJECT B");
     assert_eq!(opened.published().revision, 1);
-    assert_eq!(opened.published().project.sequence().map(|s| s.tracks.len()), Some(1));
+    assert_eq!(
+        opened
+            .published()
+            .project
+            .sequence()
+            .map(|s| s.tracks.len()),
+        Some(1)
+    );
     opened.shutdown();
 }
 

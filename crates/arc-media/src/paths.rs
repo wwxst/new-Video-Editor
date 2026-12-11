@@ -108,6 +108,9 @@ mod tests {
 
         let out = dir.path().join("new output.mkv");
         let url = output_file_url(&out).expect("output in an existing directory");
-        assert!(url.starts_with("file:") && url.ends_with("new output.mkv"), "{url}");
+        assert!(
+            url.starts_with("file:") && url.ends_with("new output.mkv"),
+            "{url}"
+        );
     }
 }

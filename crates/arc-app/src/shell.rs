@@ -109,17 +109,25 @@ pub fn layout(rect: Rect, sizes: PanelSizes) -> Panels {
 }
 
 /// The shell state: panel fractions, adjusted by dragging the splitters.
-#[derive(Debug, Clone)]
+///
+/// Not `Clone`: the player owns a preview pipeline (worker thread, GPU textures) that must not be
+/// duplicated. The shell is created once per window.
+#[derive(Debug)]
 pub struct Shell {
     pub sizes: PanelSizes,
     pub timeline: crate::timeline::Timeline,
+    /// The preview player: one clock, one viewport, one selection overlay.
+    pub player: crate::player::Player,
 }
 
 impl Default for Shell {
     fn default() -> Self {
         Shell {
             sizes: PanelSizes::default(),
-            timeline: crate::timeline::Timeline::from_model(crate::timeline::model::TimelineModel::mock()),
+            timeline: crate::timeline::Timeline::from_model(
+                crate::timeline::model::TimelineModel::mock(),
+            ),
+            player: crate::player::Player::default(),
         }
     }
 }
@@ -130,6 +138,7 @@ impl Shell {
         Ok(Shell {
             sizes: PanelSizes::default(),
             timeline: crate::timeline::Timeline::from_project(path)?,
+            player: crate::player::Player::default(),
         })
     }
 
@@ -145,14 +154,18 @@ impl Shell {
 
         let panels = layout(rect, self.sizes);
 
-        card(ui, "MEDIA", panels.left);
-        card(ui, "PREVIEW", panels.center);
+        media_card(ui, panels.left, &mut self.timeline);
+        preview_card(ui, panels.center, &mut self.player, &mut self.timeline);
         inspector_card(ui, panels.right, &mut self.timeline);
         // The timeline is a working surface, not a titled placeholder: no card title, so the
         // timeline toolbar is the first row of the module.
         card_body(ui, panels.bottom, |ui, content| {
             self.timeline.ui(ui, content)
         });
+        // Empty-canvas clicks clear the timeline selection (the player reports the gesture).
+        if self.player.take_clear_selection() {
+            self.timeline.clear_selection();
+        }
 
         self.splitters(&panels, ui);
     }
@@ -220,6 +233,114 @@ fn card_body(ui: &mut Ui, rect: Rect, add: impl FnOnce(&mut Ui, Rect)) {
     );
     add(&mut child, inner);
 }
+/// The media card lists the project's source clips as rows. A row click selects that clip on the
+/// timeline (and so on the canvas): this is what makes selection shareable between the panels.
+/// Selecting from a row that is scrolled out of view also scrolls the timeline to it.
+fn media_card(ui: &mut Ui, rect: Rect, timeline: &mut crate::timeline::Timeline) {
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(10),
+        CARD_BG,
+        Stroke::new(1.0, BORDER),
+        egui::StrokeKind::Inside,
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(egui::vec2(14.0, 12.0)))
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    child.label(egui::RichText::new("MEDIA").size(13.0).strong().color(TEXT));
+    child.add_space(6.0);
+    let rows: Vec<(usize, usize, String, String)> = timeline
+        .media_rows()
+        .into_iter()
+        .map(|(t, c, name, kind)| (t, c, name, kind))
+        .collect();
+    if rows.is_empty() {
+        child.label(egui::RichText::new("没有素材").size(11.0).color(DIM));
+        return;
+    }
+    let row_h = 24.0;
+    let mut clicked: Option<(usize, usize)> = None;
+    let mut rows_area = Rect::NOTHING;
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(&mut child, |ui| {
+            rows_area = ui.max_rect();
+            for (t, c, name, kind) in rows {
+                let (row_rect, response) =
+                    ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), Sense::click());
+                let selected = timeline.is_selected_at(t, c);
+                if selected {
+                    ui.painter().rect_filled(
+                        row_rect,
+                        CornerRadius::same(4),
+                        ACCENT.gamma_multiply(0.22),
+                    );
+                } else if response.hovered() {
+                    ui.painter().rect_filled(
+                        row_rect,
+                        CornerRadius::same(4),
+                        Color32::from_rgb(0x26, 0x29, 0x30),
+                    );
+                }
+                ui.painter().text(
+                    egui::pos2(row_rect.left() + 8.0, row_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    &name,
+                    egui::FontId::proportional(11.0),
+                    if selected {
+                        TEXT
+                    } else {
+                        Color32::from_rgb(0xc8, 0xcd, 0xd4)
+                    },
+                );
+                ui.painter().text(
+                    egui::pos2(row_rect.right() - 8.0, row_rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    kind,
+                    egui::FontId::proportional(10.0),
+                    DIM,
+                );
+                if response.clicked() {
+                    clicked = Some((t, c));
+                }
+            }
+        });
+    if let Some((t, c)) = clicked {
+        // Bring the lane into view first, so selecting from the bin scrolls the timeline to the
+        // clip the way a media bin is expected to.
+        timeline.scroll_track_into_view(t, rows_area);
+        timeline.select_at(t, c);
+    }
+}
+
+/// The preview card hosts the player, which paints its own title bar and transport bar. No card
+/// title row: the player's own header is the first row, exactly like the timeline.
+fn preview_card(
+    ui: &mut Ui,
+    rect: Rect,
+    player: &mut crate::player::Player,
+    timeline: &mut crate::timeline::Timeline,
+) {
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(10),
+        CARD_BG,
+        Stroke::new(1.0, BORDER),
+        egui::StrokeKind::Inside,
+    );
+    // A 1 pt inset keeps the player's own surface flush inside the rounded border.
+    let inner = rect.shrink(1.0);
+    let session = timeline.session_handle();
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    player.ui(&mut child, inner, timeline, session.as_ref());
+}
+
 fn inspector_card(ui: &mut Ui, rect: Rect, timeline: &mut crate::timeline::Timeline) {
     ui.painter().rect(
         rect,
@@ -241,25 +362,6 @@ fn inspector_card(ui: &mut Ui, rect: Rect, timeline: &mut crate::timeline::Timel
     );
     child.add_space(6.0);
     timeline.audio_inspector(&mut child);
-}
-
-fn card(ui: &mut Ui, title: &str, rect: Rect) {
-    // The card fills its rect; the inner Ui only lays out the title block.
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(10),
-        CARD_BG,
-        Stroke::new(1.0, BORDER),
-        egui::StrokeKind::Inside,
-    );
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(rect.shrink2(egui::vec2(14.0, 12.0)))
-            .layout(egui::Layout::top_down(egui::Align::Min)),
-    );
-    child.label(egui::RichText::new(title).size(13.0).strong().color(TEXT));
-    child.add_space(2.0);
-    child.label(egui::RichText::new("content pending").size(11.0).color(DIM));
 }
 
 #[cfg(test)]

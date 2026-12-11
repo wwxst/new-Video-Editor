@@ -188,10 +188,7 @@ pub fn draw(
     ];
     let segments = curve_segments(curve, 6.0);
     for [a, b] in &segments {
-        painter.line_segment(
-            [*a, *b],
-            Stroke::new(3.5, Color32::from_black_alpha(105)),
-        );
+        painter.line_segment([*a, *b], Stroke::new(3.5, Color32::from_black_alpha(105)));
     }
     for [a, b] in segments {
         painter.line_segment([a, b], Stroke::new(1.8, Color32::WHITE));
@@ -327,5 +324,4 @@ mod tests {
             }
         }
     }
-
 }

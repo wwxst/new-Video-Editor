@@ -8,7 +8,10 @@ fn runtime_identity_matches_the_pinned_package() {
     let r = runtime_report();
     assert!(r.ident.starts_with("9.1"), "ident {}", r.ident);
     assert_eq!(r.license, APPROVED_LICENSE);
-    assert!(!r.override_used, "no override expected in the test environment");
+    assert!(
+        !r.override_used,
+        "no override expected in the test environment"
+    );
     assert_ne!(r.build_id, "unpinned", "manifest hash is baked in");
     assert_eq!(r.build_id.len(), 64, "sha256 hex");
     for (name, expect_major) in [
@@ -18,7 +21,10 @@ fn runtime_identity_matches_the_pinned_package() {
         ("swscale", "10"),
         ("swresample", "7"),
     ] {
-        let v = r.libraries.get(name).unwrap_or_else(|| panic!("{name} missing"));
+        let v = r
+            .libraries
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} missing"));
         assert_eq!(
             v.split('.').next(),
             Some(expect_major),

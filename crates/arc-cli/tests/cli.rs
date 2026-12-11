@@ -206,7 +206,17 @@ fn render_help_and_parse_offer_the_same_codecs() {
     for name in ["ffv1", "h264", "hevc", "av1", "prores", "dnxhd"] {
         assert!(out.contains(name), "{name} missing from --help: {out}");
     }
-    let (code, out) = cli(&["render", "unused.arcline", "-o", "out.mkv", "--codec", "bogus"], None);
+    let (code, out) = cli(
+        &[
+            "render",
+            "unused.arcline",
+            "-o",
+            "out.mkv",
+            "--codec",
+            "bogus",
+        ],
+        None,
+    );
     assert_eq!(code, 2, "{out}");
     assert!(out.contains("codec must be one of"), "{out}");
     assert!(out.contains("hevc"), "{out}");

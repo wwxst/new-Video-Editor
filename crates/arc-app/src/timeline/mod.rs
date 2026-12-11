@@ -719,6 +719,9 @@ pub struct Timeline {
     /// Decoder workers and texture caches; created on the first painted frame so an unpainted
     /// timeline (tests, headless use) never starts threads.
     media: Option<MediaHub>,
+    /// True while the user is scrubbing the ruler this frame. The player reads it to pause
+    /// playback and to skip writing its own clock back over the user's seek.
+    seeking: bool,
     /// Extra right-hand canvas while a drag auto-scrolls past the project end. Presentation only:
     /// it never changes the project duration, and it resets when the gesture ends.
     drag_extra_width: f32,
@@ -764,6 +767,7 @@ impl Clone for Timeline {
             link: self.link,
             // The clone starts its own decode workers on its first painted frame.
             media: None,
+            seeking: false,
             drag_extra_width: 0.0,
             last_scroll_tick: None,
         }
@@ -791,6 +795,7 @@ impl Default for Timeline {
             snap: true,
             link: false,
             media: None,
+            seeking: false,
             drag_extra_width: 0.0,
             last_scroll_tick: None,
         }
@@ -1011,6 +1016,135 @@ impl Timeline {
 
     pub fn frame_rate(&self) -> FrameRate {
         self.model.frame_rate
+    }
+
+    /// The one timeline position, in seconds. The player and the timeline both read and write it
+    /// through here, so the canvas, the ruler and the viewer can never show different times.
+    pub fn playhead_seconds(&self) -> f64 {
+        self.model.playhead
+    }
+
+    /// Move the playhead (clamped to the content) and return the snapped time. A player seek and
+    /// a ruler drag both land here.
+    pub fn set_playhead_seconds(&mut self, seconds: f64) -> f64 {
+        let snapped = model::snap_to_frame(seconds, self.model.frame_rate);
+        self.model.playhead = snapped.clamp(0.0, self.model.duration.max(0.0));
+        self.model.playhead
+    }
+
+    /// True while the user is scrubbing the ruler this frame. The player pauses playback and does
+    /// not write its clock back over the user's seek.
+    pub fn is_scrubbing_playhead(&self) -> bool {
+        self.seeking
+    }
+
+    /// Source clips as media-bin rows: `(track, clip, display name, kind label)`.
+    pub fn media_rows(&self) -> Vec<(usize, usize, String, String)> {
+        let mut rows = Vec::new();
+        for (t, track) in self.model.tracks.iter().enumerate() {
+            // Presentation-only lanes (Effect/Sticker) are not source media.
+            if matches!(
+                track.kind(),
+                Some(model::TrackKind::Effect | model::TrackKind::Sticker)
+            ) {
+                continue;
+            }
+            for (c, clip) in track.clips.iter().enumerate() {
+                if clip.id.is_none() {
+                    continue;
+                }
+                rows.push((
+                    t,
+                    c,
+                    clip.name.clone(),
+                    track
+                        .kind()
+                        .map(|k| k.label().to_string())
+                        .unwrap_or_default(),
+                ));
+            }
+        }
+        rows
+    }
+
+    /// Select one clip by view position (the media-bin row click).
+    pub fn select_at(&mut self, track: usize, clip: usize) {
+        if let Some(id) = self
+            .model
+            .tracks
+            .get(track)
+            .and_then(|t| t.clips.get(clip))
+            .and_then(|c| c.id.clone())
+        {
+            self.selection.select_only(id);
+        }
+    }
+
+    /// Whether the clip at this view position is the primary selection (media-bin highlight).
+    pub fn is_selected_at(&self, track: usize, clip: usize) -> bool {
+        self.model
+            .tracks
+            .get(track)
+            .and_then(|t| t.clips.get(clip))
+            .and_then(|c| c.id.as_ref())
+            .is_some_and(|id| self.selection.is_primary(id))
+    }
+
+    /// Scroll the lanes vertically so `track` is fully visible, keeping the current zoom.
+    pub fn scroll_track_into_view(&mut self, track: usize, viewport: Rect) {
+        let mut y = 0.0f32;
+        for (i, t) in self.model.tracks.iter().enumerate() {
+            if i > 0 {
+                y += model::LANE_GAP;
+            }
+            let h = t.height();
+            if i == track {
+                let top = y;
+                let bottom = y + h;
+                if top < self.scroll.y {
+                    self.scroll.y = top;
+                } else if bottom > self.scroll.y + viewport.height() {
+                    self.scroll.y = (bottom - viewport.height()).max(0.0);
+                }
+                return;
+            }
+            y += h;
+        }
+    }
+
+    /// The primary selected clip, if any. The player's canvas mirrors this selection.
+    pub fn primary_selection(&self) -> Option<ClipId> {
+        self.selection.primary().cloned()
+    }
+
+    /// Clear the selection (the player calls this when empty canvas is clicked).
+    pub fn clear_selection(&mut self) {
+        self.selection.clear();
+    }
+
+    /// The live project snapshot, for the viewer to compose the same document the timeline edits.
+    pub fn project_snapshot(&self) -> Option<std::sync::Arc<arc_core::model::Project>> {
+        self.session.as_ref().map(|s| s.borrow().project())
+    }
+
+    /// The live session handle, shared with the player. `None` for a timeline without a document.
+    pub fn session_handle(&self) -> Option<Rc<RefCell<ProjectSession>>> {
+        self.session.clone()
+    }
+
+    /// Media root of the open project (asset paths are relative to it).
+    pub fn media_root(&self) -> Option<std::path::PathBuf> {
+        self.session
+            .as_ref()
+            .map(|s| s.borrow().media_root().to_path_buf())
+    }
+
+    /// Name of the open project, for the player title bar.
+    pub fn project_name(&self) -> String {
+        self.session
+            .as_ref()
+            .map(|s| s.borrow().project().meta.name.clone())
+            .unwrap_or_default()
     }
 
     /// Right-panel readout for the primary audio-capable clip. Values come from the same
@@ -1507,12 +1641,13 @@ impl Timeline {
     fn drag_playhead(&mut self, ui: &mut Ui, ruler: Rect, view_start: f64, origin: f32) {
         let id = ui.make_persistent_id("tl-playhead");
         let response = ui.interact(ruler, id, Sense::click_and_drag());
-        if (response.clicked() || response.dragged())
+        // A scrub is a user seek: it pauses any playback so the player clock does not fight it.
+        self.seeking = response.clicked() || response.dragged();
+        if self.seeking
             && let Some(pos) = response.interact_pointer_pos()
         {
             let t = x_to_time(origin, view_start, self.zoom, pos.x);
-            let snapped = model::snap_to_frame(t, self.model.frame_rate);
-            self.model.playhead = snapped.clamp(0.0, self.model.duration.max(0.0));
+            self.set_playhead_seconds(t);
         }
         if response.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
@@ -2294,6 +2429,12 @@ impl Timeline {
             .frame_at(at, arc_core::Round::Nearest)
             .ok()?;
         Some(self.model.frame_rate.time_of_frame(frame))
+    }
+
+    /// Rebuild the timeline after an edit made outside it (the player's transform gestures go
+    /// through the same session). Keeps selection, view and playhead.
+    pub fn reload_from_session(&mut self) {
+        self.refresh_from_project();
     }
 
     fn frame_of(&self, time: Time) -> Option<i64> {

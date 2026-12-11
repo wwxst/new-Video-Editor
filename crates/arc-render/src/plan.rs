@@ -127,20 +127,34 @@ pub fn plan_frame(project: &Project, frame: i64) -> Vec<LayerPlan> {
 }
 
 /// Plan at an exact timeline time.
+///
+/// Video and subtitle tracks both composite. Video layers keep their stored bottom-to-top order;
+/// subtitle tracks are titles drawn *above* every video layer, because a caption belongs on top
+/// of the picture regardless of where its track sits in the list (docs/02 §2.4).
 pub fn plan_at(project: &Project, t: Time) -> Vec<LayerPlan> {
     let Some(seq) = project.sequence() else {
         return Vec::new();
     };
-    seq.tracks
+    let layer = |tr: &Track| LayerPlan {
+        track: tr.id.clone(),
+        opacity: tr.opacity,
+        items: plan_track(tr, t),
+    };
+    let mut layers: Vec<LayerPlan> = seq
+        .tracks
         .iter()
         .filter(|tr| tr.kind == TrackKind::Video && tr.enabled)
-        .map(|tr| LayerPlan {
-            track: tr.id.clone(),
-            opacity: tr.opacity,
-            items: plan_track(tr, t),
-        })
+        .map(layer)
         .filter(|l| !l.items.is_empty())
-        .collect()
+        .collect();
+    layers.extend(
+        seq.tracks
+            .iter()
+            .filter(|tr| tr.kind == TrackKind::Subtitle && tr.enabled)
+            .map(layer)
+            .filter(|l| !l.items.is_empty()),
+    );
+    layers
 }
 
 /// Number of frames in the sequence (end of the last clip, rounded up).

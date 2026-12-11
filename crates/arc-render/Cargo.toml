@@ -11,6 +11,8 @@ repository.workspace = true
 arc-core.workspace = true
 # Same major as egui-wgpu so the GUI can share its device with the compositor.
 wgpu = "30"
+# The UI's Latin font, for the title renderer's fallback chain (same face egui draws with).
+epaint_default_fonts = "0.37"
 pollster.workspace = true
 bytemuck.workspace = true
 thiserror.workspace = true

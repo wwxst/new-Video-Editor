@@ -378,7 +378,11 @@ fn split_preserves_media_audio_keyframes_and_transitions() {
     assert_eq!(left.source_in, Time::secs(2));
     assert_eq!(right.start, Time::secs(8));
     assert_eq!(right.duration, Time::secs(7));
-    assert_eq!(right.source_in, Time::secs(8), "source_in advances by left_dur × speed");
+    assert_eq!(
+        right.source_in,
+        Time::secs(8),
+        "source_in advances by left_dur × speed"
+    );
     assert_eq!(right.speed, arc_core::Ratio::new(2, 1).expect("2x"));
 
     for side in [left, right] {
@@ -386,15 +390,26 @@ fn split_preserves_media_audio_keyframes_and_transitions() {
         assert_eq!(side.audio.pan, 0.25);
     }
     assert_eq!(left.audio.fade_in, Time::secs(2));
-    assert_eq!(left.audio.fade_out, Time::ZERO, "fade-out belongs to the right part");
-    assert_eq!(right.audio.fade_in, Time::ZERO, "fade-in belongs to the left part");
+    assert_eq!(
+        left.audio.fade_out,
+        Time::ZERO,
+        "fade-out belongs to the right part"
+    );
+    assert_eq!(
+        right.audio.fade_in,
+        Time::ZERO,
+        "fade-in belongs to the left part"
+    );
     assert_eq!(right.audio.fade_out, Time::secs(2));
 
     let fx_id = arc_core::ids::EffectId::parse("fx_mid").expect("effect id");
     assert_eq!(left.effects.len(), 1);
     assert_eq!(right.effects.len(), 1);
     assert_eq!(left.effects[0].id, fx_id);
-    assert_ne!(right.effects[0].id, fx_id, "the right part gets a new EffectId");
+    assert_ne!(
+        right.effects[0].id, fx_id,
+        "the right part gets a new EffectId"
+    );
     let left_param = &left.effects[0].params["exposure"];
     let right_param = &right.effects[0].params["exposure"];
     let arc_core::model::Param::Curve { curve: left_curve } = left_param else {
@@ -664,7 +679,10 @@ fn replayed_redo_does_not_leave_a_phantom_redo() {
     }
     assert_eq!(a.snapshot().canonical_hash(), b.snapshot().canonical_hash());
     assert_eq!(a.revision(), b.revision());
-    assert!(!b.can_redo(), "a replayed redo must not leave a phantom redo");
+    assert!(
+        !b.can_redo(),
+        "a replayed redo must not leave a phantom redo"
+    );
     assert!(b.can_undo());
     let err = b.redo(Source::Human).expect_err("nothing left to redo");
     assert_eq!(err.kind, arc_core::ErrorKind::NothingToRedo);
@@ -721,14 +739,60 @@ fn speed_not_one_clips_split_and_trim_at_any_frame() {
 #[test]
 fn removing_a_locked_track_is_refused() {
     let mut e = engine_with_media();
-    e.apply(req(cmds(json!([{"op":"track.set_properties","track":"tr_v1","locked":true}]))))
-        .expect("lock");
+    e.apply(req(cmds(
+        json!([{"op":"track.set_properties","track":"tr_v1","locked":true}]),
+    )))
+    .expect("lock");
     let err = e
         .apply(req(cmds(json!([{"op":"track.remove","track":"tr_v1"}]))))
         .expect_err("locked track removed");
     assert_eq!(err.kind, ErrorKind::TrackLocked);
-    e.apply(req(cmds(json!([{"op":"track.set_properties","track":"tr_v1","locked":false}]))))
-        .expect("unlock");
+    e.apply(req(cmds(
+        json!([{"op":"track.set_properties","track":"tr_v1","locked":false}]),
+    )))
+    .expect("unlock");
     e.apply(req(cmds(json!([{"op":"track.remove","track":"tr_v1"}]))))
         .expect("unlocked track removal");
+}
+/// The project ratio is real document state: changing it is a command, it survives undo, and an
+/// impossible canvas size is refused before anything changes.
+#[test]
+fn sequence_resolution_changes_and_undo_restores_it() {
+    let mut e = engine_with_media();
+    let before = e.snapshot().sequence().expect("seq").resolution;
+    assert_eq!((before.w, before.h), (1920, 1080));
+
+    e.apply(req(cmds(json!([{
+        "op": "sequence.set_resolution",
+        "resolution": {"w": 1080, "h": 1920}
+    }]))))
+    .expect("portrait canvas");
+    let after = e.snapshot().sequence().expect("seq").resolution;
+    assert_eq!((after.w, after.h), (1080, 1920));
+
+    e.undo(Source::Human).expect("undo");
+    let undone = e.snapshot().sequence().expect("seq").resolution;
+    assert_eq!(undone, before, "undo must restore the previous canvas size");
+    e.redo(Source::Human).expect("redo");
+    assert_eq!(e.snapshot().sequence().expect("seq").resolution, after);
+}
+
+#[test]
+fn impossible_sequence_resolutions_are_refused() {
+    let mut e = engine_with_media();
+    for (w, h) in [(0u32, 1080u32), (1920, 0), (8193, 1080), (1920, 8193)] {
+        let err = e
+            .apply(req(cmds(json!([{
+                "op": "sequence.set_resolution",
+                "resolution": {"w": w, "h": h}
+            }]))))
+            .expect_err("impossible canvas accepted");
+        assert_eq!(err.kind, ErrorKind::OutOfRange, "{w}x{h}");
+    }
+    let seq = e.snapshot().sequence().expect("seq").resolution;
+    assert_eq!(
+        (seq.w, seq.h),
+        (1920, 1080),
+        "refusals leave the canvas untouched"
+    );
 }

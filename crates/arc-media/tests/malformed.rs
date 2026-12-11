@@ -37,7 +37,8 @@ fn run_ffmpeg(dir: &Path, args: &[&str]) {
 /// A small valid FFV1/MKV source the corrupt fixtures are derived from.
 fn base_media(dir: &Path) -> PathBuf {
     let p = dir.join("base.mkv");
-    write_counter_video(&p, 120, FrameRate::Fps30.rate(), 160, 90, false).expect("4 s base fixture");
+    write_counter_video(&p, 120, FrameRate::Fps30.rate(), 160, 90, false)
+        .expect("4 s base fixture");
     p
 }
 
@@ -54,7 +55,14 @@ fn truncated(dir: &Path, base: &[u8], name: &str, fraction: f64) -> PathBuf {
 }
 
 /// Overwrite `len` bytes at `offset` with a fixed pattern.
-fn scribble(dir: &Path, base: &[u8], name: &str, offset: usize, len: usize, pattern: u8) -> PathBuf {
+fn scribble(
+    dir: &Path,
+    base: &[u8],
+    name: &str,
+    offset: usize,
+    len: usize,
+    pattern: u8,
+) -> PathBuf {
     let p = dir.join(name);
     let mut bytes = base.to_vec();
     let end = (offset + len).min(bytes.len());
@@ -77,7 +85,11 @@ fn corpus(dir: &Path) -> Vec<Fixture> {
     let base = bytes_of(&base_path);
     let mut out: Vec<Fixture> = Vec::new();
     let mut add = |name: &'static str, path: PathBuf, refused: bool| {
-        out.push(Fixture { name, path, refused })
+        out.push(Fixture {
+            name,
+            path,
+            refused,
+        })
     };
 
     // Empty and non-media files.
@@ -94,7 +106,11 @@ fn corpus(dir: &Path) -> Vec<Fixture> {
         truncated(dir, &base, "truncated.mkv", 0.25),
         true,
     );
-    add("truncated to 50%", truncated(dir, &base, "half.mkv", 0.50), true);
+    add(
+        "truncated to 50%",
+        truncated(dir, &base, "half.mkv", 0.50),
+        true,
+    );
     add(
         "EBML magic zeroed",
         scribble(dir, &base, "no_magic.mkv", 0, 16, 0x00),

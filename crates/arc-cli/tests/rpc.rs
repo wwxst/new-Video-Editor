@@ -152,15 +152,16 @@ fn session_semantics() {
 fn create_refuses_locked_and_existing_projects() {
     let dir = tempfile::tempdir().expect("tmp");
     let path = dir.path().join("lock.arcline");
-    let create = |name: &str| {
-        json!({"path": path, "create": {"name": name, "frame_rate": "30", "resolution": [160, 90]}})
-    };
+    let create = |name: &str| json!({"path": path, "create": {"name": name, "frame_rate": "30", "resolution": [160, 90]}});
     let mut a = Rpc::start();
     a.ok("project.open", create("PROJECT A"));
     a.ok("project.save", json!({}));
 
     let mut b = Rpc::start();
-    assert_eq!(b.kind("project.open", create("PROJECT B")), "project_locked");
+    assert_eq!(
+        b.kind("project.open", create("PROJECT B")),
+        "project_locked"
+    );
     let mut overwrite = create("PROJECT B");
     overwrite["create"]["overwrite"] = json!(true);
     assert_eq!(
@@ -205,7 +206,8 @@ fn apply_checks_client_imports_and_rejects_urls() {
         json!({"path": path, "create": {"frame_rate": "30", "resolution": [160, 90]}}),
     );
 
-    let url = json!({"commands": [{"op":"asset.import","path":"handle:1","kind":"video","status":"ok"}]});
+    let url =
+        json!({"commands": [{"op":"asset.import","path":"handle:1","kind":"video","status":"ok"}]});
     assert_eq!(s.kind("project.apply", url), "invalid_value");
     let device = json!({"commands": [{"op":"asset.import","path":"//./pipe/arcline","kind":"video","status":"ok"}]});
     assert_eq!(s.kind("project.apply", device), "invalid_value");

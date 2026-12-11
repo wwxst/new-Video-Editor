@@ -11,6 +11,7 @@ mod app;
 #[allow(dead_code)]
 mod editor;
 mod embed;
+mod player;
 mod poc;
 mod project_session;
 mod shell;

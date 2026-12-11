@@ -49,12 +49,7 @@ fn encode_ts_segment(dir: &Path, name: &str, size: &str, extra: &[&str]) {
 /// streams are remuxed to MKV with stream copy.
 fn resolution_change_continuous_mkv(dir: &Path) -> PathBuf {
     encode_ts_segment(dir, "a_cont.ts", "320x180", &[]);
-    encode_ts_segment(
-        dir,
-        "b_cont.ts",
-        "640x360",
-        &["-output_ts_offset", "2.1"],
-    );
+    encode_ts_segment(dir, "b_cont.ts", "640x360", &["-output_ts_offset", "2.1"]);
     let mut bytes = std::fs::read(dir.join("a_cont.ts")).expect("a_cont.ts");
     bytes.extend_from_slice(&std::fs::read(dir.join("b_cont.ts")).expect("b_cont.ts"));
     std::fs::write(dir.join("cont.ts"), bytes).expect("write cont.ts");
@@ -79,7 +74,9 @@ fn check_resolution_change(path: &Path, min_frames: usize, random_access: bool) 
                 assert_eq!(f.rgba.len(), 320 * 180 * 4, "{path:?} frame {i}");
                 if i >= 60 {
                     assert!(
-                        f.rgba.chunks_exact(4).any(|p| p[0] != 0 || p[1] != 0 || p[2] != 0),
+                        f.rgba
+                            .chunks_exact(4)
+                            .any(|p| p[0] != 0 || p[1] != 0 || p[2] != 0),
                         "{path:?}: second-segment frame {i} has content"
                     );
                 }
@@ -177,7 +174,10 @@ fn audio_channel_change_is_resampled_safely() {
         assert!(got > 0, "block {start} produced samples");
         got_total += got as i64;
     }
-    assert!(got_total >= 3 * 48_000, "all four seconds decode: {got_total}");
+    assert!(
+        got_total >= 3 * 48_000,
+        "all four seconds decode: {got_total}"
+    );
 
     // Both segments carry a tone; a mis-configured resampler would silence or crash on one.
     for start in [0i64, 48_000, 96_000, 144_000] {

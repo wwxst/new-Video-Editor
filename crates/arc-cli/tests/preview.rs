@@ -4,7 +4,7 @@
 //! in one process (batch 3), so the tests in this binary are serialized.
 
 use arc_cli::export::{ExportSpec, export};
-use arc_cli::preview::{PreviewEngine, PreviewError, PreviewQuality, TITLE_WARNING};
+use arc_cli::preview::{PreviewEngine, PreviewError, PreviewQuality};
 use arc_core::engine::{ApplyRequest, Engine};
 use arc_core::ids::AssetId;
 use arc_core::model::{Project, Resolution};
@@ -109,6 +109,57 @@ fn preview_frame_matches_the_export() {
     );
 }
 
+/// A live canvas gesture must reach the composed image without changing the document, and
+/// clearing it must restore the stored transform. This is the contract that makes dragging show
+/// the moving content rather than only a moving selection box.
+#[test]
+fn a_live_transform_override_changes_the_preview_but_not_the_document() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().expect("tmp");
+    let project = project_with_clip(dir.path());
+    let clip = arc_core::ids::ClipId::parse("cl_1").expect("clip id");
+
+    // Baseline: the clip's stored identity transform.
+    let base = {
+        let mut e = engine(&project, dir.path());
+        e.frame(5).expect("frame").rgba
+    };
+
+    // A teleport to the left half of the frame: the override must change the pixels.
+    let over = {
+        let mut e = engine(&project, dir.path());
+        let mut t = arc_core::model::Transform::default();
+        t.position.x = -0.25;
+        e.set_transform_override(Some((clip.clone(), t)));
+        e.frame(5).expect("frame").rgba
+    };
+    assert_ne!(base, over, "the live transform must be composed");
+
+    // The document was never touched.
+    let stored = project
+        .sequence()
+        .and_then(|s| {
+            s.find_clip(&clip)
+                .map(|(ti, ci)| s.tracks[ti].clips[ci].transform)
+        })
+        .expect("clip");
+    assert_eq!(stored, arc_core::model::Transform::default());
+
+    // Clearing the override restores the baseline exactly.
+    let cleared = {
+        let mut e = engine(&project, dir.path());
+        let mut t = arc_core::model::Transform::default();
+        t.position.x = -0.25;
+        e.set_transform_override(Some((clip.clone(), t)));
+        e.set_transform_override(None);
+        e.frame(5).expect("frame").rgba
+    };
+    assert_eq!(
+        base, cleared,
+        "clearing the override restores the stored content"
+    );
+}
+
 /// A 24 fps source in a 30 fps project must repeat its frame in the second half of each source
 /// interval. Preview and thumbnails use `frame_displayed_at`, so project frame 1 shows source frame
 /// 0, not source frame 1 (the half-frame seek-bias answer).
@@ -134,7 +185,10 @@ fn preview_uses_the_displayed_source_frame_at_project_rate_mismatch() {
             }
             let f = e.frame(frame).expect("preview frame");
             let expected = FrameRate::Fps24
-                .frame_at(project_rate.time_of_frame(frame), arc_core::time::Round::Floor)
+                .frame_at(
+                    project_rate.time_of_frame(frame),
+                    arc_core::time::Round::Floor,
+                )
                 .expect("source frame") as u32;
             assert_eq!(
                 read_counter(&f.rgba, f.width, f.height),
@@ -242,9 +296,10 @@ fn unavailable_asset_warns_and_renders_the_background() {
     assert_eq!(e.stats().decodes, 0);
 }
 
-/// C1 acceptance 4: title clips are reported as unsupported and skipped, like the exporter does.
+/// Titles are document content: they must be rendered, not skipped, and the same rasteriser runs
+/// for the preview and the exporter.
 #[test]
-fn title_clips_are_reported_and_skipped() {
+fn title_clips_are_rendered_as_visible_text() {
     let _serial = serial();
     let dir = tempfile::tempdir().expect("tmp");
     let mut e = Engine::new(
@@ -270,9 +325,76 @@ fn title_clips_are_reported_and_skipped() {
     let mut preview = engine(&project, dir.path());
     let f = preview.frame(0).expect("title frame");
     assert!(
-        f.warnings.iter().any(|w| w == TITLE_WARNING),
-        "warnings: {:?}",
+        !f.warnings.iter().any(|w| w.contains("title")),
+        "a title is rendered now, not warned about: {:?}",
         f.warnings
+    );
+    // A black frame with white glyphs somewhere in it: some pixels must be lighter than the
+    // background. (Exact glyph placement is the rasteriser's business, tested in arc-render.)
+    let bright = f.rgba.chunks(4).filter(|p| p[0] > 96).count();
+    assert!(bright > 50, "title pixels: {bright}");
+}
+
+/// A title must cover the same fraction of the frame at every preview quality. The viewer scales
+/// the (possibly half-resolution) frame up to the canvas rect, so a title rasterised at the
+/// sequence height would look twice as large while playing, when the scheduler composes scrub
+/// frames at half quality.
+#[test]
+fn half_quality_titles_keep_the_same_frame_fraction() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().expect("tmp");
+    let mut e = Engine::new(
+        Project::new("Titles", FrameRate::Fps30, Resolution { w: 640, h: 360 }),
+        0,
+        Arc::new(StaticCatalog::default()),
+    )
+    .expect("engine");
+    let commands: Vec<Command> = vec![
+        json!({"op":"track.add","id":"tr_v1","kind":"video"}),
+        json!({"op":"title.add","track":"tr_v1","text":"Arcline","start":{"num":0,"den":1},"duration":{"num":1,"den":1}}),
+    ]
+    .into_iter()
+    .map(|v| serde_json::from_value(v).expect("command"))
+    .collect();
+    e.apply(ApplyRequest {
+        commands,
+        ..Default::default()
+    })
+    .expect("apply");
+    let project = (*e.snapshot()).clone();
+
+    // The bright-pixel bounding box is a resampling-independent measure of the title's size (a
+    // pixel-count threshold would change with antialiasing); its width as a fraction of the
+    // frame must be the same at both qualities.
+    let fraction = |frame: &arc_cli::preview::PreviewFrame| {
+        let mut min_x = frame.width;
+        let mut max_x = 0u32;
+        let mut any = false;
+        for (i, p) in frame.rgba.chunks(4).enumerate() {
+            if p[0] > 96 && p[3] > 96 {
+                let x = i as u32 % frame.width;
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                any = true;
+            }
+        }
+        assert!(any, "the title must be visible at {}×{}", frame.width, frame.height);
+        (max_x - min_x + 1) as f64 / frame.width as f64
+    };
+    let mut preview = engine(&project, dir.path());
+    let full = preview.frame(0).expect("full frame");
+    assert_eq!((full.width, full.height), (640, 360));
+    let full_fraction = fraction(&full);
+    assert!(full_fraction > 0.01, "the title must be visible");
+    preview.set_quality(PreviewQuality::Half);
+    let half = preview.frame(0).expect("half frame");
+    assert_eq!((half.width, half.height), (320, 180));
+    let half_fraction = fraction(&half);
+    let ratio = half_fraction / full_fraction;
+    assert!(
+        (0.85..1.18).contains(&ratio),
+        "a half-quality title must keep its relative size: full {full_fraction:.4}, \
+         half {half_fraction:.4} (ratio {ratio:.2})"
     );
 }
 

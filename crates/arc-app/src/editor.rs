@@ -86,10 +86,8 @@ impl Editor {
                     return editor;
                 };
                 editor.rate = sequence.frame_rate().rate();
-                editor.frame_size = egui::vec2(
-                    sequence.resolution.w as f32,
-                    sequence.resolution.h as f32,
-                );
+                editor.frame_size =
+                    egui::vec2(sequence.resolution.w as f32, sequence.resolution.h as f32);
                 editor.total_frames = arc_render::plan::frame_count(&project).max(1);
                 editor.name = project.meta.name.clone();
                 editor.project = Some(project);
@@ -101,23 +99,19 @@ impl Editor {
         editor
     }
 
-
     /// Create the preview pipeline on first use (needs a GPU adapter).
     fn attach(&mut self) {
         let Some(project) = self.project.clone() else {
             return;
         };
-        let engine = match PreviewEngine::new(
-            project,
-            self.media_root.clone(),
-            PreviewQuality::Full,
-        ) {
-            Ok(engine) => engine,
-            Err(e) => {
-                self.error = Some(format!("preview unavailable: {e}"));
-                return;
-            }
-        };
+        let engine =
+            match PreviewEngine::new(project, self.media_root.clone(), PreviewQuality::Full) {
+                Ok(engine) => engine,
+                Err(e) => {
+                    self.error = Some(format!("preview unavailable: {e}"));
+                    return;
+                }
+            };
         let scheduler = PreviewScheduler::new(engine, PreviewPolicy::default());
         self.transport = Some(PreviewTransport::new(
             scheduler,
@@ -173,29 +167,24 @@ impl Editor {
         let viewer_size = egui::vec2(available.x, (available.y - bar_height).max(40.0));
         let texture = self.texture.clone();
         let frame_size = self.frame_size;
-        ui.allocate_ui(viewer_size, |ui| {
-            match &texture {
-                Some(texture) => {
-                    let size = fit_size(frame_size, ui.available_size());
-                    ui.centered_and_justified(|ui| {
-                        ui.image(egui::load::SizedTexture::new(texture.id(), size));
-                    });
-                }
-                None => {
-                    ui.centered_and_justified(|ui| {
-                        ui.label("composing the first frame…");
-                    });
-                }
+        ui.allocate_ui(viewer_size, |ui| match &texture {
+            Some(texture) => {
+                let size = fit_size(frame_size, ui.available_size());
+                ui.centered_and_justified(|ui| {
+                    ui.image(egui::load::SizedTexture::new(texture.id(), size));
+                });
+            }
+            None => {
+                ui.centered_and_justified(|ui| {
+                    ui.label("composing the first frame…");
+                });
             }
         });
 
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(&self.name).strong());
             let playing = transport.is_playing();
-            if ui
-                .button(if playing { "Pause" } else { "Play" })
-                .clicked()
-            {
+            if ui.button(if playing { "Pause" } else { "Play" }).clicked() {
                 transport.toggle();
             }
             if ui.button("|<").clicked() {
@@ -240,7 +229,10 @@ mod tests {
         assert!((fits.x - 960.0).abs() < 0.01);
         assert!((fits.y - 540.0).abs() < 0.01);
         assert_eq!(fit_size(frame, egui::vec2(4000.0, 3000.0)), frame);
-        assert_eq!(fit_size(egui::Vec2::ZERO, egui::vec2(100.0, 100.0)), egui::Vec2::ZERO);
+        assert_eq!(
+            fit_size(egui::Vec2::ZERO, egui::vec2(100.0, 100.0)),
+            egui::Vec2::ZERO
+        );
     }
 
     #[test]

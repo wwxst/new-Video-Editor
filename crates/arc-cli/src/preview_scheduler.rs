@@ -17,15 +17,31 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// A live transform for one clip, applied during composition but never written to the document.
+pub type TransformOverride = (arc_core::ids::ClipId, arc_core::model::Transform);
+
 /// Source of composed frames. Implemented by [`PreviewEngine`]; tests provide a stub.
 pub trait PreviewSource: Send + 'static {
     fn frame(&mut self, frame: i64, quality: PreviewQuality) -> Result<PreviewFrame, PreviewError>;
+    /// Replace the document snapshot the source composes from. The default is a no-op so stub
+    /// sources ignore document updates.
+    fn set_project(&mut self, _project: arc_core::model::Project) {}
+    /// Set or clear the editing gesture's live transform.
+    fn set_transform_override(&mut self, _over: Option<TransformOverride>) {}
 }
 
 impl PreviewSource for PreviewEngine {
     fn frame(&mut self, frame: i64, quality: PreviewQuality) -> Result<PreviewFrame, PreviewError> {
         self.set_quality(quality);
         PreviewEngine::frame(self, frame)
+    }
+
+    fn set_project(&mut self, project: arc_core::model::Project) {
+        PreviewEngine::set_project(self, project);
+    }
+
+    fn set_transform_override(&mut self, over: Option<TransformOverride>) {
+        PreviewEngine::set_transform_override(self, over);
     }
 }
 
@@ -86,6 +102,19 @@ struct SharedState {
     result: Option<PreviewResult>,
     generation: u64,
     shutdown: bool,
+    /// Highest generation whose result the viewer has taken. Latest-wins means delivering
+    /// generation `G` retires every request posted at or before `G`, including ones the worker
+    /// superseded and never composed. Busy is `generation > delivered_generation`; this cannot
+    /// leak the way a per-request counter does when requests are coalesced.
+    delivered_generation: u64,
+    /// A document snapshot waiting to be installed in the worker's source. Latest wins.
+    pending_project: Option<arc_core::model::Project>,
+    /// The live edit gesture's transform override, applied to the next composition.
+    transform_override: Option<TransformOverride>,
+    /// A settle-time full-quality upgrade is scheduled but not yet composed. It posts no new
+    /// generation, so [`PreviewScheduler::is_busy`] must account for it or the viewer would stop
+    /// polling between a half-quality scrub frame and its upgrade.
+    settle_pending: bool,
 }
 
 struct Shared {
@@ -137,6 +166,10 @@ impl PreviewScheduler {
                 result: None,
                 generation: 0,
                 shutdown: false,
+                delivered_generation: 0,
+                pending_project: None,
+                transform_override: None,
+                settle_pending: false,
             }),
             cv: Condvar::new(),
             worker_done: AtomicBool::new(false),
@@ -171,6 +204,17 @@ impl PreviewScheduler {
         } else {
             PreviewQuality::Full
         };
+        self.post(frame, quality)
+    }
+
+    /// Post a request at full quality regardless of the scrub window (the viewer's "full preview"
+    /// preference). The scrub clock is still updated so a following adaptive request is coherent.
+    pub fn request_full(&mut self, frame: i64) -> u64 {
+        self.last_request_at = Some(self.clock.now());
+        self.post(frame, PreviewQuality::Full)
+    }
+
+    fn post(&mut self, frame: i64, quality: PreviewQuality) -> u64 {
         let mut st = self.shared.state.lock().expect("preview state");
         st.generation += 1;
         let generation = st.generation;
@@ -184,24 +228,59 @@ impl PreviewScheduler {
         generation
     }
 
+    /// True while a posted request has not been delivered. The viewer keeps a short repaint timer
+    /// while this holds and stops it the moment it clears, so an idle paused player does not
+    /// repaint. A superseded request is retired by the delivery of a later generation.
+    pub fn is_busy(&self) -> bool {
+        let st = self.shared.state.lock().expect("preview state");
+        !st.shutdown && (st.generation > st.delivered_generation || st.settle_pending)
+    }
+
     /// Drop the pending request and any in-flight result; the worker stays alive.
     pub fn cancel(&mut self) {
         let mut st = self.shared.state.lock().expect("preview state");
-        st.generation += 1;
         st.pending = None;
         st.result = None;
+        // A new generation supersedes the in-flight composition (whose result is therefore
+        // dropped). It becomes the delivered generation too, so `is_busy` clears at once; the
+        // next real request gets a higher generation and becomes busy again.
+        st.generation += 1;
+        st.delivered_generation = st.generation;
+        st.settle_pending = false;
         self.last_request_at = None;
         self.shared.cv.notify_all();
     }
 
     /// Take the newest result, if the worker produced one.
     pub fn take_result(&self) -> Option<PreviewResult> {
-        self.shared
-            .state
-            .lock()
-            .expect("preview state")
-            .result
-            .take()
+        let mut st = self.shared.state.lock().expect("preview state");
+        let result = st.result.take();
+        if let Some(r) = &result {
+            st.delivered_generation = st.delivered_generation.max(r.generation);
+        }
+        result
+    }
+
+    /// Install a new document snapshot in the worker. Latest wins; in-flight compositions of the
+    /// old snapshot are invalidated by the generation bump.
+    pub fn set_project(&mut self, project: arc_core::model::Project) {
+        let mut st = self.shared.state.lock().expect("preview state");
+        st.pending_project = Some(project);
+        st.generation += 1;
+        st.result = None;
+        st.settle_pending = false;
+        self.shared.cv.notify_all();
+    }
+
+    /// Set or clear the editing gesture's live transform. The override is applied to the next
+    /// composition and is never part of the document or an export.
+    pub fn set_transform_override(&mut self, over: Option<TransformOverride>) {
+        let mut st = self.shared.state.lock().expect("preview state");
+        st.transform_override = over;
+        st.generation += 1;
+        st.result = None;
+        st.settle_pending = false;
+        self.shared.cv.notify_all();
     }
 
     /// Wait up to `timeout` for a result; returns `None` on timeout or shutdown.
@@ -210,6 +289,7 @@ impl PreviewScheduler {
         let mut st = self.shared.state.lock().expect("preview state");
         loop {
             if let Some(result) = st.result.take() {
+                st.delivered_generation = st.delivered_generation.max(result.generation);
                 return Some(result);
             }
             if st.shutdown {
@@ -267,15 +347,14 @@ fn worker<S: PreviewSource>(mut source: S, policy: PreviewPolicy, shared: Arc<Sh
                 }
                 if let Some(request) = st.pending.take() {
                     settle_deadline = None;
+                    // A newer request supersedes any scheduled upgrade.
+                    st.settle_pending = false;
                     break request;
                 }
                 let timeout = settle_deadline
                     .map(|d| d.saturating_duration_since(Instant::now()))
                     .unwrap_or(Duration::from_secs(3600));
-                let (guard, timed) = shared
-                    .cv
-                    .wait_timeout(st, timeout)
-                    .expect("preview state");
+                let (guard, timed) = shared.cv.wait_timeout(st, timeout).expect("preview state");
                 st = guard;
                 if !timed.timed_out() {
                     continue;
@@ -292,6 +371,7 @@ fn worker<S: PreviewSource>(mut source: S, policy: PreviewPolicy, shared: Arc<Sh
                     if let Some((frame, generation)) = last_half.take()
                         && generation == st.generation
                     {
+                        st.settle_pending = false;
                         break Request {
                             frame,
                             quality: PreviewQuality::Full,
@@ -303,20 +383,38 @@ fn worker<S: PreviewSource>(mut source: S, policy: PreviewPolicy, shared: Arc<Sh
             }
         };
 
+        // Apply a document update and the live transform override *before* composing this frame.
+        // They are pulled here (single writer, one worker) so the UI never blocks on the engine.
+        {
+            let mut st = shared.state.lock().expect("preview state");
+            if let Some(project) = st.pending_project.take() {
+                source.set_project(project);
+            }
+            let over = st.transform_override.clone();
+            source.set_transform_override(over);
+        }
         let composed = source.frame(request.frame, request.quality);
         let mut st = shared.state.lock().expect("preview state");
         // A newer request (or a cancel) bumps the generation; the slow result is dropped.
         if st.shutdown || request.generation != st.generation {
+            // The dropped work is retired: let `is_busy` reflect only requests that can still be
+            // delivered. A newer pending request keeps it busy via `generation > delivered`.
+            if request.generation > st.delivered_generation {
+                st.delivered_generation = request.generation;
+                st.settle_pending = false;
+            }
             continue;
         }
         match request.quality {
             PreviewQuality::Half => {
                 last_half = Some((request.frame, request.generation));
                 settle_deadline = Some(Instant::now() + policy.settle);
+                st.settle_pending = true;
             }
             PreviewQuality::Full => {
                 last_half = None;
                 settle_deadline = None;
+                st.settle_pending = false;
             }
         }
         st.result = Some(PreviewResult {
@@ -326,6 +424,8 @@ fn worker<S: PreviewSource>(mut source: S, policy: PreviewPolicy, shared: Arc<Sh
             upgraded: request.upgraded,
             result: composed,
         });
+        // Delivering this generation retires it and every earlier request, superseded or not.
+        st.delivered_generation = st.delivered_generation.max(request.generation);
         shared.cv.notify_all();
     }
 }

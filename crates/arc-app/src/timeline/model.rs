@@ -243,7 +243,13 @@ impl Track {
     /// Whether the lane can host a clip of `kind`. Video and Image share one visual-media lane and
     /// may be mixed; audio and subtitles keep their own lane type.
     pub fn can_accept(&self, kind: TrackKind) -> bool {
-        let lane = |k: TrackKind| if k == TrackKind::Image { TrackKind::Video } else { k };
+        let lane = |k: TrackKind| {
+            if k == TrackKind::Image {
+                TrackKind::Video
+            } else {
+                k
+            }
+        };
         let wanted = lane(kind);
         self.clips.iter().all(|c| lane(c.kind) == wanted)
     }
@@ -436,15 +442,18 @@ impl TimelineModel {
             track.muted = source.muted;
             track.user_created = source.user_created;
             for clip in &source.clips {
-                let asset = clip
-                    .asset
-                    .as_ref()
-                    .and_then(|id| project.assets.get(id));
+                let asset = clip.asset.as_ref().and_then(|id| project.assets.get(id));
                 let name = clip
                     .title
                     .as_ref()
                     .map(|title| title.text.clone())
-                    .or_else(|| asset.and_then(|a| Path::new(&a.path).file_name().map(|n| n.to_string_lossy().into_owned())))
+                    .or_else(|| {
+                        asset.and_then(|a| {
+                            Path::new(&a.path)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                        })
+                    })
                     .or_else(|| clip.label.clone())
                     .unwrap_or_else(|| "clip".into());
                 // Each clip keeps its own kind so a mixed visual lane round-trips: an image asset
@@ -475,8 +484,7 @@ impl TimelineModel {
                         media_root.join(path)
                     });
                 }
-                duration = duration
-                    .max(clip.start.to_f64_lossy() + clip.duration.to_f64_lossy());
+                duration = duration.max(clip.start.to_f64_lossy() + clip.duration.to_f64_lossy());
                 track.add_clip(ui);
             }
             tracks.push(track);
@@ -579,7 +587,13 @@ impl TimelineModel {
                     });
                     (Some(aid.clone()), None)
                 } else {
-                    (None, Some(Title { text: clip.name.clone(), style: "lower_third".into() }))
+                    (
+                        None,
+                        Some(Title {
+                            text: clip.name.clone(),
+                            style: "lower_third".into(),
+                        }),
+                    )
                 };
                 core_track.clips.push_back(CoreClip {
                     id: id.clone(),
@@ -703,12 +717,13 @@ mod tests {
         let view = TimelineModel::from_project(&project, Path::new("."));
         assert!(view.tracks.iter().any(|t| t.name == "Empty audio"));
         assert!(view.tracks.iter().any(|t| t.main));
-        assert!(view
-            .tracks
-            .iter()
-            .flat_map(|t| t.clips.iter())
-            .any(|c| c.source_in == Time::new(1, 5).unwrap()
-                && c.speed == arc_core::Ratio::new(2, 1).unwrap()));
+        assert!(
+            view.tracks
+                .iter()
+                .flat_map(|t| t.clips.iter())
+                .any(|c| c.source_in == Time::new(1, 5).unwrap()
+                    && c.speed == arc_core::Ratio::new(2, 1).unwrap())
+        );
     }
 
     /// A visual-media lane holding both a video and an image clip round-trips with the correct
@@ -720,19 +735,23 @@ mod tests {
         let mut lane = Track::new("V");
         lane.main = true;
         lane.add_clip(
-            Clip::new(TrackKind::Video, "v.mp4", 0.0, 2.0)
-                .with_source(Path::new("v.mp4")),
+            Clip::new(TrackKind::Video, "v.mp4", 0.0, 2.0).with_source(Path::new("v.mp4")),
         );
         lane.add_clip(
-            Clip::new(TrackKind::Image, "i.png", 3.0, 2.0)
-                .with_source(Path::new("i.png")),
+            Clip::new(TrackKind::Image, "i.png", 3.0, 2.0).with_source(Path::new("i.png")),
         );
         model.tracks.push(lane);
 
         let (project, _) = model.to_project();
         let kinds: Vec<AssetKind> = project.assets.values().map(|a| a.kind).collect();
-        assert!(kinds.contains(&AssetKind::Video), "the video asset stays video");
-        assert!(kinds.contains(&AssetKind::Image), "the image asset stays image");
+        assert!(
+            kinds.contains(&AssetKind::Video),
+            "the video asset stays video"
+        );
+        assert!(
+            kinds.contains(&AssetKind::Image),
+            "the image asset stays image"
+        );
 
         let view = TimelineModel::from_project(&project, Path::new("."));
         assert_eq!(view.tracks.len(), 1);
@@ -743,7 +762,10 @@ mod tests {
         );
         let clip_kinds: Vec<TrackKind> = view.tracks[0].clips.iter().map(|c| c.kind).collect();
         assert!(clip_kinds.contains(&TrackKind::Video));
-        assert!(clip_kinds.contains(&TrackKind::Image), "the image clip stays an image");
+        assert!(
+            clip_kinds.contains(&TrackKind::Image),
+            "the image clip stays an image"
+        );
     }
 
     #[test]

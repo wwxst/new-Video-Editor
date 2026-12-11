@@ -29,6 +29,10 @@ impl Clock for ManualClock {
 struct StubState {
     renders: Vec<(i64, PreviewQuality)>,
     gate_open: bool,
+    /// Snapshots installed by `set_project` (count).
+    projects: usize,
+    /// Overrides seen by `set_transform_override`, in order.
+    overrides: Vec<Option<(arc_core::ids::ClipId, arc_core::model::Transform)>>,
 }
 
 type Gate = Arc<(Mutex<StubState>, Condvar)>;
@@ -63,6 +67,17 @@ impl Stub {
 }
 
 impl PreviewSource for Stub {
+    fn set_project(&mut self, _project: arc_core::model::Project) {
+        self.state.0.lock().expect("stub").projects += 1;
+    }
+
+    fn set_transform_override(
+        &mut self,
+        over: Option<(arc_core::ids::ClipId, arc_core::model::Transform)>,
+    ) {
+        self.state.0.lock().expect("stub").overrides.push(over);
+    }
+
     fn frame(&mut self, frame: i64, quality: PreviewQuality) -> Result<PreviewFrame, PreviewError> {
         let (lock, cv) = &*self.state;
         {
@@ -81,6 +96,8 @@ impl PreviewSource for Stub {
             height: 2,
             rgba: vec![0; 2 * 2 * 4],
             warnings: Vec::new(),
+            canvas: (2, 2),
+            source_sizes: Vec::new(),
         })
     }
 }
@@ -88,7 +105,10 @@ impl PreviewSource for Stub {
 fn wait_until(mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !condition() {
-        assert!(Instant::now() < deadline, "timed out waiting for a condition");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for a condition"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -100,8 +120,7 @@ fn rapid_requests_render_only_the_latest() {
     let policy = PreviewPolicy::default();
     let clock = ManualClock::new();
     let (stub, gate) = Stub::new(true);
-    let mut scheduler =
-        PreviewScheduler::with_clock(stub, policy, clock.clone() as Arc<dyn Clock>);
+    let mut scheduler = PreviewScheduler::with_clock(stub, policy, clock.clone() as Arc<dyn Clock>);
 
     let first = scheduler.request(1);
     wait_until(|| Stub::renders(&gate).len() == 1);
@@ -110,9 +129,15 @@ fn rapid_requests_render_only_the_latest() {
     }
     Stub::release(&gate);
 
-    let result = scheduler.next_result(Duration::from_secs(3)).expect("latest result");
+    let result = scheduler
+        .next_result(Duration::from_secs(3))
+        .expect("latest result");
     assert_eq!(result.frame, 10, "the newest request wins");
-    assert_eq!(result.quality, PreviewQuality::Half, "rapid requests are a scrub");
+    assert_eq!(
+        result.quality,
+        PreviewQuality::Half,
+        "rapid requests are a scrub"
+    );
     assert!(result.generation > first);
 
     let renders = Stub::renders(&gate);
@@ -161,21 +186,38 @@ fn settling_after_scrub_renders_full_quality() {
         settle: Duration::from_millis(40),
     };
     let (stub, _gate) = Stub::new(false);
-    let mut scheduler = PreviewScheduler::with_clock(stub, policy, Arc::new(arc_cli::preview_scheduler::SystemClock));
+    let mut scheduler = PreviewScheduler::with_clock(
+        stub,
+        policy,
+        Arc::new(arc_cli::preview_scheduler::SystemClock),
+    );
 
     scheduler.request(1);
-    let first = scheduler.next_result(Duration::from_secs(2)).expect("first frame");
+    let first = scheduler
+        .next_result(Duration::from_secs(2))
+        .expect("first frame");
     assert_eq!(first.frame, 1);
-    assert_eq!(first.quality, PreviewQuality::Full, "a jump from idle is full quality");
+    assert_eq!(
+        first.quality,
+        PreviewQuality::Full,
+        "a jump from idle is full quality"
+    );
 
     scheduler.request(2); // within the scrub window
-    let half = scheduler.next_result(Duration::from_secs(2)).expect("scrub frame");
+    let half = scheduler
+        .next_result(Duration::from_secs(2))
+        .expect("scrub frame");
     assert_eq!((half.frame, half.quality), (2, PreviewQuality::Half));
     assert!(!half.upgraded);
 
-    let upgrade = scheduler.next_result(Duration::from_secs(2)).expect("settle upgrade");
+    let upgrade = scheduler
+        .next_result(Duration::from_secs(2))
+        .expect("settle upgrade");
     assert_eq!((upgrade.frame, upgrade.quality), (2, PreviewQuality::Full));
-    assert!(upgrade.upgraded, "the settle frame is an upgrade of the same position");
+    assert!(
+        upgrade.upgraded,
+        "the settle frame is an upgrade of the same position"
+    );
 }
 
 /// Cancel drops the pending request and the in-flight result; the worker stays alive for the next
@@ -198,7 +240,9 @@ fn cancel_drops_pending_and_in_flight_results() {
 
     let second = scheduler.request(7);
     assert!(second > first, "cancel and request advance the generation");
-    let result = scheduler.next_result(Duration::from_secs(2)).expect("new request after cancel");
+    let result = scheduler
+        .next_result(Duration::from_secs(2))
+        .expect("new request after cancel");
     assert_eq!(result.frame, 7);
     assert_eq!(result.generation, second);
 }
@@ -217,13 +261,71 @@ fn backpressure_keeps_a_single_pending_request() {
         scheduler.request(frame);
     }
     Stub::release(&gate);
-    let result = scheduler.next_result(Duration::from_secs(3)).expect("latest of 200");
+    let result = scheduler
+        .next_result(Duration::from_secs(3))
+        .expect("latest of 200");
     assert_eq!(result.frame, 200);
     let renders = Stub::renders(&gate);
     assert_eq!(
         renders.len(),
         2,
         "the pending slot holds one request, not a queue: {renders:?}"
+    );
+    // The policy is the default (scrub window 250 ms), so a sequence of rapid requests makes the
+    // frame half quality, which schedules a settle-time upgrade. The viewer must keep polling
+    // for it: `is_busy` stays true until the upgrade lands, then clears.
+    let upgrade = scheduler
+        .next_result(Duration::from_secs(2))
+        .expect("settle upgrade");
+    assert_eq!(upgrade.frame, 200);
+    assert!(upgrade.upgraded);
+    assert!(
+        !scheduler.is_busy(),
+        "after the settle upgrade nothing is outstanding"
+    );
+}
+
+/// A document snapshot and a live transform override reach the source before it composes.
+#[test]
+fn project_snapshot_and_live_override_reach_the_source() {
+    let clock = ManualClock::new();
+    let (stub, gate) = Stub::new(false);
+    let mut scheduler =
+        PreviewScheduler::with_clock(stub, PreviewPolicy::default(), clock as Arc<dyn Clock>);
+    let project = arc_core::model::Project::new(
+        "edited",
+        arc_core::time::FrameRate::Fps30,
+        arc_core::model::Resolution { w: 1280, h: 720 },
+    );
+    let clip = arc_core::ids::ClipId::generate();
+    let transform = arc_core::model::Transform::default();
+    scheduler.set_project(project);
+    scheduler.set_transform_override(Some((clip, transform)));
+    scheduler.request(0);
+    let result = scheduler
+        .next_result(Duration::from_secs(3))
+        .expect("a frame");
+    assert_eq!(result.frame, 0);
+    {
+        let state = gate.0.lock().expect("stub");
+        assert!(state.projects >= 1, "the edited snapshot was installed");
+        assert!(
+            state.overrides.iter().any(|o| o.is_some()),
+            "the live transform reached the source: {:?}",
+            state.overrides
+        );
+    }
+    scheduler.set_transform_override(None);
+    scheduler.request(1);
+    let _ = scheduler.next_result(Duration::from_secs(3));
+    assert!(
+        gate.0
+            .lock()
+            .expect("stub")
+            .overrides
+            .iter()
+            .any(|o| o.is_none()),
+        "clearing the override also reaches the source"
     );
 }
 

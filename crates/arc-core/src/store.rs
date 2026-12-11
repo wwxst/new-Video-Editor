@@ -378,7 +378,9 @@ fn move_stale_sidecar_aside(paths: &ProjectPaths) -> Result<bool, StoreError> {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "autosave".into());
-    let mut stale = paths.sidecar.with_file_name(format!("{base}.stale-{stamp}"));
+    let mut stale = paths
+        .sidecar
+        .with_file_name(format!("{base}.stale-{stamp}"));
     let mut n = 1u32;
     while stale.exists() {
         stale = paths
@@ -523,7 +525,10 @@ impl ProjectStore {
         // Write the snapshot aside, open the new journal, and only then publish the snapshot: a
         // failure between the two used to leave snapshot-rev next to the *old* journal, so recovery
         // picked rev and lost every later acknowledged record (audit F-14).
-        let mut tmp_name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+        let mut tmp_name = path
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_default();
         tmp_name.push(".tmp");
         let tmp = path.with_file_name(tmp_name);
         {

@@ -2,7 +2,9 @@
 //! settle upgrade, all with a stub source (no GPU, no window).
 
 use arc_cli::preview::{PreviewError, PreviewFrame, PreviewQuality};
-use arc_cli::preview_scheduler::{Clock, PreviewPolicy, PreviewScheduler, PreviewSource, SystemClock};
+use arc_cli::preview_scheduler::{
+    Clock, PreviewPolicy, PreviewScheduler, PreviewSource, SystemClock,
+};
 use arc_cli::preview_transport::PreviewTransport;
 use arc_core::time::Ratio;
 use std::sync::{Arc, Mutex};
@@ -11,6 +13,8 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 struct StubState {
     renders: Vec<(i64, PreviewQuality)>,
+    /// Snapshots installed through the transport, by project name.
+    projects: Vec<String>,
 }
 
 struct Stub {
@@ -18,6 +22,14 @@ struct Stub {
 }
 
 impl PreviewSource for Stub {
+    fn set_project(&mut self, project: arc_core::model::Project) {
+        self.state
+            .lock()
+            .expect("stub")
+            .projects
+            .push(project.meta.name.clone());
+    }
+
     fn frame(&mut self, frame: i64, quality: PreviewQuality) -> Result<PreviewFrame, PreviewError> {
         self.state
             .lock()
@@ -30,6 +42,8 @@ impl PreviewSource for Stub {
             height: 2,
             rgba: vec![0; 2 * 2 * 4],
             warnings: Vec::new(),
+            canvas: (2, 2),
+            source_sizes: Vec::new(),
         })
     }
 }
@@ -41,11 +55,8 @@ fn transport(policy: PreviewPolicy) -> (PreviewTransport, Renders) {
     let stub = Stub {
         state: renders.clone(),
     };
-    let scheduler = PreviewScheduler::with_clock(
-        stub,
-        policy,
-        Arc::new(SystemClock) as Arc<dyn Clock>,
-    );
+    let scheduler =
+        PreviewScheduler::with_clock(stub, policy, Arc::new(SystemClock) as Arc<dyn Clock>);
     let rate = Ratio::new(30, 1).expect("rate");
     (PreviewTransport::new(scheduler, 100, rate), renders)
 }
@@ -150,7 +161,11 @@ fn revisiting_a_cached_frame_does_not_recompose() {
     let before = renders(&st).len();
     t.seek(2);
     assert_eq!(t.frame().expect("cached frame").frame, 2, "instant display");
-    assert_eq!(renders(&st).len(), before, "no new render for a cached frame");
+    assert_eq!(
+        renders(&st).len(),
+        before,
+        "no new render for a cached frame"
+    );
     assert_eq!(t.cache_hits(), 1);
     assert!(!t.poll(), "nothing new from the scheduler");
 }
@@ -186,5 +201,140 @@ fn settle_upgrade_replaces_the_scrub_frame() {
             .iter()
             .any(|(f, q)| *f == 1 && *q == PreviewQuality::Half),
         "the scrub frame was rendered at half quality"
+    );
+}
+
+/// An edit invalidates the composited-frame cache: the next request re-composes the frame even
+/// though its index is cached, so the viewer cannot keep showing a stale document.
+#[test]
+fn invalidate_forces_a_fresh_composition_of_the_current_frame() {
+    let (mut t, st) = transport(no_scrub());
+    assert!(settle(&mut t));
+    let before = renders(&st).len();
+    t.seek(5);
+    assert!(settle(&mut t));
+    let after_seek = renders(&st).len();
+    // Going back to 5 hits the cache: it is displayed synchronously, with no new render.
+    t.seek(6);
+    assert!(settle(&mut t));
+    t.seek(5);
+    assert_eq!(
+        t.frame().expect("frame").frame,
+        5,
+        "cache hit displays at once"
+    );
+    assert_eq!(
+        renders(&st).len(),
+        after_seek + 1,
+        "frame 5 came from the cache"
+    );
+
+    t.invalidate();
+    assert!(settle(&mut t));
+    assert!(
+        renders(&st).len() > before + 2,
+        "invalidation must re-compose, renders: {:?}",
+        renders(&st)
+    );
+    assert_eq!(t.frame().expect("frame").frame, 5);
+}
+
+/// A pending request is visible to the viewer, so a paused seek can keep repainting until its
+/// frame lands instead of waiting for a timer.
+#[test]
+fn a_pending_frame_is_reported_until_it_arrives() {
+    let (mut t, _st) = transport(no_scrub());
+    assert!(settle(&mut t));
+    assert!(!t.is_pending(), "nothing in flight after the first frame");
+    t.seek(20);
+    assert!(t.is_pending(), "the seek has not been delivered yet");
+    assert!(settle(&mut t));
+    assert!(!t.is_pending());
+}
+
+/// The "full" preference bypasses the scrub window: no half-quality frame is ever requested.
+#[test]
+fn forcing_full_quality_never_requests_half_frames() {
+    let state: Renders = Arc::new(Mutex::new(StubState::default()));
+    let scheduler = PreviewScheduler::with_clock(
+        Stub {
+            state: state.clone(),
+        },
+        // A long scrub window would make every quick request half quality.
+        PreviewPolicy {
+            scrub_window: Duration::from_secs(10),
+            settle: Duration::from_millis(60),
+        },
+        Arc::new(SystemClock) as Arc<dyn Clock>,
+    );
+    let rate = Ratio::new(30, 1).expect("rate");
+    let mut t = PreviewTransport::new(scheduler, 100, rate);
+    t.set_adaptive_quality(false);
+    for f in [1, 2, 3, 4] {
+        t.seek(f);
+        let _ = settle(&mut t);
+    }
+    assert!(
+        renders(&state)
+            .iter()
+            .all(|(_, q)| *q == PreviewQuality::Full),
+        "renders: {:?}",
+        renders(&state)
+    );
+}
+
+/// Playback is not scrubbing: its requests arrive one frame period apart, which is inside the
+/// default scrub window, so the adaptive policy must not compose the whole playback at half
+/// quality. A seek keeps the scrub behaviour (that is what the window is for).
+#[test]
+fn playback_composes_full_quality_but_scrubbing_stays_half() {
+    let (mut t, st) = transport(PreviewPolicy::default());
+    assert!(settle(&mut t), "frame 0 arrives");
+    t.play();
+    for _ in 0..4 {
+        // One project frame at 30 fps; well inside the 250 ms scrub window.
+        assert!(t.advance(Duration::from_millis(34)));
+        let _ = settle(&mut t);
+    }
+    let played: Vec<(i64, PreviewQuality)> = renders(&st)
+        .into_iter()
+        .filter(|(f, _)| *f > 0)
+        .collect();
+    assert!(!played.is_empty(), "playback requested frames");
+    assert!(
+        played.iter().all(|(_, q)| *q == PreviewQuality::Full),
+        "playback must compose at full quality: {played:?}"
+    );
+    t.pause();
+    // A seek right after the last playback frame is still inside the scrub window.
+    t.seek(20);
+    let _ = settle(&mut t);
+    assert!(
+        renders(&st)
+            .iter()
+            .any(|(f, q)| *f == 20 && *q == PreviewQuality::Half),
+        "a seek inside the scrub window keeps the half-quality policy: {:?}",
+        renders(&st)
+    );
+}
+
+/// A new document snapshot reaches the composing worker and forces a fresh frame: this is the
+/// path an edit takes, and skipping it would leave the preview composing the old document.
+#[test]
+fn set_project_pushes_the_snapshot_and_recomposes() {
+    let (mut t, st) = transport(no_scrub());
+    assert!(settle(&mut t));
+    let mut project = arc_core::model::Project::new(
+        "edited-project",
+        arc_core::time::FrameRate::Fps30,
+        arc_core::model::Resolution { w: 320, h: 180 },
+    );
+    project.meta.name = "edited-project".into();
+    t.set_project(project);
+    assert!(settle(&mut t));
+    let names = st.lock().expect("stub").projects.clone();
+    assert!(
+        names.iter().any(|n| n == "edited-project"),
+        "the worker received the new snapshot: {names:?}"
     );
 }

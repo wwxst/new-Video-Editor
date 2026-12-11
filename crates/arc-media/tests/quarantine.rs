@@ -10,9 +10,9 @@
 //! unless the argument matches `STUB_MATCH`, which is how one process exercises a crashing, a
 //! hanging and a garbage-printing tool while still checking real media.
 
-use arc_media::probe::{ImportOutcome, PROBE_TIMEOUT, import_check};
-use arc_media::fixtures::write_counter_video;
 use arc_core::time::FrameRate;
+use arc_media::fixtures::write_counter_video;
+use arc_media::probe::{ImportOutcome, PROBE_TIMEOUT, import_check};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -158,7 +158,10 @@ fn quarantine_covers_crash_hang_and_garbage_and_the_process_survives() {
     set_mode("crash", "quarantine_crash.mkv", "");
     let started = Instant::now();
     let outcome = import_check(&crashing);
-    assert!(started.elapsed() < Duration::from_secs(10), "crash path was not immediate");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "crash path was not immediate"
+    );
     assert_quarantined("crash", outcome, "Crashed");
 
     // 3. a hanging tool is quarantined at the probe timeout, not left running

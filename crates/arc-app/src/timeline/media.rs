@@ -514,7 +514,11 @@ impl MediaHub {
             // If a decoded interval already covers this project time, its actual PTS is the cache
             // key. Otherwise ask the worker once for this path and wait: a long VFR gap must not
             // launch one decode per project frame.
-            match self.vfr.get(path).and_then(|intervals| intervals.find(time)) {
+            match self
+                .vfr
+                .get(path)
+                .and_then(|intervals| intervals.find(time))
+            {
                 Some(pts_us) => (
                     Key::Frame {
                         path: path.to_path_buf(),
@@ -1067,16 +1071,19 @@ fn decode_frame(
         .unwrap_or(f64::INFINITY);
     let t = time.clamp(0.0, (duration - 0.001).max(0.0));
     let micros = (t * 1_000_000.0).round() as i64;
-    let time = Time::new(micros, 1_000_000).map_err(|error| FrameError::Other(error.to_string()))?;
+    let time =
+        Time::new(micros, 1_000_000).map_err(|error| FrameError::Other(error.to_string()))?;
     let tick_time = Time::new(
         decoder.info().time_base.num(),
         i64::from(decoder.info().time_base.den()),
     )
     .map_err(|error| FrameError::Other(error.to_string()))?;
-    let frame = decoder.frame_displayed_at(time).map_err(|error| match error {
-        arc_media::MediaError::EndOfStream => FrameError::EndOfStream,
-        other => FrameError::Other(other.to_string()),
-    })?;
+    let frame = decoder
+        .frame_displayed_at(time)
+        .map_err(|error| match error {
+            arc_media::MediaError::EndOfStream => FrameError::EndOfStream,
+            other => FrameError::Other(other.to_string()),
+        })?;
     let pts_us = (frame.time.to_f64_lossy() * 1_000_000.0).round().max(0.0) as u64;
     let (width, height, rgba) = downscale(frame.rgba, frame.width, frame.height, THUMB_W, THUMB_H);
     Ok(DecodedFrame {
@@ -1862,8 +1869,7 @@ mod tests {
                 for project_frame in frames {
                     let sample = thumbnail_sample_time(project_rate, project_frame as u64, 1);
                     let expected = decoder.frame_displayed_at(sample).expect("displayed frame");
-                    let expected_pts =
-                        (expected.time.to_f64_lossy() * 1e6).round().max(0.0) as u64;
+                    let expected_pts = (expected.time.to_f64_lossy() * 1e6).round().max(0.0) as u64;
                     let expected_counter =
                         read_counter(expected.rgba, expected.width, expected.height)
                             .expect("counter");
@@ -1872,14 +1878,8 @@ mod tests {
                         expected_counter, expected_index,
                         "{project_rate:?} project / {source_rate:?} source, frame {project_frame}: counter must be the displayed source frame"
                     );
-                    let thumb_pts = settle_thumbnail(
-                        &mut hub,
-                        &ctx,
-                        &path,
-                        sample,
-                        source_rate,
-                        false,
-                    );
+                    let thumb_pts =
+                        settle_thumbnail(&mut hub, &ctx, &path, sample, source_rate, false);
                     assert_eq!(
                         thumb_pts, expected_pts,
                         "{project_rate:?} project / {source_rate:?} source, frame {project_frame}, pass {pass}"
@@ -1898,14 +1898,11 @@ mod tests {
         use arc_core::time::Ratio;
         use arc_media::fixtures::{read_counter, vfr_counter_pts_us, write_vfr_counter_video};
 
-        let path = std::env::temp_dir().join(format!(
-            "arcline-vfr-thumb-{}.mp4",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("arcline-vfr-thumb-{}.mp4", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let base_rate = Ratio::new(30, 1).unwrap();
-        write_vfr_counter_video(&path, 30, base_rate, 320, 180, 10, 0.2)
-            .expect("VFR fixture");
+        write_vfr_counter_video(&path, 30, base_rate, 320, 180, 10, 0.2).expect("VFR fixture");
         let expected = vfr_counter_pts_us(30, base_rate, 10, 0.2);
         let mut decoder = VideoDecoder::open(&path).expect("open VFR");
         let ctx = egui::Context::default();
@@ -1924,17 +1921,14 @@ mod tests {
                 let expected_frame = decoder.frame_displayed_at(sample).expect("displayed");
                 let expected_pts =
                     (expected_frame.time.to_f64_lossy() * 1e6).round().max(0.0) as u64;
-                let expected_counter =
-                    read_counter(expected_frame.rgba, expected_frame.width, expected_frame.height)
-                        .expect("counter");
-                let thumb_pts = settle_thumbnail(
-                    &mut hub,
-                    &ctx,
-                    &path,
-                    sample,
-                    FrameRate::Fps30,
-                    true,
-                );
+                let expected_counter = read_counter(
+                    expected_frame.rgba,
+                    expected_frame.width,
+                    expected_frame.height,
+                )
+                .expect("counter");
+                let thumb_pts =
+                    settle_thumbnail(&mut hub, &ctx, &path, sample, FrameRate::Fps30, true);
                 assert_eq!(
                     thumb_pts, expected_pts,
                     "VFR project frame {project_frame}, pass {pass}"
@@ -1943,7 +1937,9 @@ mod tests {
                     expected_counter as usize,
                     expected
                         .iter()
-                        .rposition(|pts| *pts <= (sample.to_f64_lossy() * 1e6).round() as u64 + 1_000)
+                        .rposition(
+                            |pts| *pts <= (sample.to_f64_lossy() * 1e6).round() as u64 + 1_000
+                        )
                         .expect("expected source frame"),
                     "the fixture counter and PTS table must agree"
                 );
@@ -1959,8 +1955,7 @@ mod tests {
         // The learned interval matches the decoder's one-tick boundary exactly: the cache switches
         // to frame 10 at the same rational time `frame_displayed_at` does.
         let tick = decoder.info().time_base;
-        let tick_time =
-            Time::new(tick.num(), i64::from(tick.den())).expect("container tick");
+        let tick_time = Time::new(tick.num(), i64::from(tick.den())).expect("container tick");
         let next_pts = {
             let frame9 = decoder
                 .frame_displayed_at(Time::new(300_000, 1_000_000).expect("0.3 s"))
@@ -2060,16 +2055,19 @@ mod tests {
             let mut decoders = Lru::new(DECODER_CAPACITY);
             // The unclamped overshoot (as the old painter would request it) must not be fatal:
             // decode_frame clamps internally and returns a real last frame.
-            let overshoot = Time::new(
-                ((duration + 0.05) * 1_000_000.0).round() as i64,
-                1_000_000,
-            )
-            .expect("time");
+            let overshoot = Time::new(((duration + 0.05) * 1_000_000.0).round() as i64, 1_000_000)
+                .expect("time");
             let clamped = clamp_sample_to_media(overshoot, Some(duration));
-            assert!(clamped.to_f64_lossy() <= duration, "{name}: clamped past media");
+            assert!(
+                clamped.to_f64_lossy() <= duration,
+                "{name}: clamped past media"
+            );
             let frame = decode_frame(&mut decoders, &path, clamped.to_f64_lossy())
                 .unwrap_or_else(|_| panic!("{name}: final tile must decode"));
-            assert!(frame.width > 0 && frame.height > 0, "{name}: empty final tile");
+            assert!(
+                frame.width > 0 && frame.height > 0,
+                "{name}: empty final tile"
+            );
         }
     }
 
@@ -2103,9 +2101,7 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/demo");
         let mut decoders = Lru::new(DECODER_CAPACITY);
         let a = decode_frame(&mut decoders, &root.join("city_street.mp4"), 3.0).expect("frame");
-        assert!(
-            a.width > 0 && a.height > 0 && a.rgba.len() == (a.width * a.height * 4) as usize
-        );
+        assert!(a.width > 0 && a.height > 0 && a.rgba.len() == (a.width * a.height * 4) as usize);
         // Adjacent 24 fps source frames must be different real frames.
         let b = decode_frame(
             &mut decoders,
@@ -2113,8 +2109,14 @@ mod tests {
             3.0 + 1.0 / 24.0,
         )
         .expect("next frame");
-        assert_ne!(a.pts_us, b.pts_us, "the decoder must advance to the next PTS");
-        assert_ne!(a.rgba, b.rgba, "adjacent source frames must not be identical");
+        assert_ne!(
+            a.pts_us, b.pts_us,
+            "the decoder must advance to the next PTS"
+        );
+        assert_ne!(
+            a.rgba, b.rgba,
+            "adjacent source frames must not be identical"
+        );
         let (iw, ih, _, _) =
             decode_still(&mut decoders, &root.join("mountain_lake.png")).expect("still");
         assert!(iw > 0 && ih > 0);

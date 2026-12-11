@@ -171,7 +171,12 @@ pub fn generate(root: &Path, regen: bool) -> Result<Vec<Entry>, String> {
         "counter_mpeg2_bframes.mkv",
         "counter MPEG-2/MKV open GOP, B-frames",
         regen,
-        |p| encode_counter(p, &["-c:v", "mpeg2video", "-q:v", "2", "-bf", "2", "-g", "15"]),
+        |p| {
+            encode_counter(
+                p,
+                &["-c:v", "mpeg2video", "-q:v", "2", "-bf", "2", "-g", "15"],
+            )
+        },
     )?;
     add(
         &mut e,
@@ -220,20 +225,27 @@ pub fn generate(root: &Path, regen: bool) -> Result<Vec<Entry>, String> {
         ("still.png", vec!["-frames:v", "1"]),
         ("still.jpg", vec!["-frames:v", "1", "-q:v", "2"]),
     ] {
-        add(&mut e, root, name, "still image; exact pixels", regen, |p| {
-            let pstr = p.to_string_lossy().to_string();
-            let mut cmd = vec![
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc2=size=320x180:rate=1",
-                "-pix_fmt",
-                "rgb24",
-            ];
-            cmd.extend(extra.iter().copied());
-            cmd.push(&pstr);
-            run_ffmpeg(&cmd)
-        })?;
+        add(
+            &mut e,
+            root,
+            name,
+            "still image; exact pixels",
+            regen,
+            |p| {
+                let pstr = p.to_string_lossy().to_string();
+                let mut cmd = vec![
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=320x180:rate=1",
+                    "-pix_fmt",
+                    "rgb24",
+                ];
+                cmd.extend(extra.iter().copied());
+                cmd.push(&pstr);
+                run_ffmpeg(&cmd)
+            },
+        )?;
     }
     // Mid-stream resolution change (audit F-02, experiment J).
     add(
@@ -246,18 +258,41 @@ pub fn generate(root: &Path, regen: bool) -> Result<Vec<Entry>, String> {
             let a = p.with_file_name("j_a.mkv");
             let b = p.with_file_name("j_b.mkv");
             run_ffmpeg(&[
-                "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=2", "-c:v",
-                "mpeg2video", "-q:v", "2", a.to_str().ok_or("utf8")?,
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=30:duration=2",
+                "-c:v",
+                "mpeg2video",
+                "-q:v",
+                "2",
+                a.to_str().ok_or("utf8")?,
             ])?;
             run_ffmpeg(&[
-                "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=2", "-c:v",
-                "mpeg2video", "-q:v", "2", b.to_str().ok_or("utf8")?,
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=640x360:rate=30:duration=2",
+                "-c:v",
+                "mpeg2video",
+                "-q:v",
+                "2",
+                b.to_str().ok_or("utf8")?,
             ])?;
             let list = p.with_file_name("j_list.txt");
             std::fs::write(&list, "file 'j_a.mkv'\nfile 'j_b.mkv'\n").map_err(|x| x.to_string())?;
             run_ffmpeg(&[
-                "-f", "concat", "-safe", "0", "-i", list.to_str().ok_or("utf8")?, "-c", "copy",
-                "-map", "0", p.to_str().ok_or("utf8")?,
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                list.to_str().ok_or("utf8")?,
+                "-c",
+                "copy",
+                "-map",
+                "0",
+                p.to_str().ok_or("utf8")?,
             ])
         },
     )?;
@@ -269,7 +304,17 @@ pub fn generate(root: &Path, regen: bool) -> Result<Vec<Entry>, String> {
         "audio_flac48.flac",
         "FLAC 48 kHz; exact",
         regen,
-        |p| run_ffmpeg(&["-f", "lavfi", "-i", &sine(48000, 1000), "-c:a", "flac", p.to_str().ok_or("utf8")?]),
+        |p| {
+            run_ffmpeg(&[
+                "-f",
+                "lavfi",
+                "-i",
+                &sine(48000, 1000),
+                "-c:a",
+                "flac",
+                p.to_str().ok_or("utf8")?,
+            ])
+        },
     )?;
     add(
         &mut e,
@@ -277,7 +322,17 @@ pub fn generate(root: &Path, regen: bool) -> Result<Vec<Entry>, String> {
         "audio_pcm48.wav",
         "PCM s16 48 kHz; exact",
         regen,
-        |p| run_ffmpeg(&["-f", "lavfi", "-i", &sine(48000, 1000), "-c:a", "pcm_s16le", p.to_str().ok_or("utf8")?]),
+        |p| {
+            run_ffmpeg(&[
+                "-f",
+                "lavfi",
+                "-i",
+                &sine(48000, 1000),
+                "-c:a",
+                "pcm_s16le",
+                p.to_str().ok_or("utf8")?,
+            ])
+        },
     )?;
     add(
         &mut e,
@@ -285,7 +340,17 @@ pub fn generate(root: &Path, regen: bool) -> Result<Vec<Entry>, String> {
         "audio_flac44.flac",
         "FLAC 44.1 kHz resampled to 48 kHz",
         regen,
-        |p| run_ffmpeg(&["-f", "lavfi", "-i", &sine(44100, 1000), "-c:a", "flac", p.to_str().ok_or("utf8")?]),
+        |p| {
+            run_ffmpeg(&[
+                "-f",
+                "lavfi",
+                "-i",
+                &sine(44100, 1000),
+                "-c:a",
+                "flac",
+                p.to_str().ok_or("utf8")?,
+            ])
+        },
     )?;
     add(
         &mut e,
@@ -303,8 +368,17 @@ pub fn generate(root: &Path, regen: bool) -> Result<Vec<Entry>, String> {
         regen,
         |p| {
             run_ffmpeg(&[
-                "-f", "lavfi", "-i", &sine(48000, 1000), "-c:a", "opus", "-strict",
-                "experimental", "-b:a", "96k", p.to_str().ok_or("utf8")?,
+                "-f",
+                "lavfi",
+                "-i",
+                &sine(48000, 1000),
+                "-c:a",
+                "opus",
+                "-strict",
+                "experimental",
+                "-b:a",
+                "96k",
+                p.to_str().ok_or("utf8")?,
             ])
         },
     )?;
@@ -316,8 +390,17 @@ pub fn generate(root: &Path, regen: bool) -> Result<Vec<Entry>, String> {
         regen,
         |p| {
             run_ffmpeg(&[
-                "-f", "lavfi", "-i", &sine(48000, 1000), "-c:a", "opus", "-strict",
-                "experimental", "-b:a", "96k", p.to_str().ok_or("utf8")?,
+                "-f",
+                "lavfi",
+                "-i",
+                &sine(48000, 1000),
+                "-c:a",
+                "opus",
+                "-strict",
+                "experimental",
+                "-b:a",
+                "96k",
+                p.to_str().ok_or("utf8")?,
             ])
         },
     )?;
@@ -329,7 +412,14 @@ pub fn generate(root: &Path, regen: bool) -> Result<Vec<Entry>, String> {
         regen,
         |p| {
             run_ffmpeg(&[
-                "-f", "lavfi", "-i", &sine(48000, 1000), "-c:a", "aac", "-b:a", "128k",
+                "-f",
+                "lavfi",
+                "-i",
+                &sine(48000, 1000),
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
                 p.to_str().ok_or("utf8")?,
             ])
         },
@@ -342,7 +432,8 @@ pub fn generate(root: &Path, regen: bool) -> Result<Vec<Entry>, String> {
         regen,
         |p| {
             run_ffmpeg(&[
-                "-f", "lavfi",
+                "-f",
+                "lavfi",
                 "-i",
                 "anoisesrc=color=white:sample_rate=48000:duration=2:seed=42",
                 "-c:a",
@@ -364,12 +455,30 @@ pub fn generate(root: &Path, regen: bool) -> Result<Vec<Entry>, String> {
             let stereo = p.with_file_name("k_stereo.mp2");
             let mono = p.with_file_name("k_mono.mp2");
             run_ffmpeg(&[
-                "-f", "lavfi", "-i", &sine(48000, 440), "-ac", "2", "-c:a", "mp2", "-b:a",
-                "192k", stereo.to_str().ok_or("utf8")?,
+                "-f",
+                "lavfi",
+                "-i",
+                &sine(48000, 440),
+                "-ac",
+                "2",
+                "-c:a",
+                "mp2",
+                "-b:a",
+                "192k",
+                stereo.to_str().ok_or("utf8")?,
             ])?;
             run_ffmpeg(&[
-                "-f", "lavfi", "-i", &sine(48000, 880), "-ac", "1", "-c:a", "mp2", "-b:a",
-                "96k", mono.to_str().ok_or("utf8")?,
+                "-f",
+                "lavfi",
+                "-i",
+                &sine(48000, 880),
+                "-ac",
+                "1",
+                "-c:a",
+                "mp2",
+                "-b:a",
+                "96k",
+                mono.to_str().ok_or("utf8")?,
             ])?;
             let mut bytes = std::fs::read(&stereo).map_err(|x| x.to_string())?;
             bytes.extend_from_slice(&std::fs::read(&mono).map_err(|x| x.to_string())?);
@@ -378,17 +487,34 @@ pub fn generate(root: &Path, regen: bool) -> Result<Vec<Entry>, String> {
     )?;
 
     // Broken / non-media files: import check must classify them and the shim must not be reached.
-    add(&mut e, root, "broken_truncated.mkv", "truncated container", regen, |p| {
-        let src = root.join("counter_ffv1_30.mkv");
-        let bytes = std::fs::read(&src).map_err(|x| x.to_string())?;
-        std::fs::write(p, &bytes[..bytes.len().min(4096)]).map_err(|x| x.to_string())
-    })?;
-    add(&mut e, root, "broken_zero.mkv", "zero-byte file", regen, |p| {
-        std::fs::write(p, b"").map_err(|x| x.to_string())
-    })?;
-    add(&mut e, root, "broken_text.mp4", "text renamed .mp4", regen, |p| {
-        std::fs::write(p, b"this is not a video\n").map_err(|x| x.to_string())
-    })?;
+    add(
+        &mut e,
+        root,
+        "broken_truncated.mkv",
+        "truncated container",
+        regen,
+        |p| {
+            let src = root.join("counter_ffv1_30.mkv");
+            let bytes = std::fs::read(&src).map_err(|x| x.to_string())?;
+            std::fs::write(p, &bytes[..bytes.len().min(4096)]).map_err(|x| x.to_string())
+        },
+    )?;
+    add(
+        &mut e,
+        root,
+        "broken_zero.mkv",
+        "zero-byte file",
+        regen,
+        |p| std::fs::write(p, b"").map_err(|x| x.to_string()),
+    )?;
+    add(
+        &mut e,
+        root,
+        "broken_text.mp4",
+        "text renamed .mp4",
+        regen,
+        |p| std::fs::write(p, b"this is not a video\n").map_err(|x| x.to_string()),
+    )?;
 
     Ok(e)
 }
@@ -438,7 +564,9 @@ fn collect_video(path: &Path, note: &str) -> Value {
         "frame_rate": info.frame_rate.map(|r| r.to_string()),
         "time_base": info.time_base.to_string(),
     });
-    let rate = info.frame_rate.unwrap_or(arc_core::Ratio::new(30, 1).expect("rate"));
+    let rate = info
+        .frame_rate
+        .unwrap_or(arc_core::Ratio::new(30, 1).expect("rate"));
     let mut sequential = Vec::new();
     for i in 0..120i64 {
         let t = frame_time(rate, i);
@@ -564,10 +692,7 @@ fn flatten(prefix: &str, v: &Value, out: &mut BTreeMap<String, Value>) {
     }
 }
 
-fn allowed(
-    allow: &Value,
-    path: &str,
-) -> Option<String> {
+fn allowed(allow: &Value, path: &str) -> Option<String> {
     let list = allow.get("allowed")?.as_array()?;
     for a in list {
         let entry = a.get("entry")?.as_str()?;

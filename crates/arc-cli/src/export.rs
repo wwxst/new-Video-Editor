@@ -15,6 +15,7 @@ use arc_render::{DrawItem, DrawLayer, Image, Renderer};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct ExportSpec {
@@ -52,7 +53,7 @@ pub struct RendererInfo {
 }
 
 /// width, height, RGBA8 pixels
-type DecodedFrame = (u32, u32, Vec<u8>);
+type DecodedFrame = Arc<(u32, u32, Vec<u8>)>;
 
 pub(crate) fn resolve(root: &Path, p: &str) -> PathBuf {
     let path = Path::new(p);
@@ -159,8 +160,10 @@ pub fn export(
     .map_err(|e| e.to_string())?;
 
     let mut decoders: HashMap<AssetId, Option<VideoDecoder>> = HashMap::new();
-    let mut titles_skipped = false;
     let mut unsupported = Vec::new();
+    // Rasterised titles live across the whole export: the same caption is one image, not one per
+    // frame. The size depends only on the canvas and the text, both fixed for this job.
+    let mut titles: HashMap<(String, u32), DecodedFrame> = HashMap::new();
     for f in from..to {
         let plan = plan_frame(project, f);
         // decode every source this frame needs, one entry per planned item
@@ -183,7 +186,7 @@ pub fn export(
                         // Match the viewer/thumbnail frame selection: the frame displayed at the
                         // planned source time, not a half-frame-biased seek target.
                         match dec.as_mut().map(|d| d.frame_displayed_at(*time)) {
-                            Some(Ok(fr)) => Some((fr.width, fr.height, fr.rgba.to_vec())),
+                            Some(Ok(fr)) => Some(Arc::new((fr.width, fr.height, fr.rgba.to_vec()))),
                             Some(Err(e)) => {
                                 warnings.push(format!("frame {f}: {asset} at {time}: {e}"));
                                 None
@@ -191,9 +194,18 @@ pub fn export(
                             None => None,
                         }
                     }
-                    SourcePlan::Title { .. } => {
-                        titles_skipped = true;
-                        None
+                    SourcePlan::Title { text, style } => {
+                        let px = arc_render::geometry::title_px(h as f64);
+                        let key = (format!("{text}\u{0}{style}"), px as u32);
+                        Some(
+                            titles
+                                .entry(key)
+                                .or_insert_with(|| match arc_render::text::rasterize(text, px) {
+                                    Some(t) => Arc::new((t.width, t.height, t.rgba)),
+                                    None => Arc::new((1, 1, vec![0u8, 0, 0, 0])),
+                                })
+                                .clone(),
+                        )
                     }
                 };
                 row.push(decoded);
@@ -210,15 +222,27 @@ pub fn export(
                     .iter()
                     .zip(row)
                     .filter_map(|(item, src)| {
-                        let (fw, fh, px) = src.as_ref()?;
-                        Some(DrawItem::from_plan(
-                            item,
-                            Image {
-                                width: *fw,
-                                height: *fh,
-                                rgba: px,
-                            },
-                        ))
+                        let (fw, fh, px) = src.as_ref()?.as_ref();
+                        let image = Image {
+                            width: *fw,
+                            height: *fh,
+                            rgba: px,
+                        };
+                        Some(match &item.source {
+                            SourcePlan::Title { style, .. } => {
+                                let base = arc_render::geometry::title_transform(
+                                    style,
+                                    (*fw, *fh),
+                                    w as f64,
+                                    h as f64,
+                                );
+                                let mut title = DrawItem::title_from_plan(item, image);
+                                title.transform =
+                                    arc_render::geometry::compose_title(&base, &item.transform);
+                                title
+                            }
+                            SourcePlan::Media { .. } => DrawItem::from_plan(item, image),
+                        })
                     })
                     .collect(),
             })
@@ -236,9 +260,6 @@ pub fn export(
     }
     let enc = encoder.finish().map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(&wav);
-    if titles_skipped {
-        warnings.push(crate::preview::TITLE_WARNING.to_string());
-    }
     for e in &unsupported {
         warnings.push(format!(
             "effect {e} has no GPU implementation yet; passed through"

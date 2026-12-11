@@ -96,9 +96,7 @@ pub fn resolve_imports(project_path: &Path, commands: &mut [Command]) -> Result<
                 *status = AssetStatus::Ok;
             }
             arc_media::probe::ImportOutcome::Quarantined {
-                kind: k,
-                probe: p,
-                ..
+                kind: k, probe: p, ..
             } => {
                 *kind = k.unwrap_or(AssetKind::Video);
                 *probe = p;
@@ -115,16 +113,14 @@ pub fn resolve_imports(project_path: &Path, commands: &mut [Command]) -> Result<
     Ok(())
 }
 
-    /// True when `s` uses a Windows device-namespace or verbatim prefix (`\\.\pipe\x`,
-    /// `\\?\GLOBALROOT\...`, `//./...`, `//?/...`); these are handle-style accesses, not media files.
-    pub fn is_device_path(s: &str) -> bool {
-        let lower = s.to_ascii_lowercase();
-        [
-            r"\\.\", r"\\?\", r"\.\", r"\?\", "//./", "//?/",
-        ]
+/// True when `s` uses a Windows device-namespace or verbatim prefix (`\\.\pipe\x`,
+/// `\\?\GLOBALROOT\...`, `//./...`, `//?/...`); these are handle-style accesses, not media files.
+pub fn is_device_path(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    [r"\\.\", r"\\?\", r"\.\", r"\?\", "//./", "//?/"]
         .iter()
         .any(|p| lower.starts_with(p))
-    }
+}
 
 #[cfg(test)]
 mod tests {

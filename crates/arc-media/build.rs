@@ -140,7 +140,10 @@ fn main() {
                         .filter_map(|x| x.parse().ok())
                         .collect();
                     if parts.len() < 3 {
-                        panic!("arc-media: pkg-config {name} has an unparseable version {:?}", l.version);
+                        panic!(
+                            "arc-media: pkg-config {name} has an unparseable version {:?}",
+                            l.version
+                        );
                     }
                     check_version(lib, (parts[0], parts[1], parts[2]), (ma, mi, mc))
                         .unwrap_or_else(|e| panic!("arc-media: {e}"));

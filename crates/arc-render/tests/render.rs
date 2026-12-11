@@ -44,6 +44,7 @@ fn item<'a>(
         transform: t,
         opacity,
         additive,
+        kind: arc_render::ItemKind::Media,
         effects: fx,
     }
 }
@@ -54,7 +55,9 @@ fn item<'a>(
 static GPU_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn serial() -> std::sync::MutexGuard<'static, ()> {
-    GPU_SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    GPU_SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 fn renderer() -> Renderer {
     Renderer::new_headless().expect("a GPU or software adapter is required for render tests")

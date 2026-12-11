@@ -3,8 +3,9 @@
 Checkpoint date: 2026-11-25. Supersedes the earlier WIP handover of `720a99a`.
 
 **State: the workspace builds against the pinned FFmpeg 9.1 package, clippy exits 0 (pre-existing lint
-warnings only), and 152 tests pass** (Windows 11, Intel integrated GPU; see 搂3 for the exact counts and the three-run evidence in
-`reports/ffmpeg-9.1-differential.md`). All P0 audit defects are fixed, the FFmpeg 8.1.3 鈫?9.1
+warnings only), and 413 tests pass, 15 ignored** (Windows 11, Intel integrated GPU; the current
+`cargo test --workspace` run and the player acceptance are recorded in
+`reports/player-acceptance-2026-12-08.md`). All P0 audit defects are fixed, the FFmpeg 8.1.3 鈫?9.1
 upgrade is implemented (spec steps 0鈥?), and the follow-up work closed twelve more audit findings
 (F-06, F-07, F-08, F-11, F-12, F-13, F-14, F-24, F-26, F-28, F-29, F-31). The remaining findings
 are deferred with a written reason and recommendation in
@@ -120,6 +121,19 @@ scripts/dev-env.sh
 | **F Agent surface** | **Started**: JSON-RPC session with 11 of 15 methods; **MCP, local IPC, live attach, control methods, notifications over RPC not started** | |
 | J, G, I, H | Not started | |
 
+### Player acceptance (2026-12-08)
+
+The preview player (title bar, canvas with selection/transform, transport bar) was accepted against
+a running build; see [reports/player-acceptance-2026-12-08.md](reports/player-acceptance-2026-12-08.md).
+Two real defects were found and fixed: title glyphs rendered at ≤25 % alpha in preview **and export**
+(`fill_contour` divided coverage by `SS*SS` although the x axis is not supersampled), and playback
+composed at half resolution for its whole duration (the playback clock used the scrub-window
+heuristic). Paused idle CPU is now ~0.2 % of one core (T2 closed). One pre-existing defect is
+recorded as backlog **T5**: `TimelineModel::to_project` emits lanes in visual top→bottom order while
+`docs/02` defines `tracks` as bottom→top, so the main video composites above the Images and B-roll
+lanes and stills are hidden in the preview. Suite: **413 passed / 0 failed / 15 ignored**, clippy
+exit 0.
+
 ### Commands available today
 
 ```
@@ -143,8 +157,10 @@ JSON-RPC methods implemented: `project.open` (incl. `create`), `project.describe
 Missing versus docs/06 搂4.1: `history.list`, `inspect.frame`, `control.request`, `control.release`, and pushed
 notifications.
 
-## 3. Test results (all green, 152 tests, 1 ignored)
+## 3. Test results (all green, 413 tests, 15 ignored)
 
+The current run is logged in `reports/player-acceptance-2026-12-08-tests.log` (36 suites,
+413 passed, 0 failed, 15 ignored) with clippy in `reports/player-acceptance-2026-12-08-clippy.log`.
 Three consecutive full `cargo test --workspace` runs and a clean clippy run on the FFmpeg 9.1 switch
 are recorded in [reports/ffmpeg-9.1-differential.md](reports/ffmpeg-9.1-differential.md) 搂5; the
 per-crate table below is the current suite.
@@ -167,11 +183,11 @@ per-crate table below is the current suite.
 | arc-media `tests/paths.rs` | 2 | Local-file-only opening; URL/device paths refused before I/O; spaces/non-ASCII file: URLs |
 | arc-media `tests/runtime.rs` | 3 | Runtime identity/licence/ident, verified tools and encoder set, `libsvtav1` encode+decode |
 | arc-media `tests/differential.rs` | 1 | FFmpeg 8.1.3-vs-9.1 corpus harness (skipped unless `ARCLINE_CORPUS_DIR` is set; step-1 baseline committed) |
-| arc-render unit + `tests/plan.rs` + `tests/render.rs` | 1 + 1 + 5 | Manifests; frame planning incl. dissolve weights and handles; GPU bit-exact determinism, 1-LSB pass-through, color correct within 2 LSB of the CPU reference, transforms, linear-light opacity/dissolve, every effect runs or is reported |
+| arc-render unit + `tests/plan.rs` + `tests/render.rs` | 1 + 1 + 5 | Manifests; frame planning incl. dissolve weights, handles and subtitles above video; GPU bit-exact determinism, 1-LSB pass-through, color correct within 2 LSB of the CPU reference, transforms, linear-light opacity/dissolve, every effect runs or is reported; title glyphs reach full alpha, geometry matches the compositor quad |
 | arc-audio unit | 3 | **Block-size parity** (1鈥?096 identical) with a synthetic source, positions/gain/pan/fades/varispeed, WAV header. Parity through the real decoder for AAC/MP3/Opus/resampled media still shows the P2 F-06 defect |
-| arc-cli `tests/preview.rs` | 14 | Phase C C1: preview frame equals the export frame (single layer and two-track transformed overlay), half quality at native source decode, decoded-source cache hits/steps and byte-budget eviction, quality switch, unavailable asset/title warnings, out-of-range/missing-sequence typed errors, relinked asset reopens |
+| arc-cli `tests/preview.rs` | 19 | Phase C C1: preview frame equals the export frame (single layer and two-track transformed overlay), half quality at native source decode, decoded-source cache hits/steps and byte-budget eviction, quality switch, unavailable asset warnings, out-of-range/missing-sequence typed errors, relinked asset reopens; title rendering, live transform override, half-quality title scale (player acceptance) |
 | arc-cli `tests/preview_scheduler.rs` | 6 | Phase C C2: latest-wins coalescing (200 requests 鈫?2 renders), slow render never queues the newest, settle upgrade to full quality, cancel drops pending/in-flight work, shutdown/drop leave no worker |
-| arc-cli `tests/preview_transport.rs` | 8 | Phase C C3: viewer transport - seek/step/play advanced by elapsed time, pause, clamping, restart from the end, composited-frame cache hit without re-composition, settle upgrade replaces the scrub frame |
+| arc-cli `tests/preview_transport.rs` | 13 | Phase C C3: viewer transport - seek/step/play advanced by elapsed time, pause, clamping, restart from the end, composited-frame cache hit without re-composition, settle upgrade replaces the scrub frame; forcing full quality, playback is full while a seek stays half, document snapshot reaches the worker |
 | arc-cli `tests/preview_benchmark.rs` | 1 | C3 benchmark: 1080p, 4 tracks, 8 effects - full 29.92 fps / half 87.84 fps on the Intel iGPU (asserts only a sane floor) |
 | arc-app unit + editor | 3 | Viewer helpers (`fit_size`, `timecode`) and PoC embed gating (**F-31**) |
 | arc-cli `tests/cli.rs`, `render_e2e.rs`, `rpc.rs` | 4 + 6 + 4 | CLI contract incl. `new --overwrite`; import checks and scheme/device rejection; **end-to-end: every output frame verified exact** (FFV1, H.264, ranges) with audio and the 搂4.5 `ffmpeg` report block; AV1/ProRes/DNxHD decode; RPC semantics, create/locked/existing, out-of-process render job |

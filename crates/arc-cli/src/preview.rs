@@ -8,22 +8,66 @@
 //! or composes, so preview and export cannot drift apart silently.
 
 use crate::export::resolve;
-use arc_core::ids::AssetId;
-use arc_core::model::{Asset, Project};
+use arc_core::ids::{AssetId, ClipId};
+use arc_core::model::{Asset, Project, Transform};
 use arc_core::time::Time;
 use arc_media::VideoDecoder;
-use arc_render::plan::{frame_count, plan_frame, SourcePlan};
+use arc_render::plan::{SourcePlan, frame_count, plan_frame};
 use arc_render::{DrawItem, DrawLayer, Image, Renderer};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 /// Decoded source bytes kept in memory (docs/03 §3: in-memory, no disk cache in v1). A byte budget,
 /// not a frame count: one 4K frame is 33 MB, so a fixed count would blow the budget on large media.
 const DEFAULT_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 
-pub const TITLE_WARNING: &str = "title clips are not rendered yet (text renderer pending); they were skipped";
+/// Rasterised titles kept across frames. A title image is small (a few hundred KB at most) and
+/// changes only when the text or the canvas does; bounding the count keeps a pathological project
+/// with hundreds of distinct captions from growing it without limit.
+const TITLE_CACHE_ENTRIES: usize = 32;
+
+/// Rasterise a title for the compositor, reusing the project-wide glyph cache.
+///
+/// The text height is a fraction of the canvas, so a title looks the same at 1080p and 4K and in
+/// half-quality scrub frames. The result is white glyph coverage; the compositor turns it into
+/// text with a soft shadow in its own pass.
+fn title_image(
+    cache: &mut HashMap<(String, u32), Arc<CachedFrame>>,
+    text: &str,
+    style: &str,
+    seq_h: u32,
+) -> Arc<CachedFrame> {
+    // Rasterise at the *sequence* height even when composing a half-quality scrub frame. The
+    // title is placed by `title_transform`, which fits the glyph image into the output frame, so a
+    // sequence-sized image keeps the same fraction of the picture at every quality. Rasterising at
+    // the output height would make scrub frames' titles twice as large once the viewer scales the
+    // half-resolution buffer up to the canvas.
+    let px = arc_render::geometry::title_px(seq_h as f64);
+    let key = (format!("{text}\u{0}{style}"), px as u32);
+    if let Some(image) = cache.get(&key) {
+        return image.clone();
+    }
+    if cache.len() >= TITLE_CACHE_ENTRIES {
+        cache.clear();
+    }
+    let image = match arc_render::text::rasterize(text, px) {
+        Some(t) => Arc::new(CachedFrame {
+            width: t.width,
+            height: t.height,
+            rgba: Arc::from(t.rgba),
+        }),
+        // An empty or unsupported title contributes no pixels; it is still a valid frame.
+        None => Arc::new(CachedFrame {
+            width: 1,
+            height: 1,
+            rgba: Arc::from([0u8, 0, 0, 0]),
+        }),
+    };
+    cache.insert(key, image.clone());
+    image
+}
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum PreviewError {
@@ -69,8 +113,15 @@ pub struct PreviewFrame {
     pub height: u32,
     /// RGBA8, `width × height × 4` bytes.
     pub rgba: Vec<u8>,
-    /// Problems met while composing this frame (unavailable assets, unsupported effects, titles).
+    /// Problems met while composing this frame (unavailable assets, unsupported effects).
     pub warnings: Vec<String>,
+    /// The sequence's canvas size in project pixels. The viewer sizes its viewport from this, not
+    /// from the (possibly half-quality) pixel buffer, so a scrub frame and a settled frame occupy
+    /// the same rectangle.
+    pub canvas: (u32, u32),
+    /// Native source sizes of the assets used by this frame, for the editor's transform overlay.
+    /// A source missing here has no known size yet (the decoder has not reported one).
+    pub source_sizes: Vec<(AssetId, (u32, u32))>,
 }
 
 /// Instrumentation used by the tests and by the scheduler's diagnostics.
@@ -119,7 +170,11 @@ fn file_fingerprint(root: &Path, asset: &Asset) -> FileFingerprint {
     let (len, modified) = std::fs::metadata(&path)
         .map(|m| (m.len(), m.modified().ok()))
         .unwrap_or((0, None));
-    FileFingerprint { path, len, modified }
+    FileFingerprint {
+        path,
+        len,
+        modified,
+    }
 }
 
 fn push_warning(warnings: &mut Vec<String>, message: String) {
@@ -146,6 +201,14 @@ pub struct PreviewEngine {
     cache_bytes: u64,
     budget_bytes: u64,
     stats: PreviewStats,
+    /// A live transform for one clip: the editing overlay's in-progress gesture. It is applied
+    /// after planning and never touches the project file, so the dragged content moves in the
+    /// preview while the document stays untouched until the pointer is released.
+    transform_override: Option<(ClipId, Transform)>,
+    /// Rasterised titles kept across frames, keyed by `(text, pixel height)` and bounded by
+    /// [`TITLE_CACHE_ENTRIES`]. Without this every composed frame re-rasterises every visible
+    /// title, which is the single largest per-frame cost in the demo timeline.
+    titles: HashMap<(String, u32), Arc<CachedFrame>>,
 }
 
 impl std::fmt::Debug for PreviewEngine {
@@ -191,7 +254,15 @@ impl PreviewEngine {
             cache_bytes: 0,
             budget_bytes: DEFAULT_CACHE_BYTES,
             stats: PreviewStats::default(),
+            transform_override: None,
+            titles: HashMap::new(),
         }
+    }
+
+    /// Set (or clear) a live transform for one clip. The preview re-composes with it; the
+    /// document is not changed and an export never sees it.
+    pub fn set_transform_override(&mut self, over: Option<(ClipId, Transform)>) {
+        self.transform_override = over;
     }
 
     pub fn project(&self) -> &Project {
@@ -218,6 +289,10 @@ impl PreviewEngine {
         self.cache.clear();
         self.order.clear();
         self.cache_bytes = 0;
+        // A new document can rename or re-place titles; drop the glyph cache and any gesture
+        // preview, which belonged to the old snapshot.
+        self.titles.clear();
+        self.transform_override = None;
         self.project = project;
     }
 
@@ -266,7 +341,11 @@ impl PreviewEngine {
     pub fn frame(&mut self, frame: i64) -> Result<PreviewFrame, PreviewError> {
         let (seq_w, seq_h, total) = {
             let seq = self.project.sequence().ok_or(PreviewError::NoSequence)?;
-            (seq.resolution.w, seq.resolution.h, frame_count(&self.project))
+            (
+                seq.resolution.w,
+                seq.resolution.h,
+                frame_count(&self.project),
+            )
         };
         if frame < 0 || frame >= total {
             return Err(PreviewError::OutOfRange { frame, end: total });
@@ -274,20 +353,38 @@ impl PreviewEngine {
         let divisor = self.quality.divisor();
         let width = (seq_w / divisor).max(1);
         let height = (seq_h / divisor).max(1);
-        let plan = plan_frame(&self.project, frame);
+        let mut plan = plan_frame(&self.project, frame);
+        // A canvas gesture's live transform is applied here, after planning and before drawing.
+        // The document still holds the old value; this is what makes the dragged content move
+        // instead of only its selection box.
+        if let Some((clip, over)) = &self.transform_override {
+            for layer in &mut plan {
+                for item in &mut layer.items {
+                    if &item.clip == clip {
+                        item.transform = *over;
+                    }
+                }
+            }
+        }
 
         let mut warnings = Vec::new();
+        let mut source_sizes: Vec<(AssetId, (u32, u32))> = Vec::new();
         let mut sources: Vec<Vec<Option<Arc<CachedFrame>>>> = Vec::with_capacity(plan.len());
         for layer in &plan {
             let mut row = Vec::with_capacity(layer.items.len());
             for item in &layer.items {
                 match &item.source {
                     SourcePlan::Media { asset, time } => {
-                        row.push(self.decode(asset, *time, &mut warnings))
+                        let decoded = self.decode(asset, *time, &mut warnings);
+                        if let Some(cached) = &decoded
+                            && !source_sizes.iter().any(|(a, _)| a == asset)
+                        {
+                            source_sizes.push((asset.clone(), (cached.width, cached.height)));
+                        }
+                        row.push(decoded);
                     }
-                    SourcePlan::Title { .. } => {
-                        push_warning(&mut warnings, TITLE_WARNING.to_string());
-                        row.push(None);
+                    SourcePlan::Title { text, style } => {
+                        row.push(Some(title_image(&mut self.titles, text, style, seq_h)));
                     }
                 }
             }
@@ -305,14 +402,28 @@ impl PreviewEngine {
                     .zip(row)
                     .filter_map(|(item, source)| {
                         let cached = source.as_ref()?;
-                        Some(DrawItem::from_plan(
-                            item,
-                            Image {
-                                width: cached.width,
-                                height: cached.height,
-                                rgba: &cached.rgba,
-                            },
-                        ))
+                        let image = Image {
+                            width: cached.width,
+                            height: cached.height,
+                            rgba: &cached.rgba,
+                        };
+                        Some(match &item.source {
+                            SourcePlan::Title { style, .. } => {
+                                // Titles are rasterised at output scale: place them at their
+                                // natural size, then apply the clip's own offset transform.
+                                let base = arc_render::geometry::title_transform(
+                                    style,
+                                    (cached.width, cached.height),
+                                    seq_w as f64,
+                                    seq_h as f64,
+                                );
+                                let mut title = DrawItem::title_from_plan(item, image);
+                                title.transform =
+                                    arc_render::geometry::compose_title(&base, &item.transform);
+                                title
+                            }
+                            SourcePlan::Media { .. } => DrawItem::from_plan(item, image),
+                        })
                     })
                     .collect(),
             })
@@ -335,6 +446,8 @@ impl PreviewEngine {
             height,
             rgba: pixels,
             warnings,
+            canvas: (seq_w, seq_h),
+            source_sizes,
         })
     }
 
@@ -355,7 +468,10 @@ impl PreviewEngine {
             return Some(cached);
         }
         let Some(asset_info) = self.project.assets.get(asset) else {
-            push_warning(warnings, format!("video for {asset} unavailable: unknown asset"));
+            push_warning(
+                warnings,
+                format!("video for {asset} unavailable: unknown asset"),
+            );
             return None;
         };
         let current = file_fingerprint(&self.media_root, asset_info);

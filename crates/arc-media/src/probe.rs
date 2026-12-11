@@ -180,7 +180,16 @@ fn test_decode(path: &Path, seek: Option<Time>) -> Result<tools::Output, String>
     // truncated or unreadable at that point, which the exit code alone does not reveal.
     cmd.args(["-protocol_whitelist", "file", "-i"])
         .arg(&url)
-        .args(["-t", "1", "-nostats", "-progress", "pipe:1", "-f", "null", "-"]);
+        .args([
+            "-t",
+            "1",
+            "-nostats",
+            "-progress",
+            "pipe:1",
+            "-f",
+            "null",
+            "-",
+        ]);
     tools::run(cmd, PROBE_TIMEOUT).map_err(|e| e.to_string())
 }
 

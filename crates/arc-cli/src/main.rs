@@ -220,22 +220,17 @@ fn run(cli: Cli) -> Result<String, Fail> {
         } => {
             let rate = FrameRate::parse(fps).map_err(|e| Fail::from(CommandError::from(e)))?;
             let project = Project::new(name, rate, parse_resolution(res)?);
-            let host = EngineHost::create(
-                path,
-                project,
-                arc_render::builtin::catalog(),
-                d,
-                *overwrite,
-            )
-            .map_err(|e| match e {
-                arc_core::runtime::HostError::Store(arc_core::store::StoreError::Locked(_)) => {
-                    fail("project_locked", &e)
-                }
-                arc_core::runtime::HostError::Store(arc_core::store::StoreError::Exists(_)) => {
-                    fail("project_exists", &e)
-                }
-                other => fail("io_error", other),
-            })?;
+            let host =
+                EngineHost::create(path, project, arc_render::builtin::catalog(), d, *overwrite)
+                    .map_err(|e| match e {
+                        arc_core::runtime::HostError::Store(
+                            arc_core::store::StoreError::Locked(_),
+                        ) => fail("project_locked", &e),
+                        arc_core::runtime::HostError::Store(
+                            arc_core::store::StoreError::Exists(_),
+                        ) => fail("project_exists", &e),
+                        other => fail("io_error", other),
+                    })?;
             let p = host.published();
             let out = inspect::describe(&p.project, p.revision, false);
             finish(host)?;
@@ -439,4 +434,3 @@ fn main() -> ExitCode {
         }
     }
 }
-

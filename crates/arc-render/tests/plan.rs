@@ -79,3 +79,30 @@ fn plans_sources_transitions_and_effects() {
     assert_eq!(fx.params.get("exposure").copied(), Some(1.0));
     assert!(plan_frame(&p, 200).is_empty());
 }
+
+/// A caption on a subtitle track must appear above the picture, whatever its list position. The
+/// compositor draws layers in plan order, so this is a real ordering contract, not cosmetic.
+#[test]
+fn subtitle_tracks_composite_above_video_layers() {
+    let mut e = engine();
+    // Put the subtitle track *below* the video track in the sequence, then add a title there.
+    let cmds: Vec<Command> = serde_json::from_value(json!([
+        {"op":"track.add","id":"tr_s1","kind":"subtitle","index":0},
+        {"op":"title.add","id":"cl_cap","track":"tr_s1","text":"Caption","start":{"num":0,"den":1},"duration":{"num":1,"den":1}}
+    ]))
+    .expect("cmds");
+    e.apply(ApplyRequest {
+        commands: cmds,
+        ..Default::default()
+    })
+    .expect("subtitle");
+    let p = e.snapshot();
+    let layers = plan_frame(&p, 0);
+    // The caption is last, i.e. drawn last and therefore on top.
+    let last = layers.last().expect("a layer");
+    assert!(
+        matches!(last.items[0].source, SourcePlan::Title { .. }),
+        "the subtitle must be the top layer, got {:?}",
+        last.items[0].source
+    );
+}

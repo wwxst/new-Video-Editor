@@ -242,8 +242,14 @@ fn snapshot_rotation_publishes_after_the_journal_opens() {
         !s.paths().snapshot(1).exists(),
         "no snapshot may be published without its journal"
     );
-    assert!(s.paths().snapshot(0).exists(), "the previous snapshot survives");
-    assert!(s.paths().journal(0).exists(), "the previous journal survives");
+    assert!(
+        s.paths().snapshot(0).exists(),
+        "the previous snapshot survives"
+    );
+    assert!(
+        s.paths().journal(0).exists(),
+        "the previous journal survives"
+    );
     std::fs::remove_dir(&blocked).expect("unblock");
     s.write_snapshot(&p, 1).expect("rotation");
     assert!(s.paths().snapshot(1).exists());

@@ -69,6 +69,8 @@ pub struct Restore {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<Resolution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracks: Option<Vec<Track>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub markers: Option<Vec<Marker>>,
@@ -81,6 +83,11 @@ pub struct Restore {
 pub enum Command {
     #[serde(rename = "project.rename")]
     ProjectRename { name: String },
+
+    /// Change the active sequence's canvas size (and with it the project ratio). The frame rate
+    /// stays fixed: changing it would silently re-time every clip on the timeline.
+    #[serde(rename = "sequence.set_resolution")]
+    SequenceSetResolution { resolution: Resolution },
 
     #[serde(rename = "track.add")]
     TrackAdd {
@@ -286,6 +293,7 @@ impl Command {
     pub fn op(&self) -> &'static str {
         match self {
             Command::ProjectRename { .. } => "project.rename",
+            Command::SequenceSetResolution { .. } => "sequence.set_resolution",
             Command::TrackAdd { .. } => "track.add",
             Command::TrackRemove { .. } => "track.remove",
             Command::TrackSetProperties { .. } => "track.set_properties",
@@ -476,6 +484,27 @@ pub fn apply_command(
             Ok(json!({"op": "project.rename"}))
         }
 
+        Command::SequenceSetResolution { resolution } => {
+            // The compositor plans in output pixels, so the bounds are what a GPU texture can take.
+            const MIN_SIDE: u32 = 16;
+            const MAX_SIDE: u32 = 8192;
+            if !(MIN_SIDE..=MAX_SIDE).contains(&resolution.w)
+                || !(MIN_SIDE..=MAX_SIDE).contains(&resolution.h)
+            {
+                return Err(err(
+                    ErrorKind::OutOfRange,
+                    format!(
+                        "resolution {}x{} is outside {MIN_SIDE}..={MAX_SIDE} on each side",
+                        resolution.w, resolution.h
+                    ),
+                )
+                .at("resolution"));
+            }
+            let seq = seq_mut(p)?;
+            seq.resolution = *resolution;
+            Ok(json!({"op": "sequence.set_resolution", "w": resolution.w, "h": resolution.h}))
+        }
+
         Command::TrackAdd {
             id,
             kind,
@@ -546,10 +575,20 @@ pub fn apply_command(
                     .get(ti)
                     .ok_or_else(|| err(ErrorKind::UnknownTrack, "track vanished"))?;
                 if current.kind != TrackKind::Video {
-                    return Err(err(ErrorKind::TrackKindMismatch, "only a video track can be main"));
+                    return Err(err(
+                        ErrorKind::TrackKindMismatch,
+                        "only a video track can be main",
+                    ));
                 }
-                if seq.tracks.iter().any(|other| other.id != current.id && other.main) {
-                    return Err(err(ErrorKind::InvalidCommand, "sequence already has a main track"));
+                if seq
+                    .tracks
+                    .iter()
+                    .any(|other| other.id != current.id && other.main)
+                {
+                    return Err(err(
+                        ErrorKind::InvalidCommand,
+                        "sequence already has a main track",
+                    ));
                 }
             }
             let t = seq
@@ -1247,6 +1286,9 @@ pub fn apply_command(
                 }
             }
             let seq = seq_mut(p)?;
+            if let Some(resolution) = &restore.resolution {
+                seq.resolution = *resolution;
+            }
             if let Some(tr) = &restore.tracks {
                 seq.tracks = tr.iter().cloned().collect();
             }
@@ -1262,6 +1304,7 @@ pub fn apply_command(
 pub fn inverse_of(before: &Project, after: &Project) -> Command {
     let mut r = Restore {
         name: None,
+        resolution: None,
         tracks: None,
         markers: None,
         assets: Vec::new(),
@@ -1270,6 +1313,9 @@ pub fn inverse_of(before: &Project, after: &Project) -> Command {
         r.name = Some(before.meta.name.clone());
     }
     if let (Some(b), Some(a)) = (before.sequence(), after.sequence()) {
+        if b.resolution != a.resolution {
+            r.resolution = Some(b.resolution);
+        }
         if b.tracks != a.tracks {
             r.tracks = Some(b.tracks.iter().cloned().collect());
         }
@@ -1325,7 +1371,10 @@ pub fn validate_project(p: &Project, catalog: &dyn EffectCatalog) -> CmdResult<(
                 ));
             }
             if main_seen {
-                return Err(err(ErrorKind::InvalidCommand, "sequence has more than one main track"));
+                return Err(err(
+                    ErrorKind::InvalidCommand,
+                    "sequence has more than one main track",
+                ));
             }
             main_seen = true;
         }

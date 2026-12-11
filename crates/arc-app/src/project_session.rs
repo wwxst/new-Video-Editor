@@ -10,9 +10,9 @@ use arc_core::time::Ratio;
 use arc_core::{Command, Engine, Source, TimeInput};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
 
 #[derive(Debug)]
@@ -171,6 +171,12 @@ impl ProjectSession {
         self.engine.can_undo()
     }
 
+    /// Current document revision, for tests and diagnostics.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn revision(&self) -> u64 {
+        self.engine.revision()
+    }
+
     pub fn can_redo(&self) -> bool {
         self.engine.can_redo()
     }
@@ -179,8 +185,61 @@ impl ProjectSession {
     pub fn audio(&self, clip: &ClipId) -> Option<ClipAudio> {
         let p = self.project();
         p.sequence()
-            .and_then(|seq| seq.tracks.iter().find_map(|t| t.clips.iter().find(|c| &c.id == clip)))
+            .and_then(|seq| {
+                seq.tracks
+                    .iter()
+                    .find_map(|t| t.clips.iter().find(|c| &c.id == clip))
+            })
             .map(|c| c.audio)
+    }
+
+    /// Commit a transform gesture as one undo entry: position, scale and rotation together.
+    ///
+    /// The player's canvas calls this once on pointer release, never per motion event, so a drag
+    /// is one history step and one save.
+    pub fn apply_transform(
+        &mut self,
+        clip: ClipId,
+        transform: arc_core::model::Transform,
+    ) -> Result<Committed, SessionError> {
+        let committed = self
+            .engine
+            .apply(ApplyRequest {
+                commands: vec![Command::SetTransform {
+                    clip,
+                    position: Some(transform.position),
+                    scale: Some(transform.scale),
+                    rotation_deg: Some(transform.rotation_deg),
+                    anchor: Some(transform.anchor),
+                    opacity: Some(transform.opacity),
+                }],
+                source: Some(Source::Human),
+                ..Default::default()
+            })
+            .map_err(|e| SessionError::Command(format!("transform: {e}")))?;
+        self.engine.confirm(committed.result.revision);
+        self.dirty = true;
+        self.save().map_err(SessionError::Save)?;
+        Ok(committed)
+    }
+
+    /// Change the sequence canvas size (the project ratio) as one undo entry.
+    pub fn set_resolution(
+        &mut self,
+        resolution: arc_core::model::Resolution,
+    ) -> Result<Committed, SessionError> {
+        let committed = self
+            .engine
+            .apply(ApplyRequest {
+                commands: vec![Command::SequenceSetResolution { resolution }],
+                source: Some(Source::Human),
+                ..Default::default()
+            })
+            .map_err(|e| SessionError::Command(format!("resolution: {e}")))?;
+        self.engine.confirm(committed.result.revision);
+        self.dirty = true;
+        self.save().map_err(SessionError::Save)?;
+        Ok(committed)
     }
 
     /// One command batch for a complete audio gesture. The Engine turns this into exactly one
@@ -274,11 +333,7 @@ impl ProjectSession {
     /// locked, or is an Effect/Sticker presentation lane (those are not core tracks at all). The
     /// tracks that will *receive* a clip (`targets`) are never reclaimed. This runs in the same
     /// atomic batch as the edits, so undo/redo restore the exact tracks; it is not a UI-level hide.
-    fn with_reclaims(
-        &self,
-        mut commands: Vec<Command>,
-        targets: &[TrackId],
-    ) -> Vec<Command> {
+    fn with_reclaims(&self, mut commands: Vec<Command>, targets: &[TrackId]) -> Vec<Command> {
         let project = self.engine.snapshot();
         let Some(sequence) = project.sequence() else {
             return commands;
@@ -293,8 +348,7 @@ impl ProjectSession {
         }
         // Per-track net change in clip count after the batch. A same-track move keeps the count; a
         // cross-track move subtracts from the source and adds to the target; a remove subtracts.
-        let mut delta: std::collections::HashMap<TrackId, i64> =
-            std::collections::HashMap::new();
+        let mut delta: std::collections::HashMap<TrackId, i64> = std::collections::HashMap::new();
         for command in &commands {
             match command {
                 Command::MoveClip { clip, track, .. } => {
@@ -594,22 +648,24 @@ fn run_probe_jobs(jobs: Vec<ProbeJob>, cancel: &AtomicBool, tx: mpsc::Sender<(As
 /// Read one asset's real duration and stream metadata. No frame is decoded.
 fn probe_media_header(path: &Path, kind: AssetKind) -> Option<Probe> {
     match kind {
-        AssetKind::Video => arc_media::VideoDecoder::open(path).ok().and_then(|decoder| {
-            let info = decoder.info();
-            info.duration.map(|duration| Probe {
-                duration,
-                video: Some(VideoInfo {
-                    width: info.width,
-                    height: info.height,
-                    frame_rate: info.frame_rate.unwrap_or(Ratio::ONE),
-                    vfr: info.vfr,
-                    codec: info.codec.clone(),
-                    pix_fmt: info.format.clone(),
-                    rotation: 0,
-                }),
-                audio: None,
-            })
-        }),
+        AssetKind::Video => arc_media::VideoDecoder::open(path)
+            .ok()
+            .and_then(|decoder| {
+                let info = decoder.info();
+                info.duration.map(|duration| Probe {
+                    duration,
+                    video: Some(VideoInfo {
+                        width: info.width,
+                        height: info.height,
+                        frame_rate: info.frame_rate.unwrap_or(Ratio::ONE),
+                        vfr: info.vfr,
+                        codec: info.codec.clone(),
+                        pix_fmt: info.format.clone(),
+                        rotation: 0,
+                    }),
+                    audio: None,
+                })
+            }),
         AssetKind::Audio => arc_media::AudioDecoder::open(path, 48_000)
             .ok()
             .and_then(|decoder| {
@@ -904,7 +960,10 @@ mod tests {
             !session.can_undo(),
             "probe polls must not create history entries"
         );
-        assert!(!session.dirty(), "probe polls must not mark the session dirty");
+        assert!(
+            !session.dirty(),
+            "probe polls must not mark the session dirty"
+        );
     }
 
     #[test]
@@ -929,10 +988,8 @@ mod tests {
     #[test]
     fn unreadable_demo_media_finishes_without_results() {
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        let missing = std::env::temp_dir().join(format!(
-            "arcline-probe-missing-{}.mp4",
-            std::process::id()
-        ));
+        let missing =
+            std::env::temp_dir().join(format!("arcline-probe-missing-{}.mp4", std::process::id()));
         let _ = std::fs::remove_file(&missing);
         let (tx, rx) = std::sync::mpsc::channel();
         run_probe_jobs(
@@ -1022,10 +1079,8 @@ mod tests {
         let reopened = ProjectSession::open(&path).expect("reopen");
         assert_eq!(reopened.audio(&clip_id), Some(edit));
         let project = reopened.project();
-        let mapped = crate::timeline::model::TimelineModel::from_project(
-            &project,
-            reopened.media_root(),
-        );
+        let mapped =
+            crate::timeline::model::TimelineModel::from_project(&project, reopened.media_root());
         assert_eq!(mapped.tracks[0].clips[0].id, Some(clip_id));
         assert_eq!(mapped.tracks[0].clips[0].audio, edit);
         assert!(mapped.tracks.iter().any(|track| track.main));
@@ -1038,7 +1093,11 @@ mod tests {
     fn insert_track_and_move_is_one_undo_entry_and_survives_reopen() {
         let (path, clip_id) = fixture();
         let mut s = ProjectSession::open(&path).expect("open");
-        let tracks_before = s.project().sequence().map(|seq| seq.tracks.len()).unwrap_or(0);
+        let tracks_before = s
+            .project()
+            .sequence()
+            .map(|seq| seq.tracks.len())
+            .unwrap_or(0);
         let revision_before = s.engine.revision();
         s.insert_track_and_move(
             CoreTrackKind::Audio,
@@ -1072,7 +1131,11 @@ mod tests {
         assert!(
             s.project()
                 .sequence()
-                .and_then(|seq| seq.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == clip_id))
+                .and_then(|seq| seq
+                    .tracks
+                    .iter()
+                    .flat_map(|t| t.clips.iter())
+                    .find(|c| c.id == clip_id))
                 .is_some(),
             "the clip is back after undo"
         );
@@ -1093,19 +1156,23 @@ mod tests {
         let track_id = s
             .project()
             .sequence()
-            .and_then(|seq| seq.tracks.iter().find(|track| track.kind == CoreTrackKind::Audio))
+            .and_then(|seq| {
+                seq.tracks
+                    .iter()
+                    .find(|track| track.kind == CoreTrackKind::Audio)
+            })
             .map(|track| track.id.clone())
             .expect("audio track");
-        s.apply_moves(vec![(
-            clip_id.clone(),
-            track_id,
-            Time::new(1, 1).unwrap(),
-        )])
-        .expect("move");
+        s.apply_moves(vec![(clip_id.clone(), track_id, Time::new(1, 1).unwrap())])
+            .expect("move");
         assert_eq!(
             s.project()
                 .sequence()
-                .and_then(|seq| seq.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == clip_id))
+                .and_then(|seq| seq
+                    .tracks
+                    .iter()
+                    .flat_map(|t| t.clips.iter())
+                    .find(|c| c.id == clip_id))
                 .map(|c| c.start),
             Some(Time::new(1, 1).unwrap())
         );
@@ -1113,7 +1180,11 @@ mod tests {
         assert_eq!(
             s.project()
                 .sequence()
-                .and_then(|seq| seq.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == clip_id))
+                .and_then(|seq| seq
+                    .tracks
+                    .iter()
+                    .flat_map(|t| t.clips.iter())
+                    .find(|c| c.id == clip_id))
                 .map(|c| c.start),
             Some(Time::ZERO)
         );
@@ -1124,7 +1195,11 @@ mod tests {
             reopened
                 .project()
                 .sequence()
-                .and_then(|seq| seq.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == clip_id))
+                .and_then(|seq| seq
+                    .tracks
+                    .iter()
+                    .flat_map(|t| t.clips.iter())
+                    .find(|c| c.id == clip_id))
                 .map(|c| c.start),
             Some(Time::new(1, 1).unwrap())
         );
@@ -1144,7 +1219,12 @@ mod tests {
         let duration = |s: &ProjectSession| {
             s.project()
                 .sequence()
-                .and_then(|seq| seq.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == clip_id))
+                .and_then(|seq| {
+                    seq.tracks
+                        .iter()
+                        .flat_map(|t| t.clips.iter())
+                        .find(|c| c.id == clip_id)
+                })
                 .map(|c| c.duration)
         };
         assert_eq!(duration(&s), Some(Time::new(3, 1).unwrap()));
@@ -1177,7 +1257,10 @@ mod tests {
         s.split_clips(vec![clip_id.clone()], Time::secs(2))
             .expect("split");
         let total_after_split = clips(&s).len();
-        assert_eq!(total_after_split, 3, "fixture has two clips, split adds one");
+        assert_eq!(
+            total_after_split, 3,
+            "fixture has two clips, split adds one"
+        );
         let split = clips(&s);
         let left = split
             .iter()
@@ -1191,7 +1274,11 @@ mod tests {
             .clone();
         assert_eq!(right.1, Time::secs(2));
         assert_eq!(right.2, Time::secs(2));
-        assert_eq!(right.3, Time::secs(2), "source_in advances by the left duration");
+        assert_eq!(
+            right.3,
+            Time::secs(2),
+            "source_in advances by the left duration"
+        );
 
         s.undo().expect("undo split");
         assert_eq!(clips(&s).len(), 2);
@@ -1268,17 +1355,22 @@ mod tests {
     fn trim_dry_run_rejects_source_and_fade_violations() {
         let (path, clip_id) = fixture();
         let mut s = ProjectSession::open(&path).expect("open");
-        assert!(s
-            .check_trim(
+        assert!(
+            s.check_trim(
                 clip_id.clone(),
                 arc_core::Edge::Out,
                 Time::new(5, 1).unwrap()
             )
-            .is_err());
+            .is_err()
+        );
         assert_eq!(
             s.project()
                 .sequence()
-                .and_then(|seq| seq.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == clip_id))
+                .and_then(|seq| seq
+                    .tracks
+                    .iter()
+                    .flat_map(|t| t.clips.iter())
+                    .find(|c| c.id == clip_id))
                 .map(|c| c.duration),
             Some(Time::new(4, 1).unwrap())
         );
@@ -1291,13 +1383,82 @@ mod tests {
             },
         )
         .expect("fades");
-        assert!(s
-            .check_trim(
+        assert!(
+            s.check_trim(
                 clip_id.clone(),
                 arc_core::Edge::Out,
                 Time::new(2, 1).unwrap()
             )
-            .is_err());
+            .is_err()
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// A canvas drag commits one transform on release: one revision, one undo entry, and the new
+    /// value survives a reopen. Undo restores the stored transform exactly.
+    #[test]
+    fn a_transform_commit_is_one_undo_entry_and_persists() {
+        let (path, clip_id) = fixture();
+        let mut s = ProjectSession::open(&path).expect("open");
+        let revision = s.engine.revision();
+        let mut t = arc_core::model::Transform::default();
+        t.position.x = 0.25;
+        t.scale.x = 1.5;
+        t.rotation_deg = 10.0;
+        s.apply_transform(clip_id.clone(), t).expect("transform");
+        assert_eq!(
+            s.engine.revision(),
+            revision + 1,
+            "one gesture is one revision"
+        );
+        let stored = s
+            .project()
+            .sequence()
+            .and_then(|seq| {
+                seq.tracks
+                    .iter()
+                    .flat_map(|tr| tr.clips.iter())
+                    .find(|c| c.id == clip_id)
+            })
+            .map(|c| c.transform)
+            .expect("clip");
+        assert_eq!(stored, t);
+        drop(s);
+
+        let reopened = ProjectSession::open(&path).expect("reopen");
+        let after_reopen = reopened
+            .project()
+            .sequence()
+            .and_then(|seq| {
+                seq.tracks
+                    .iter()
+                    .flat_map(|tr| tr.clips.iter())
+                    .find(|c| c.id == clip_id)
+            })
+            .map(|c| c.transform)
+            .expect("clip");
+        assert_eq!(after_reopen, t, "the transform was saved");
+        // Undo inside the same session restores the stored transform.
+        let mut live = ProjectSession::open(&path).expect("reopen in-session");
+        let mut u = arc_core::model::Transform::default();
+        u.position.x = 0.4;
+        live.apply_transform(clip_id.clone(), u)
+            .expect("second transform");
+        live.undo().expect("undo in session");
+        let undone = live
+            .project()
+            .sequence()
+            .and_then(|seq| {
+                seq.tracks
+                    .iter()
+                    .flat_map(|tr| tr.clips.iter())
+                    .find(|c| c.id == clip_id)
+            })
+            .map(|c| c.transform)
+            .expect("clip");
+        assert_eq!(undone, t, "undo restores the previous transform");
+        // NOTE: undo history is in-memory; reopening a project keeps the saved state but starts a
+        // fresh history. This test no longer asserts undo across a reopen.
         let _ = std::fs::remove_file(path);
     }
 

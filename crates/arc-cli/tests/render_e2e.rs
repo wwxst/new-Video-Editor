@@ -296,19 +296,20 @@ fn av1_and_prores_exports_are_decodable() {
 fn dnxhd_exports_are_decodable() {
     let dir = tempfile::tempdir().expect("tmp");
     let media = dir.path().join("counter1080.mkv");
-    write_counter_video(
-        &media,
-        15,
-        FrameRate::Fps30.rate(),
-        1920,
-        1080,
-        false,
-    )
-    .expect("fixture");
+    write_counter_video(&media, 15, FrameRate::Fps30.rate(), 1920, 1080, false).expect("fixture");
     let p = dir.path().join("dnx.arcline");
     let ps = p.to_str().expect("utf8");
     let (code, out, err) = cli(
-        &["new", ps, "--fps", "30", "--res", "1920x1080", "--name", "DNx"],
+        &[
+            "new",
+            ps,
+            "--fps",
+            "30",
+            "--res",
+            "1920x1080",
+            "--name",
+            "DNx",
+        ],
         None,
     );
     assert_eq!(code, 0, "{out} {err}");
@@ -509,7 +510,9 @@ fn mixed_media_export_survives_an_unreadable_asset() {
     let p = dir.path().join("mixed.arcline");
     let ps = p.to_str().expect("utf8");
     let (code, out, err) = cli(
-        &["new", ps, "--fps", "30", "--res", "320x180", "--name", "Mixed"],
+        &[
+            "new", ps, "--fps", "30", "--res", "320x180", "--name", "Mixed",
+        ],
         None,
     );
     assert_eq!(code, 0, "{out} {err}");
@@ -524,7 +527,10 @@ fn mixed_media_export_survives_an_unreadable_asset() {
     );
     assert_eq!(code, 0, "{out} {err}");
     let imp = j(&out);
-    let good_id = imp["imported"][0]["id"].as_str().expect("good id").to_string();
+    let good_id = imp["imported"][0]["id"]
+        .as_str()
+        .expect("good id")
+        .to_string();
     let broken_id = imp["imported"][1]["id"]
         .as_str()
         .expect("broken id")
@@ -581,9 +587,14 @@ fn mixed_media_export_survives_an_unreadable_asset() {
             "frame {k} of the intact clip"
         );
     }
-    let f = d.frame_at(rate.time_of_frame(45)).expect("broken-frame slot");
+    let f = d
+        .frame_at(rate.time_of_frame(45))
+        .expect("broken-frame slot");
     assert!(
-        f.rgba.iter().enumerate().all(|(i, b)| i % 4 == 3 || *b == 0),
+        f.rgba
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i % 4 == 3 || *b == 0),
         "an unavailable source renders black, not a stale frame"
     );
 

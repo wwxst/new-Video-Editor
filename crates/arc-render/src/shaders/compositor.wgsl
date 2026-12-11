@@ -143,3 +143,16 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
     let c = textureSample(src_tex, src_samp, in.uv);
     return vec4<f32>(c.rgb, 1.0);
 }
+
+// ---- title overlay ---------------------------------------------------------------------------
+// A title is drawn as text coverage: premultiplied white where the glyphs are, transparent
+// elsewhere. `c.x` is opacity and `c.y` is a soft drop shadow under the glyphs (both 0..1).
+
+@fragment
+fn fs_title(in: VsOut) -> @location(0) vec4<f32> {
+    let s = textureSample(src_tex, src_samp, in.uv);
+    let coverage = s.a * prm.c.x;
+    let shadow = s.r * prm.c.y * 0.55;
+    let a = coverage + shadow * (1.0 - coverage);
+    return vec4<f32>(a, a, a, a);
+}

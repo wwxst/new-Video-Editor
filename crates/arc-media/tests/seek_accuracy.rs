@@ -8,8 +8,8 @@
 //! stream start may resolve to the stream's first frame.
 
 use arc_core::time::FrameRate;
-use arc_media::fixtures::{counter_frame, read_counter};
 use arc_media::VideoDecoder;
+use arc_media::fixtures::{counter_frame, read_counter};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -49,7 +49,9 @@ fn encode_counter(dir: &Path, name: &str, frames: u32, extra: &[&str]) {
     {
         let stdin = child.stdin.as_mut().expect("stdin");
         for i in 0..frames {
-            stdin.write_all(&counter_frame(i, W, H)).expect("write frame");
+            stdin
+                .write_all(&counter_frame(i, W, H))
+                .expect("write frame");
         }
     }
     drop(child.stdin.take());
@@ -176,7 +178,8 @@ fn mpeg4_part2_in_mp4_with_bframes_is_frame_exact() {
 /// checked by hash against the sequential decode.
 #[test]
 fn h264_with_bframes_returns_the_sequential_frame() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/counter_h264_qsv.mp4");
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/counter_h264_qsv.mp4");
     let rate = FrameRate::Fps30;
     let mut d = VideoDecoder::open(&path).expect("open");
     let mut hashes = Vec::new();

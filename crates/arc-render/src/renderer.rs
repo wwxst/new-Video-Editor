@@ -31,6 +31,16 @@ pub struct Image<'a> {
     pub rgba: &'a [u8],
 }
 
+/// What kind of content a [`DrawItem`] carries; it selects the fragment pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ItemKind {
+    /// Decoded media (or a rasterised still): drawn as an opaque quad.
+    #[default]
+    Media,
+    /// A title's glyph coverage: white premultiplied, with a soft shadow, drawn over the layer.
+    Title,
+}
+
 /// One item to draw: a source image plus the planned transform, opacity and effects.
 #[derive(Debug, Clone)]
 pub struct DrawItem<'a> {
@@ -38,6 +48,7 @@ pub struct DrawItem<'a> {
     pub transform: Transform,
     pub opacity: f64,
     pub additive: bool,
+    pub kind: ItemKind,
     pub effects: &'a [crate::plan::EffectPlan],
 }
 
@@ -48,7 +59,16 @@ impl<'a> DrawItem<'a> {
             transform: plan.transform,
             opacity: plan.opacity,
             additive: plan.additive,
+            kind: ItemKind::Media,
             effects: &plan.effects,
+        }
+    }
+
+    /// A title: the plan's transform and opacity, with `image` holding the glyph coverage.
+    pub fn title_from_plan(plan: &'a ItemPlan, image: Image<'a>) -> Self {
+        DrawItem {
+            kind: ItemKind::Title,
+            ..DrawItem::from_plan(plan, image)
         }
     }
 }
@@ -77,6 +97,8 @@ struct Params {
 struct Pipelines {
     quad_over: wgpu::RenderPipeline,
     quad_add: wgpu::RenderPipeline,
+    title_over: wgpu::RenderPipeline,
+    title_add: wgpu::RenderPipeline,
     prepare: wgpu::RenderPipeline,
     resolve: wgpu::RenderPipeline,
     effects: HashMap<&'static str, wgpu::RenderPipeline>,
@@ -275,6 +297,26 @@ impl Renderer {
                 &module,
                 "vs_quad",
                 "fs_quad",
+                WORK,
+                Some(ADDITIVE),
+                true,
+            ),
+            title_over: pipeline(
+                &device,
+                &pl,
+                &module,
+                "vs_quad",
+                "fs_title",
+                WORK,
+                Some(PREMUL_OVER),
+                true,
+            ),
+            title_add: pipeline(
+                &device,
+                &pl,
+                &module,
+                "vs_quad",
+                "fs_title",
                 WORK,
                 Some(ADDITIVE),
                 true,
@@ -501,21 +543,16 @@ impl Renderer {
     }
 
     /// Affine mapping of a source of `sw×sh` into a `w×h` frame: fit, then the clip transform.
+    ///
+    /// The corner math lives in [`crate::geometry::quad_corners`] so the editor's selection box
+    /// is drawn from the exact same mapping the compositor renders with.
     fn quad_params(t: &Transform, sw: u32, sh: u32, w: u32, h: u32, opacity: f64) -> Params {
-        let (w, h, sw, sh) = (w as f64, h as f64, sw as f64, sh as f64);
-        let fit = (w / sw).min(h / sh);
-        let (qw, qh) = (sw * fit * t.scale.x, sh * fit * t.scale.y);
-        let (cx, cy) = (w / 2.0 + t.position.x * w, h / 2.0 + t.position.y * h);
-        let (s, c) = t.rotation_deg.to_radians().sin_cos();
-        // pixel(u, v) = center + R · ((u − ax)·qw, (v − ay)·qh)
-        let px = |u: f64, v: f64| {
-            let (lx, ly) = ((u - t.anchor.x) * qw, (v - t.anchor.y) * qh);
-            (cx + c * lx - s * ly, cy + s * lx + c * ly)
-        };
-        let ndc = |(x, y): (f64, f64)| (x / w * 2.0 - 1.0, 1.0 - y / h * 2.0);
-        let o = ndc(px(0.0, 0.0));
-        let ux = ndc(px(1.0, 0.0));
-        let vy = ndc(px(0.0, 1.0));
+        let (w, h) = (w as f64, h as f64);
+        let quad = crate::geometry::quad_corners(t, sw as f64, sh as f64, w, h);
+        let ndc = |p: crate::geometry::Point| (p.x / w * 2.0 - 1.0, 1.0 - p.y / h * 2.0);
+        let o = ndc(quad.corners[0]);
+        let ux = ndc(quad.corners[1]);
+        let vy = ndc(quad.corners[3]);
         Params {
             a: [
                 (ux.0 - o.0) as f32,
@@ -631,14 +668,31 @@ impl Renderer {
                         retired.push(std::mem::replace(&mut cur, next));
                     }
                 }
-                let qp = Self::quad_params(&item.transform, sw, sh, w, h, item.opacity);
-                let bg = self.bind(&cur.create_view(&Default::default()), qp);
-                let pipe = if item.additive {
-                    &self.pipes.quad_add
-                } else {
-                    &self.pipes.quad_over
+                let mut qp = Self::quad_params(&item.transform, sw, sh, w, h, item.opacity);
+                let (pipe, vertices) = match item.kind {
+                    ItemKind::Media => (
+                        if item.additive {
+                            &self.pipes.quad_add
+                        } else {
+                            &self.pipes.quad_over
+                        },
+                        4,
+                    ),
+                    ItemKind::Title => {
+                        // c.y carries the shadow strength; the glyph texture is white coverage.
+                        qp.c[1] = 1.0;
+                        (
+                            if item.additive {
+                                &self.pipes.title_add
+                            } else {
+                                &self.pipes.title_over
+                            },
+                            4,
+                        )
+                    }
                 };
-                Self::pass(&mut enc, &layer_view, None, pipe, &bg, 4);
+                let bg = self.bind(&cur.create_view(&Default::default()), qp);
+                Self::pass(&mut enc, &layer_view, None, pipe, &bg, vertices);
                 retired.push(cur);
             }
             let mut lp = full;

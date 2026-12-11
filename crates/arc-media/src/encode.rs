@@ -356,7 +356,10 @@ mod tests {
             assert!(VideoCodec::parse(name).is_some(), "{name} must parse");
             assert!(VideoCodec::HELP.contains(name), "{name} missing from HELP");
         }
-        assert_eq!(VideoCodec::HELP.matches('|').count(), VideoCodec::NAMES.len() - 1);
+        assert_eq!(
+            VideoCodec::HELP.matches('|').count(),
+            VideoCodec::NAMES.len() - 1
+        );
     }
 
     #[test]

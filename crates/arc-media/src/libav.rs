@@ -68,11 +68,7 @@ fn version_string(v: u32) -> String {
 }
 
 /// Pure comparison used by the runtime check and its unit tests.
-fn validate_runtime(
-    build: &[u32; 5],
-    runtime: &[u32; 5],
-    licenses: &[String; 5],
-) -> Vec<String> {
+fn validate_runtime(build: &[u32; 5], runtime: &[u32; 5], licenses: &[String; 5]) -> Vec<String> {
     let mut problems = Vec::new();
     for (i, name) in LIBRARIES.iter().enumerate() {
         let (b, r) = (build[i], runtime[i]);
@@ -437,16 +433,12 @@ impl VideoDecoder {
     /// rate is lower than the project rate.
     pub fn frame_displayed_at(&mut self, t: Time) -> Result<FrameRef<'_>, MediaError> {
         let tb = self.info.time_base;
-        let tick = Time::new(tb.num(), tb.den() as i64)
-            .map_err(|e| MediaError::Decode(e.to_string()))?;
+        let tick =
+            Time::new(tb.num(), tb.den() as i64).map_err(|e| MediaError::Decode(e.to_string()))?;
         self.frame_at_impl(t, Some(tick))
     }
 
-    fn frame_at_impl(
-        &mut self,
-        t: Time,
-        bias: Option<Time>,
-    ) -> Result<FrameRef<'_>, MediaError> {
+    fn frame_at_impl(&mut self, t: Time, bias: Option<Time>) -> Result<FrameRef<'_>, MediaError> {
         let tb = self.info.time_base;
         let aim = match bias {
             Some(bias) => t
@@ -585,31 +577,69 @@ mod tests {
 
     #[test]
     fn runtime_check_accepts_the_pinned_build() {
-        let b = [v(61, 19, 100), v(63, 24, 100), v(63, 16, 100), v(10, 5, 100), v(7, 6, 100)];
+        let b = [
+            v(61, 19, 100),
+            v(63, 24, 100),
+            v(63, 16, 100),
+            v(10, 5, 100),
+            v(7, 6, 100),
+        ];
         assert!(validate_runtime(&b, &b, &licenses()).is_empty());
         // A later 9.x minor is fine (ABI rule within a major).
-        let r = [v(61, 20, 100), v(63, 26, 100), v(63, 17, 100), v(10, 6, 100), v(7, 7, 100)];
+        let r = [
+            v(61, 20, 100),
+            v(63, 26, 100),
+            v(63, 17, 100),
+            v(10, 6, 100),
+            v(7, 7, 100),
+        ];
         assert!(validate_runtime(&b, &r, &licenses()).is_empty());
     }
 
     #[test]
     fn runtime_check_refuses_major_minor_and_licence_mismatches() {
-        let b = [v(61, 19, 100), v(63, 24, 100), v(63, 16, 100), v(10, 5, 100), v(7, 6, 100)];
+        let b = [
+            v(61, 19, 100),
+            v(63, 24, 100),
+            v(63, 16, 100),
+            v(10, 5, 100),
+            v(7, 6, 100),
+        ];
         let mut r = b;
         r[1] = v(62, 24, 100);
-        assert!(validate_runtime(&b, &r, &licenses()).iter().any(|p| p.contains("major")));
+        assert!(
+            validate_runtime(&b, &r, &licenses())
+                .iter()
+                .any(|p| p.contains("major"))
+        );
         let mut r = b;
         r[4] = v(7, 5, 100);
-        assert!(validate_runtime(&b, &r, &licenses()).iter().any(|p| p.contains("older")));
+        assert!(
+            validate_runtime(&b, &r, &licenses())
+                .iter()
+                .any(|p| p.contains("older"))
+        );
         let mut l = licenses();
         l[2] = "GPL version 3 or later".into();
-        assert!(validate_runtime(&b, &b, &l).iter().any(|p| p.contains("GPL")));
+        assert!(
+            validate_runtime(&b, &b, &l)
+                .iter()
+                .any(|p| p.contains("GPL"))
+        );
         let mut l = licenses();
         l[0] = "nonfree software".into();
-        assert!(validate_runtime(&b, &b, &l).iter().any(|p| p.contains("nonfree")));
+        assert!(
+            validate_runtime(&b, &b, &l)
+                .iter()
+                .any(|p| p.contains("nonfree"))
+        );
         let mut l = licenses();
         l[3] = "LGPL version 3 or later".into();
-        assert!(validate_runtime(&b, &b, &l).iter().any(|p| p.contains("approved")));
+        assert!(
+            validate_runtime(&b, &b, &l)
+                .iter()
+                .any(|p| p.contains("approved"))
+        );
     }
 
     /// Malformed headers can claim absurd frame sizes; the decoder must refuse them before

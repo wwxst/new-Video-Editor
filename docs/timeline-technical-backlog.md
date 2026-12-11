@@ -1,7 +1,7 @@
 # Timeline technical backlog
 
 Living list for work that is intentionally outside the visual acceptance slices. Updated
-2026-11-27 after the timeline Phase 2 zoom supplement and T1 VFR verification.
+2026-12-08 after the player acceptance run (T2 closed, T5 opened).
 
 ## T1 — VFR end-to-end verification (must do)
 
@@ -70,19 +70,39 @@ Covered by `partial_last_tile_samples_within_the_clip`.
 
 ## T2 — Idle continuous repaint / CPU (optimize later)
 
-**Status:** open. **Priority:** medium.
+**Status:** **closed 2026-12-08**. **Priority:** medium.
+**Report:** [player acceptance](reports/player-acceptance-2026-12-08.md) §1.
 
-`App::render` calls `window.request_redraw()` after every frame, so the editor continuously repaints
-even when nothing is animating. At a 2400×1392 window this keeps CPU busy at idle. The media caches
-themselves settle; this is a shell-loop issue, not a decoder leak.
+`App::render` used to call `window.request_redraw()` after every frame. It now honours egui's
+`repaint_delay` (zero → redraw now, bounded delay → `WaitUntil`, no request → `Wait`), and the
+player only schedules a timer while playing or while a composed frame is in flight. Measured idle
+CPU at a 1296×759 window: **+0.06 s CPU in 30 s wall time (~0.2 % of one core)**, down from a
+continuously busy loop.
 
-**Acceptance**
+**Acceptance — all met**
 
-1. Request a redraw only for input, active animations, pending media poll/repaint requests, window
-   resize or playback.
-2. Verify idle CPU drops while zoom, scroll, playhead drag and thumbnail/waveform fill still update
-   smoothly.
-3. Re-run the thumbnail/waveform caches at 1f and confirm no starvation under the on-demand loop.
+1. Redraw only for input, active animations, pending media poll/repaint requests, window resize or
+   playback.
+2. Idle CPU measured after the change; zoom/scroll/playhead/thumbnail updates still work.
+3. Thumbnail/waveform caches still fill under the on-demand loop (timeline tests stay green).
+
+## T5 — Track z-order is inverted between the timeline UI and the compositor
+
+**Status:** open. **Priority:** medium/high (affects the preview picture). Found 2026-12-08.
+
+`docs/02 §1/§3.2` defines `sequence.tracks` as ordered **bottom→top**, with z-order by index
+(higher composites on top). `TimelineModel::mock()`/`to_project` push lanes in the visual
+top→bottom order (`Text, Effect, Sticker, Images, B-roll, Main video, Music, Narration`), so the
+compositor draws the **main video above the image and B-roll lanes**. At 8.5 s of the demo the
+still `mountain_lake` never appears: the plan has the correct three layers
+(`plan_frame(&project, 204)`), but the main video's layer is drawn last and covers them.
+
+This predates the player work (identical at `HEAD`) and is not caused by the uncommitted branch.
+
+**Fix direction:** reverse the video-track order when converting the view to a document (or keep
+the document order and reverse the timeline presentation), then add a plan test asserting that
+Images and B-roll composite above the main video. Re-run the dynamic-track insertion and move
+tests, which assume the current index order.
 
 ## T3 — Move decoder header probing off the UI thread
 

@@ -181,7 +181,10 @@ pub fn verify() -> Result<(), String> {
 
 /// True when the tool verification was overridden in this process.
 pub fn override_used() -> bool {
-    verify_state().as_ref().map(|v| v.override_used).unwrap_or(false)
+    verify_state()
+        .as_ref()
+        .map(|v| v.override_used)
+        .unwrap_or(false)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

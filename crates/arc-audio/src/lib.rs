@@ -64,15 +64,9 @@ impl Mixer {
         let rate = project.sequence().map(|s| s.sample_rate).unwrap_or(48_000);
         let mut clips = Vec::new();
         if let Some(seq) = project.sequence() {
-            for t in seq
-                .tracks
-                .iter()
-                .filter(|t| {
-                    matches!(t.kind, TrackKind::Audio | TrackKind::Video)
-                        && t.enabled
-                        && !t.muted
-                })
-            {
+            for t in seq.tracks.iter().filter(|t| {
+                matches!(t.kind, TrackKind::Audio | TrackKind::Video) && t.enabled && !t.muted
+            }) {
                 for c in t.clips.iter().filter(|c| c.enabled) {
                     let Some(asset) = &c.asset else { continue };
                     let s = |x| sample_index(x, rate, Round::Nearest).unwrap_or(0);

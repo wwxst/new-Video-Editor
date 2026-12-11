@@ -32,6 +32,11 @@ pub struct PreviewTransport {
     cache_capacity: usize,
     /// Requests that hit the cache instead of the scheduler (diagnostics).
     cache_hits: u64,
+    /// True once the document changed under the transport; the next request re-composes even if
+    /// the frame index is already cached.
+    stale: bool,
+    /// When false the transport never drops to half quality (the viewer's "full" preference).
+    adaptive_quality: bool,
 }
 
 impl std::fmt::Debug for PreviewTransport {
@@ -48,7 +53,11 @@ impl std::fmt::Debug for PreviewTransport {
 
 impl PreviewTransport {
     /// Transport over a scheduler; the first frame (0) is requested immediately.
-    pub fn new(scheduler: PreviewScheduler, total_frames: i64, frame_rate: Ratio) -> PreviewTransport {
+    pub fn new(
+        scheduler: PreviewScheduler,
+        total_frames: i64,
+        frame_rate: Ratio,
+    ) -> PreviewTransport {
         let mut transport = PreviewTransport {
             scheduler,
             total_frames: total_frames.max(1),
@@ -62,10 +71,68 @@ impl PreviewTransport {
             cache: VecDeque::new(),
             cache_capacity: DEFAULT_CACHE_FRAMES,
             cache_hits: 0,
+            stale: false,
+            adaptive_quality: true,
         };
         let first = transport.playhead;
         transport.request(first);
         transport
+    }
+
+    /// Re-compose the current frame from a changed document. Cached frames are dropped: they show
+    /// the old edit.
+    pub fn invalidate(&mut self) {
+        self.cache.clear();
+        self.stale = true;
+        let frame = self.playhead;
+        self.request(frame);
+    }
+
+    /// Push a new document snapshot to the composing worker and re-compose the current frame.
+    /// This is the path an edit takes: without it the worker would keep composing the old
+    /// snapshot, so a transform or a clip change would never reach the preview.
+    pub fn set_project(&mut self, project: arc_core::model::Project) {
+        self.scheduler.set_project(project);
+        self.cache.clear();
+        self.stale = true;
+        let frame = self.playhead;
+        self.request(frame);
+    }
+
+    /// Set the live gesture transform (or clear it). Composed but never stored in the document.
+    pub fn set_transform_override(
+        &mut self,
+        over: Option<crate::preview_scheduler::TransformOverride>,
+    ) {
+        self.scheduler.set_transform_override(over);
+        self.cache.clear();
+        self.stale = true;
+        let frame = self.playhead;
+        self.request(frame);
+    }
+
+    /// True while a composed frame is pending; the viewer repaints on a short timer until it
+    /// lands. Delegated to the scheduler, which retires superseded requests by generation, so a
+    /// latest-wins coalesce cannot leave this stuck on.
+    pub fn is_pending(&self) -> bool {
+        self.scheduler.is_busy()
+    }
+
+    /// Adaptive (half-quality while scrubbing) or always-full preview. Switching to always-full
+    /// re-requests the current frame so the displayed image matches the setting.
+    pub fn set_adaptive_quality(&mut self, adaptive: bool) {
+        if self.adaptive_quality == adaptive {
+            return;
+        }
+        self.adaptive_quality = adaptive;
+        if !adaptive {
+            let frame = self.playhead;
+            self.scheduler.request_full(frame);
+        }
+    }
+
+    pub fn adaptive_quality(&self) -> bool {
+        self.adaptive_quality
     }
 
     pub fn playhead(&self) -> i64 {
@@ -144,7 +211,11 @@ impl PreviewTransport {
             return false;
         }
         self.playhead = next;
-        self.request(next);
+        // Playback is not scrubbing. One frame's requests are close together by design, so the
+        // scheduler's scrub-window heuristic would classify every playback frame as a scrub and
+        // compose the whole playback at half quality. Ask for full quality while playing; the
+        // half-resolution scrub policy stays for seeks, steps and playhead drags.
+        self.scheduler.request_full(next);
         if self.playhead >= self.total_frames - 1 {
             self.pause();
         }
@@ -165,6 +236,7 @@ impl PreviewTransport {
             self.last_frame = frame;
             self.last_quality = Some(result.quality);
             self.serial += 1;
+            self.stale = false;
             changed = true;
         }
         changed
@@ -190,7 +262,9 @@ impl PreviewTransport {
     }
 
     fn request(&mut self, frame: i64) {
-        if let Some((_, cached)) = self.cache.iter().find(|(f, _)| *f == frame) {
+        if !self.stale
+            && let Some((_, cached)) = self.cache.iter().find(|(f, _)| *f == frame)
+        {
             let cached = cached.clone();
             self.cache_hits += 1;
             self.last_frame = Some(cached);
@@ -198,7 +272,11 @@ impl PreviewTransport {
             self.serial += 1;
             return;
         }
-        self.scheduler.request(frame);
+        if self.adaptive_quality {
+            self.scheduler.request(frame);
+        } else {
+            self.scheduler.request_full(frame);
+        }
     }
 
     fn cache_frame(&mut self, frame: Arc<PreviewFrame>) {

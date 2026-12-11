@@ -834,14 +834,9 @@ mod tests {
     use std::path::PathBuf;
 
     fn fixture() -> (PathBuf, ClipId) {
-        let path = std::env::temp_dir().join(format!(
-            "arcline-p3b1-{}-{}.arcline",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        // A path unique per call: parallel test threads share the process, and a coarse clock can
+        // hand two of them the same nanosecond (see `arc_media::fixtures::unique_temp_path`).
+        let path = arc_media::fixtures::unique_temp_path("p3b1", "arcline");
         let mut p = Project::new(
             "phase3b1",
             FrameRate::Fps30,
@@ -1609,8 +1604,9 @@ mod tests {
         let journal = arc_core::store::ProjectPaths::new(&path)
             .sidecar
             .join("journal-0.bin");
-        // Arm before the open: the injector is bound to the journal file the store opens.
-        arc_core::journal::arm_fault(&journal);
+        // Arm before the open: the injector is bound to the journal file the store opens. The
+        // guard disarms on drop, so a failing assertion cannot leak the fault into another test.
+        let _fault = arc_core::journal::FaultGuard::arm(&journal);
         let mut s = ProjectSession::open(&path).expect("open");
         let before = s.engine.revision();
         let project_before = s.project().canonical_hash();
@@ -1622,7 +1618,6 @@ mod tests {
                 t
             })
             .expect_err("a failing journal must refuse the edit");
-        arc_core::journal::clear_faults();
 
         assert!(
             matches!(error, SessionError::Journal(_)),

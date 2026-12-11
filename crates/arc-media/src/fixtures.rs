@@ -5,11 +5,32 @@
 
 use crate::encode::{AudioInput, EncodeError, EncodeReport, EncodeSpec, Encoder, VideoCodec};
 use arc_core::time::Ratio;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const BITS: u32 = 32;
+
+/// A fresh path under the system temp directory that no other test can collide with.
+///
+/// `process::id()` plus `SystemTime::now()` is *not* unique: the Windows clock and the CI VMs have
+/// coarse tick granularity, so two parallel test threads can read the same nanosecond and share one
+/// fixture path. The two tests then fight over the same files — on Windows one sees the other's
+/// project lock and fails with "open in another process". A process-wide counter closes that gap;
+/// the pid keeps separate test binaries (cargo runs them in parallel) apart.
+pub fn unique_temp_path(tag: &str, extension: &str) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!(
+        "arcline-{tag}-{}-{nanos}-{n}.{extension}",
+        std::process::id()
+    ))
+}
 
 /// Paint one counter frame: the top eighth carries the index, the rest a gradient.
 pub fn counter_frame(index: u32, w: u32, h: u32) -> Vec<u8> {
@@ -107,14 +128,7 @@ pub fn write_vfr_counter_video(
             "VFR fixture needs a positive gap interval and duration".to_string(),
         ));
     }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let base = std::env::temp_dir().join(format!(
-        "arcline-vfr-base-{}-{nanos}.mkv",
-        std::process::id()
-    ));
+    let base = unique_temp_path("vfr-base", "mkv");
     let _ = std::fs::remove_file(&base);
     write_counter_video(&base, frames, base_rate, w, h, false)?;
 

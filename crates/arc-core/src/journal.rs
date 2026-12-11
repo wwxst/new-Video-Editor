@@ -193,6 +193,13 @@ pub(crate) mod inject {
         }
     }
 
+    /// Disarm one path, leaving other armed paths alone (parallel tests share this process).
+    pub fn disarm(path: &Path) {
+        if let Ok(mut s) = set().lock() {
+            s.remove(path);
+        }
+    }
+
     pub(crate) fn armed(path: &Path) -> bool {
         set().lock().is_ok_and(|s| s.contains(path))
     }
@@ -226,6 +233,32 @@ pub(crate) mod inject {
 
 #[cfg(feature = "fault-injection")]
 pub use inject::{arm as arm_fault, clear as clear_faults};
+
+/// Arms one journal path for the lifetime of the guard, and disarms it on drop.
+///
+/// Panic-safe by construction: a test that fails mid-way cannot leave the injector armed for the
+/// next test in the same binary, and it disarms only its own path, so parallel tests that each arm
+/// a different journal do not clear each other's fault.
+#[cfg(feature = "fault-injection")]
+#[must_use = "dropping the guard immediately disarms the injector"]
+#[derive(Debug)]
+pub struct FaultGuard(std::path::PathBuf);
+
+#[cfg(feature = "fault-injection")]
+impl FaultGuard {
+    pub fn arm(path: impl Into<std::path::PathBuf>) -> FaultGuard {
+        let path = path.into();
+        inject::arm(&path);
+        FaultGuard(path)
+    }
+}
+
+#[cfg(feature = "fault-injection")]
+impl Drop for FaultGuard {
+    fn drop(&mut self) {
+        inject::disarm(&self.0);
+    }
+}
 
 /// The file operations the writer needs; implemented for `std::fs::File` and fault injectors.
 pub trait JournalFile: Send {

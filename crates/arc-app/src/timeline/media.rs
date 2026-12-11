@@ -2199,14 +2199,7 @@ mod tests {
         use arc_core::time::Ratio;
         use arc_media::fixtures::write_counter_video;
 
-        let path = std::env::temp_dir().join(format!(
-            "arcline-probe-{}-{}.mkv",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or_default()
-        ));
+        let path = arc_media::fixtures::unique_temp_path("probe", "mkv");
         let _ = std::fs::remove_file(&path);
         // 12 frames of 24 fps video with a sine tone: header metadata plus a real audio stream.
         write_counter_video(

@@ -218,6 +218,7 @@ impl ProjectSession {
     }
 
     /// True when a journal write failed and every edit would be refused (docs/08 §4.3).
+    #[cfg(test)]
     pub fn is_sealed(&self) -> bool {
         self.sealed.is_some()
     }

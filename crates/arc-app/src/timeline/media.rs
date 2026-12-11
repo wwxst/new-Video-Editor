@@ -222,6 +222,8 @@ pub struct CacheUsage {
 pub struct MediaStats {
     /// Requests sent to a worker.
     pub requested: u64,
+    /// Header probes (`Request::Probe`) sent to a worker.
+    pub probes: u64,
     /// Frames/peaks that came back decoded.
     pub decoded: u64,
     /// Cache lookups that were served without a worker.
@@ -308,12 +310,36 @@ enum Key {
 }
 
 enum Request {
-    Frame { key: Key, path: PathBuf, time: f64 },
-    Still { key: Key, path: PathBuf },
-    Peaks { key: Key, path: PathBuf },
+    Frame {
+        key: Key,
+        path: PathBuf,
+        time: f64,
+    },
+    Still {
+        key: Key,
+        path: PathBuf,
+    },
+    Peaks {
+        key: Key,
+        path: PathBuf,
+    },
+    /// Read one source's header (rate, duration, VFR flag, audio presence) off the UI thread.
+    Probe(PathBuf),
+}
+
+/// Header answers for one source path.
+#[derive(Debug)]
+struct ProbeResult {
+    meta: Option<VideoMeta>,
+    has_audio: bool,
 }
 
 enum Event {
+    /// A `Request::Probe` result: cached header answers for one path.
+    Probed {
+        path: PathBuf,
+        probe: ProbeResult,
+    },
     Rgba {
         key: Key,
         width: u32,
@@ -413,10 +439,12 @@ pub struct MediaHub {
     thumbs: Lru<Key, ThumbVisual>,
     stills: Lru<Key, StillVisual>,
     waves: Lru<Key, Arc<Waveform>>,
-    /// Whether a source has an audio stream; asked once per path and cached.
-    audio_presence: HashMap<PathBuf, bool>,
+    /// Read-ahead probe requests, so a long video's metadata is not read on the UI thread.
+    probes: HashSet<PathBuf>,
     /// Source metadata; `None` marks an unreadable file.
     video_meta: HashMap<PathBuf, Option<VideoMeta>>,
+    /// Whether the path's stream has audio, asked once per path (see [`Self::has_audio`]).
+    audio_presence: HashMap<PathBuf, Option<bool>>,
     failures: HashMap<PathBuf, String>,
     pending: HashSet<Key>,
     /// VFR paths with one probe decode in flight. While set, other project times in the unknown
@@ -461,6 +489,7 @@ impl MediaHub {
             waves: Lru::new(WAVE_CAPACITY),
             audio_presence: HashMap::new(),
             video_meta: HashMap::new(),
+            probes: HashSet::new(),
             failures: HashMap::new(),
             pending: HashSet::new(),
             vfr_probe: HashSet::new(),
@@ -597,12 +626,31 @@ impl MediaHub {
         self.video_frame_exact(path, time, source_rate, vfr)
     }
 
-    /// Source metadata for a video, read once per path. Opening a decoder reads the header only;
-    /// no frame is decoded here and the actual frame work stays on the worker thread.
+    /// Source metadata for a video, read once per path.
+    ///
+    /// Opening a decoder reads the header only (no frame), but it is still file I/O: on a slow or
+    /// network volume the first open used to happen inside the UI frame and stutter the timeline
+    /// (T3). The read is now **ordered** by the first paint but performed on the picture worker; the
+    /// caller schedules a repaint and gets a `None` (unknown) result for the first frames. A cached
+    /// result — including a cached "unreadable" — is returned without touching the disk.
     pub fn video_meta(&mut self, path: &Path) -> Option<VideoMeta> {
         if let Some(meta) = self.video_meta.get(path) {
             return *meta;
         }
+        if self.probes.insert(path.to_path_buf())
+            && self
+                .video_tx
+                .send(Request::Probe(path.to_path_buf()))
+                .is_ok()
+        {
+            self.stats.probes += 1;
+            self.repaint_needed = true;
+        }
+        None
+    }
+
+    /// Read a video header on this thread. The worker calls it; the UI thread never does.
+    fn read_video_meta(path: &Path) -> Option<VideoMeta> {
         let meta = VideoDecoder::open(path).ok().map(|decoder| {
             let info = decoder.info();
             let rate = info
@@ -617,7 +665,6 @@ impl MediaHub {
                     .unwrap_or(0.0),
             }
         });
-        self.video_meta.insert(path.to_path_buf(), meta);
         meta
     }
 
@@ -695,11 +742,27 @@ impl MediaHub {
     /// without audio keeps the larger thumbnail region, a video with audio reserves its waveform.
     pub fn has_audio(&mut self, path: &Path) -> bool {
         if let Some(has_audio) = self.audio_presence.get(path) {
-            return *has_audio;
+            return has_audio.unwrap_or(false);
         }
+        // Not known yet: ask the picture worker and assume audio for this paint. A video with
+        // audio keeps its waveform strip; the next paint has the real answer.
+        if self.probes.insert(path.to_path_buf())
+            && self
+                .video_tx
+                .send(Request::Probe(path.to_path_buf()))
+                .is_ok()
+        {
+            self.stats.probes += 1;
+            self.repaint_needed = true;
+        }
+        true
+    }
+
+    /// Read a source's stream presence and the audio-stream answer on this thread (worker only).
+    fn read_probe(path: &Path) -> ProbeResult {
+        let meta = Self::read_video_meta(path);
         let has_audio = AudioDecoder::open(path, 8_000).is_ok();
-        self.audio_presence.insert(path.to_path_buf(), has_audio);
-        has_audio
+        ProbeResult { meta, has_audio }
     }
 
     /// Why `path` could not be decoded, if it failed.
@@ -737,6 +800,14 @@ impl MediaHub {
 
     fn handle(&mut self, event: Event, ctx: &egui::Context) {
         match event {
+            Event::Probed { path, probe } => {
+                self.probes.remove(&path);
+                self.video_meta.insert(path.clone(), probe.meta);
+                self.audio_presence.insert(path, Some(probe.has_audio));
+                // New stream metadata changes sampling, has-audio layout and clip clamping: paint
+                // again as soon as egui can.
+                ctx.request_repaint();
+            }
             Event::Rgba {
                 key,
                 width,
@@ -1005,6 +1076,18 @@ fn picture_worker(rx: Receiver<Request>, tx: Sender<Event>) {
                 },
             },
             Request::Peaks { .. } => continue,
+            Request::Probe(path) => {
+                if tx
+                    .send(Event::Probed {
+                        probe: MediaHub::read_probe(&path),
+                        path,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                continue;
+            }
         };
         if tx.send(event).is_err() {
             return;
@@ -2103,6 +2186,70 @@ mod tests {
             24,
             "repeated project frames share one source texture"
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// T3: opening a decoder to read a source's header is file I/O and must not happen inside the
+    /// UI frame. The first paint queues the probe and reports "unknown"; a later poll returns the
+    /// worker's real answers (rate, duration, audio presence) without re-reading the file.
+    #[test]
+    fn source_headers_are_read_on_the_worker_not_the_ui_thread() {
+        use arc_core::time::Ratio;
+        use arc_media::fixtures::write_counter_video;
+
+        let path = std::env::temp_dir().join(format!(
+            "arcline-probe-{}-{}.mkv",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&path);
+        // 12 frames of 24 fps video with a sine tone: header metadata plus a real audio stream.
+        write_counter_video(&path, 12, Ratio::new(24, 1).unwrap(), 320, 180, true)
+            .expect("counter video");
+        // Land the file in the fixture path the sample writer expects (it appends nothing).
+        let audio_ok = arc_media::AudioDecoder::open(&path, 8_000).is_ok();
+        assert!(audio_ok, "fixture must carry an audio stream");
+
+        let ctx = egui::Context::default();
+        let mut hub = MediaHub::new();
+        // First paint: the answer is not known yet and the UI thread did not open the file. The
+        // probe is ordered here.
+        assert_eq!(hub.video_meta(&path), None, "no header on the UI thread");
+        assert!(
+            hub.has_audio(&path),
+            "unknown audio assumes a track for now"
+        );
+        assert_eq!(hub.stats().probes, 1, "exactly one probe request");
+        assert_eq!(hub.stats().requested, 0, "and no decode request");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            hub.poll(&ctx);
+            if hub.video_meta(&path).is_some() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "header probe did not settle"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let meta = hub.video_meta(&path).expect("metadata");
+        let rate = meta
+            .rate
+            .map(|r| r.rate().to_f64_lossy())
+            .unwrap_or_default();
+        assert!((rate - 24.0).abs() < 0.01, "rate {:?}", meta.rate);
+        assert!((meta.duration - 0.5).abs() < 0.01, "{}", meta.duration);
+        assert!(hub.has_audio(&path), "the real stream has audio");
+        // Cached: asking again reads nothing and requests nothing.
+        let before = hub.stats().probes;
+        assert!(hub.video_meta(&path).is_some());
+        assert!(hub.has_audio(&path));
+        assert_eq!(hub.stats().probes, before, "answers are cached");
         let _ = std::fs::remove_file(&path);
     }
 

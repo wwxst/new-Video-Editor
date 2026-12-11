@@ -157,7 +157,7 @@ impl Shell {
     /// refused or unreadable project is *reported*, never silently replaced by the demo.
     pub fn open_failure_modal(ctx: &egui::Context, error: &str) -> bool {
         let mut dismiss = false;
-        egui::Modal::new(egui::Id::new("open-failure")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::unique("arcline.open-failure")).show(ctx, |ui| {
             ui.set_max_width(520.0);
             ui.label(
                 egui::RichText::new("The project could not be opened")

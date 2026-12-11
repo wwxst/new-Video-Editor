@@ -7,7 +7,7 @@ use arc_cli::preview_scheduler::{
 };
 use arc_cli::preview_transport::PreviewTransport;
 use arc_core::time::Ratio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -17,8 +17,36 @@ struct StubState {
     projects: Vec<String>,
 }
 
+/// A test gate that can hold the worker inside `frame()` so a test observes the in-flight
+/// (pending) state deterministically instead of racing an instant render. Open by default.
+#[derive(Default)]
+struct Gate {
+    blocked: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl Gate {
+    /// Make the next (and current) `frame()` call wait.
+    fn block(&self) {
+        *self.blocked.lock().expect("gate") = true;
+    }
+    /// Let a waiting `frame()` proceed.
+    fn release(&self) {
+        *self.blocked.lock().expect("gate") = false;
+        self.cv.notify_all();
+    }
+    fn wait_open(&self) {
+        let mut blocked = self.blocked.lock().expect("gate");
+        while *blocked {
+            blocked = self.cv.wait(blocked).expect("gate");
+        }
+    }
+}
+
 struct Stub {
     state: Arc<Mutex<StubState>>,
+    /// Optional gate the worker waits on before recording a render.
+    gate: Option<Arc<Gate>>,
 }
 
 impl PreviewSource for Stub {
@@ -31,6 +59,9 @@ impl PreviewSource for Stub {
     }
 
     fn frame(&mut self, frame: i64, quality: PreviewQuality) -> Result<PreviewFrame, PreviewError> {
+        if let Some(gate) = &self.gate {
+            gate.wait_open();
+        }
         self.state
             .lock()
             .expect("stub")
@@ -54,11 +85,27 @@ fn transport(policy: PreviewPolicy) -> (PreviewTransport, Renders) {
     let renders: Renders = Arc::new(Mutex::new(StubState::default()));
     let stub = Stub {
         state: renders.clone(),
+        gate: None,
     };
     let scheduler =
         PreviewScheduler::with_clock(stub, policy, Arc::new(SystemClock) as Arc<dyn Clock>);
     let rate = Ratio::new(30, 1).expect("rate");
     (PreviewTransport::new(scheduler, 100, rate), renders)
+}
+
+/// Like [`transport`], but the worker waits on the returned gate before each render so a test can
+/// hold a frame in flight and observe the pending state without racing the worker.
+fn gated_transport(policy: PreviewPolicy) -> (PreviewTransport, Renders, Arc<Gate>) {
+    let renders: Renders = Arc::new(Mutex::new(StubState::default()));
+    let gate = Arc::new(Gate::default());
+    let stub = Stub {
+        state: renders.clone(),
+        gate: Some(gate.clone()),
+    };
+    let scheduler =
+        PreviewScheduler::with_clock(stub, policy, Arc::new(SystemClock) as Arc<dyn Clock>);
+    let rate = Ratio::new(30, 1).expect("rate");
+    (PreviewTransport::new(scheduler, 100, rate), renders, gate)
 }
 
 fn renders(state: &Renders) -> Vec<(i64, PreviewQuality)> {
@@ -241,15 +288,28 @@ fn invalidate_forces_a_fresh_composition_of_the_current_frame() {
 
 /// A pending request is visible to the viewer, so a paused seek can keep repainting until its
 /// frame lands instead of waiting for a timer.
+///
+/// The worker is held at the gate so the seek's frame is genuinely in flight when we assert
+/// `is_pending()`: with the instant stub, the worker could otherwise deliver the frame before this
+/// thread checked, which made the test fail intermittently on fast machines.
 #[test]
 fn a_pending_frame_is_reported_until_it_arrives() {
-    let (mut t, _st) = transport(no_scrub());
-    assert!(settle(&mut t));
+    let (mut t, _st, gate) = gated_transport(no_scrub());
+    assert!(settle(&mut t), "frame 0 arrives");
     assert!(!t.is_pending(), "nothing in flight after the first frame");
+
+    // Hold the worker, then request a frame and confirm it is reported pending while the worker
+    // sits inside `frame()`.
+    gate.block();
     t.seek(20);
     assert!(t.is_pending(), "the seek has not been delivered yet");
-    assert!(settle(&mut t));
-    assert!(!t.is_pending());
+    assert!(!t.poll(), "the gated frame cannot have arrived");
+
+    // Release the worker and wait for the frame to land.
+    gate.release();
+    assert!(settle(&mut t), "the seek frame arrives once released");
+    assert_eq!(t.frame().expect("frame").frame, 20);
+    assert!(!t.is_pending(), "nothing in flight after the frame lands");
 }
 
 /// The "full" preference bypasses the scrub window: no half-quality frame is ever requested.
@@ -259,6 +319,7 @@ fn forcing_full_quality_never_requests_half_frames() {
     let scheduler = PreviewScheduler::with_clock(
         Stub {
             state: state.clone(),
+            gate: None,
         },
         // A long scrub window would make every quick request half quality.
         PreviewPolicy {
@@ -296,10 +357,8 @@ fn playback_composes_full_quality_but_scrubbing_stays_half() {
         assert!(t.advance(Duration::from_millis(34)));
         let _ = settle(&mut t);
     }
-    let played: Vec<(i64, PreviewQuality)> = renders(&st)
-        .into_iter()
-        .filter(|(f, _)| *f > 0)
-        .collect();
+    let played: Vec<(i64, PreviewQuality)> =
+        renders(&st).into_iter().filter(|(f, _)| *f > 0).collect();
     assert!(!played.is_empty(), "playback requested frames");
     assert!(
         played.iter().all(|(_, q)| *q == PreviewQuality::Full),

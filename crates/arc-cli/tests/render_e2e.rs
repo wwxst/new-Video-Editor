@@ -603,3 +603,104 @@ fn mixed_media_export_survives_an_unreadable_asset() {
     assert_eq!(code, 0, "{out} {err}");
     assert_eq!(j(&out)["project"]["name"], json!("Mixed"));
 }
+
+/// A source larger than the device's texture limit must not abort the export. Before the fix the
+/// compositor tried to upload the full-size texture and the whole frame failed (audit F-18). A
+/// 9000 px wide still on a 1920x1080 canvas is fitted for upload, composited at its fitted size and
+/// lands on the canvas exactly as it would without the limit.
+#[test]
+fn a_source_beyond_the_texture_limit_is_downscaled_not_rejected() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let still = dir.path().join("wide.png");
+    let (code, out, err) = {
+        let ff = arc_media::tools::ffmpeg();
+        let o = Command::new(ff)
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=9000x1000:d=0.1:r=30",
+                "-frames:v",
+                "1",
+                "-update",
+                "1",
+            ])
+            .arg(&still)
+            .output()
+            .expect("ffmpeg");
+        (
+            o.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&o.stdout).to_string(),
+            String::from_utf8_lossy(&o.stderr).to_string(),
+        )
+    };
+    assert_eq!(code, 0, "{out} {err}");
+    let p = dir.path().join("wide.arcline");
+    let ps = p.to_str().expect("utf8");
+    let (code, out, err) = cli(
+        &[
+            "new",
+            ps,
+            "--fps",
+            "30",
+            "--res",
+            "1920x1080",
+            "--name",
+            "Wide",
+        ],
+        None,
+    );
+    assert_eq!(code, 0, "{out} {err}");
+    let batch = json!([
+        {"op":"asset.import","id":"as_t","path":still.to_str().expect("utf8"),"kind":"image"},
+        {"op":"track.add","id":"tr_i","kind":"video"},
+        {"op":"timeline.add_clip","id":"cl_t","track":"tr_i","asset":"as_t","start":"00:00:00:00","duration":"00:00:00:02"}
+    ]);
+    let (code, out, err) = cli(&["apply", ps], Some(&batch.to_string()));
+    assert_eq!(code, 0, "{out} {err}");
+
+    let output = dir.path().join("out.mkv");
+    let (code, stdout, err) = cli(
+        &[
+            "render",
+            ps,
+            "-o",
+            output.to_str().expect("utf8"),
+            "--codec",
+            "ffv1",
+        ],
+        None,
+    );
+    assert_eq!(code, 0, "{stdout} {err}");
+    let r = j(&stdout);
+    assert_eq!(r["frames"], json!(2));
+    // An image has no audio stream; the mixer reports that, and it is unrelated to the texture
+    // limit. What matters is that the still itself did not fail to decode.
+    let warnings = r["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        !warnings
+            .iter()
+            .any(|w| w.as_str().is_some_and(|w| w.contains("video for as_t"))),
+        "the fitted still must decode: {warnings:?}"
+    );
+    let mut d = VideoDecoder::open(&output).expect("decode");
+    let f = d.frame_at(arc_core::Time::ZERO).expect("frame");
+    assert_eq!((f.width, f.height), (1920, 1080));
+    // 9000x1000 fitted into 1920x1080 is 1920x213: a wide red band, not the black background.
+    let reds = f
+        .rgba
+        .chunks_exact(4)
+        .filter(|px| px[0] > 180 && px[1] < 70 && px[2] < 70)
+        .count();
+    assert!(
+        reds > 1920 * 150,
+        "the fitted still must cover its fitted area: {reds} red pixels"
+    );
+    assert!(
+        reds < 1920 * 1080 / 2,
+        "and only its fitted area: {reds} red pixels"
+    );
+}

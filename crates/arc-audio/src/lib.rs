@@ -186,25 +186,154 @@ impl Mixer {
 }
 
 /// Write interleaved stereo f32 samples as a 32-bit float WAV.
+///
+/// A plain WAV carries 32-bit RIFF size fields, so the file cannot exceed 4 GiB and the header must
+/// be written before the samples are known. The exporter therefore streams: [`WavWriter::begin`]
+/// writes a placeholder header for the expected sample count, [`WavWriter::write_block`] appends
+/// mixed blocks, and [`WavWriter::finish`] patches the sizes and rewrites the header as `RF64` when
+/// the result is above the WAV limit (docs/04 §7, audit F-17). `write_wav_f32` remains for callers
+/// that already hold the whole buffer.
 pub fn write_wav_f32(path: &std::path::Path, rate: u32, samples: &[f32]) -> std::io::Result<()> {
-    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
-    let data_len = (samples.len() * 4) as u32;
-    f.write_all(b"RIFF")?;
-    f.write_all(&(36 + data_len).to_le_bytes())?;
-    f.write_all(b"WAVEfmt ")?;
-    f.write_all(&16u32.to_le_bytes())?;
-    f.write_all(&3u16.to_le_bytes())?; // IEEE float
-    f.write_all(&2u16.to_le_bytes())?;
-    f.write_all(&rate.to_le_bytes())?;
-    f.write_all(&(rate * 8).to_le_bytes())?;
-    f.write_all(&8u16.to_le_bytes())?;
-    f.write_all(&32u16.to_le_bytes())?;
-    f.write_all(b"data")?;
-    f.write_all(&data_len.to_le_bytes())?;
-    for s in samples {
-        f.write_all(&s.to_le_bytes())?;
+    let mut w = WavWriter::begin(path, rate, samples.len() as u64 / 2)?;
+    w.write_block(samples)?;
+    w.finish()
+}
+
+/// Largest frame count a plain WAV can address: `u32` file length minus the header, 8 bytes per
+/// stereo float frame.
+pub const MAX_WAV_FRAMES: u64 = (u32::MAX as u64 - (PLAIN_HEADER - 8)) / 8;
+
+/// `WAVE_FORMAT_EXTENSIBLE`: a typed sub-format plus an explicit channel mask.
+const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+/// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT`, the only sub-format this writer produces.
+const SUBTYPE_IEEE_FLOAT: [u8; 16] = [
+    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+];
+
+/// Streaming 32-bit float stereo WAV writer (`RF64` above 4 GiB).
+///
+/// The header layout is chosen from the **expected** frame count, so the file starts with a final
+/// header and only its size fields change on [`finish`](Self::finish). A writer dropped without
+/// `finish` (an aborted export) therefore leaves a header that under-claims its data (zero bytes),
+/// never one that claims samples it does not hold.
+#[derive(Debug)]
+pub struct WavWriter {
+    file: std::io::BufWriter<std::fs::File>,
+    rf64: bool,
+    frames: u64,
+}
+
+/// Byte length of each header, derived from the one header writer below.
+/// Plain: `RIFF(4)+size(4)+WAVE(4)+fmt (4)+40(4)+payload(40)+data(4)+size(4) = 68`.
+/// RF64 adds `RF64(4)+0xFFFFFFFF(4)+WAVE(4)+ds64(4)+28(4)+payload(28) = 52`-4 before the fmt chunk,
+/// and the `RIFF` size field becomes the `RF64` size field, so `68 + 36 = 104`.
+const PLAIN_HEADER: u64 = 68;
+const RF64_HEADER: u64 = 104;
+
+impl WavWriter {
+    /// Open `path` and write the header for `expected_frames` stereo frames.
+    ///
+    /// Above [`MAX_WAV_FRAMES`] the `RF64` layout is used (a `ds64` chunk carries the 64-bit
+    /// sizes); otherwise a plain `RIFF` WAV.
+    pub fn begin(
+        path: &std::path::Path,
+        rate: u32,
+        expected_frames: u64,
+    ) -> std::io::Result<WavWriter> {
+        let rf64 = expected_frames > MAX_WAV_FRAMES;
+        let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
+        write_header(&mut file, rate, expected_frames.saturating_mul(8), rf64)?;
+        Ok(WavWriter {
+            file,
+            rf64,
+            frames: 0,
+        })
     }
-    f.flush()
+
+    /// Append one interleaved stereo block.
+    pub fn write_block(&mut self, samples: &[f32]) -> std::io::Result<()> {
+        let mut bytes = Vec::with_capacity(samples.len() * 4);
+        for s in samples {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        self.file.write_all(&bytes)?;
+        self.frames += (samples.len() / 2) as u64;
+        Ok(())
+    }
+
+    pub fn frames(&self) -> u64 {
+        self.frames
+    }
+
+    /// Patch the size fields with the frames actually written and flush.
+    ///
+    /// Patch-in-place instead of rewriting the header: the layout is fixed at `begin`, so only two
+    /// `u32`/`u64` fields move.
+    pub fn finish(mut self) -> std::io::Result<()> {
+        use std::io::{Seek, SeekFrom};
+        let data = self.frames.saturating_mul(8);
+        self.file.flush()?;
+        if self.rf64 {
+            // `ds64` payload starts at 20: riffSize @20, dataSize @28. The RIFF size of an RF64
+            // file is its length minus the first 8 bytes.
+            self.file.seek(SeekFrom::Start(20))?;
+            self.file
+                .write_all(&(RF64_HEADER + data - 8).to_le_bytes())?;
+            self.file.write_all(&data.to_le_bytes())?;
+        } else {
+            self.file.seek(SeekFrom::Start(4))?;
+            self.file
+                .write_all(&((PLAIN_HEADER + data - 8) as u32).to_le_bytes())?;
+            self.file.seek(SeekFrom::Start(PLAIN_HEADER - 4))?;
+            self.file.write_all(&(data as u32).to_le_bytes())?;
+        }
+        self.file.seek(SeekFrom::End(0))?;
+        self.file.flush()
+    }
+}
+
+/// Write the complete header for `data_bytes` of stereo float samples.
+fn write_header(
+    out: &mut impl std::io::Write,
+    rate: u32,
+    data_bytes: u64,
+    rf64: bool,
+) -> std::io::Result<()> {
+    if rf64 {
+        out.write_all(b"RF64")?;
+        out.write_all(&u32::MAX.to_le_bytes())?;
+        out.write_all(b"WAVE")?;
+        out.write_all(b"ds64")?;
+        out.write_all(&28u32.to_le_bytes())?;
+        out.write_all(&(RF64_HEADER + data_bytes - 8).to_le_bytes())?;
+        out.write_all(&data_bytes.to_le_bytes())?;
+        out.write_all(&0u64.to_le_bytes())?; // sample count (unused for PCM/float)
+        out.write_all(&0u32.to_le_bytes())?; // size-table length
+    } else {
+        out.write_all(b"RIFF")?;
+        out.write_all(&((PLAIN_HEADER + data_bytes - 8) as u32).to_le_bytes())?;
+        out.write_all(b"WAVE")?;
+    }
+    // `WAVE_FORMAT_EXTENSIBLE` float: an explicit stereo channel mask and a typed sub-format, so
+    // every modern muxer (and FFmpeg) reads 32-bit float without guessing from a bare format tag.
+    out.write_all(b"fmt ")?;
+    out.write_all(&40u32.to_le_bytes())?;
+    out.write_all(&WAVE_FORMAT_EXTENSIBLE.to_le_bytes())?;
+    out.write_all(&2u16.to_le_bytes())?; // channels
+    out.write_all(&rate.to_le_bytes())?;
+    out.write_all(&(rate * 8).to_le_bytes())?; // byte rate: 2 ch x 4 bytes
+    out.write_all(&8u16.to_le_bytes())?; // block align
+    out.write_all(&32u16.to_le_bytes())?; // bits per sample
+    out.write_all(&22u16.to_le_bytes())?; // cbSize
+    out.write_all(&32u16.to_le_bytes())?; // valid bits
+    out.write_all(&3u32.to_le_bytes())?; // channel mask: FL | FR
+    out.write_all(&SUBTYPE_IEEE_FLOAT)?;
+    out.write_all(b"data")?;
+    if rf64 {
+        out.write_all(&u32::MAX.to_le_bytes())
+    } else {
+        out.write_all(&(data_bytes as u32).to_le_bytes())
+    }
 }
 
 /// BLAKE3-free, dependency-free stable hash of samples for parity checks (FNV-1a over bits).
@@ -355,7 +484,78 @@ mod tests {
         write_wav_f32(&p, 48_000, &[0.0, 0.5, -0.5, 1.0]).expect("wav");
         let b = std::fs::read(&p).expect("read");
         assert_eq!(&b[0..4], b"RIFF");
-        assert_eq!(b.len(), 44 + 16);
+        assert_eq!(b.len() as u64, PLAIN_HEADER + 16);
+        assert_eq!(le32(&b, 4) as u64, b.len() as u64 - 8, "RIFF size");
+        assert_eq!(le32(&b, 64) as u32, 16, "data chunk size");
+        assert_eq!(&b[68..72], &0.0f32.to_le_bytes(), "first sample");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn le32(b: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(b[at..at + 4].try_into().expect("4 bytes"))
+    }
+    fn le64(b: &[u8], at: usize) -> u64 {
+        u64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"))
+    }
+
+    /// The size fields must describe exactly the frames written, including when fewer samples
+    /// arrive than `begin` was told to expect (an export range shorter than the estimate).
+    #[test]
+    fn streaming_writer_patches_its_sizes_to_the_frames_written() {
+        let dir = std::env::temp_dir().join(format!("arc-audio-stream-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let p = dir.join("s.wav");
+        let mut w = WavWriter::begin(&p, 48_000, 100_000).expect("begin");
+        w.write_block(&[0.25; 8]).expect("block");
+        w.write_block(&[0.5; 4]).expect("block");
+        assert_eq!(w.frames(), 6);
+        w.finish().expect("finish");
+        let b = std::fs::read(&p).expect("read");
+        assert_eq!(b.len() as u64, PLAIN_HEADER + 6 * 8);
+        assert_eq!(le32(&b, 4) as u64, b.len() as u64 - 8);
+        assert_eq!(le32(&b, 64), 48, "6 frames x 8 bytes");
+        // Extensible float: tag, 2 channels, 48000 Hz, 32 bits.
+        assert_eq!(u16::from_le_bytes([b[20], b[21]]), WAVE_FORMAT_EXTENSIBLE);
+        assert_eq!(u16::from_le_bytes([b[22], b[23]]), 2);
+        assert_eq!(le32(&b, 24), 48_000);
+        assert_eq!(u16::from_le_bytes([b[34], b[35]]), 32);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Above the 32-bit RIFF limit the writer switches to `RF64` and carries the 64-bit sizes in a
+    /// `ds64` chunk, so a long export is not silently truncated at 4 GiB (audit F-17).
+    #[test]
+    #[ignore = "writes a 4 GiB+ file; run with --ignored"]
+    fn rf64_carries_sizes_above_four_gigabytes() {
+        let dir = std::env::temp_dir().join(format!("arc-audio-rf64-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let p = dir.join("big.wav");
+        let frames = MAX_WAV_FRAMES + 1024;
+        let mut w = WavWriter::begin(&p, 48_000, frames).expect("begin");
+        // 1 MiB of frames per call: the point is the 64-bit size fields, not call granularity.
+        let per_block = (1 << 20) / 8;
+        let block = vec![0.0f32; per_block * 2];
+        let mut written = 0u64;
+        while written < frames {
+            let n = ((frames - written) as usize).min(per_block);
+            w.write_block(&block[..n * 2]).expect("block");
+            written += n as u64;
+        }
+        w.finish().expect("finish");
+        let len = std::fs::metadata(&p).expect("meta").len();
+        assert_eq!(len, RF64_HEADER + frames * 8);
+        let mut head = [0u8; 104];
+        use std::io::Read as _;
+        std::fs::File::open(&p)
+            .expect("open")
+            .read_exact(&mut head)
+            .expect("head");
+        assert_eq!(&head[0..4], b"RF64");
+        assert_eq!(&head[12..16], b"ds64");
+        assert_eq!(le64(&head, 20), len - 8, "ds64 riffSize");
+        assert_eq!(le64(&head, 28), frames * 8, "ds64 dataSize");
+        assert_eq!(le32(&head, 4), u32::MAX, "RF64 size placeholder");
+        assert_eq!(&head[100..104], &u32::MAX.to_le_bytes(), "data placeholder");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

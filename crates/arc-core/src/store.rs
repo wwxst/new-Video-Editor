@@ -604,6 +604,19 @@ impl ProjectStore {
         self.write_snapshot(project, rev)
     }
 
+    /// Journal one already-applied, already-acknowledged increment (the in-process session commits
+    /// synchronously, so a normal append *is* its commit point). A successful [`ProjectStore::save`]
+    /// rotates the snapshot and starts a fresh journal, so only the entries written since the last
+    /// successful save accumulate here — exactly the ones recovery must replay after a crash.
+    pub fn record(&mut self, entry: &JournalEntry) -> Result<(), StoreError> {
+        self.append(entry)
+    }
+
+    /// Clean close after the latest revision was saved: remove the sidecar directory.
+    pub fn close(self, current_revision: u64) {
+        self.close_clean(current_revision)
+    }
+
     /// Clean close after the latest revision was saved: remove the sidecar.
     pub fn close_clean(self, current_revision: u64) {
         if self.saved_revision == current_revision {

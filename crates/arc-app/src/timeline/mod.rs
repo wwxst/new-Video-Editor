@@ -901,6 +901,36 @@ impl Timeline {
         self.save()
     }
 
+    /// Release the project session lock on shutdown (docs/08 §4.5 clean close).
+    pub fn close(&mut self) {
+        if let Some(session) = self.session.as_ref() {
+            session.borrow_mut().close();
+        }
+    }
+
+    /// What recovery did when this project opened, if anything (docs/08 §4.6). Shown once in the
+    /// inspector so a user knows their crashed edits were restored (or that bytes were set aside).
+    pub fn recovery_notice(&self) -> Option<String> {
+        let session = self.session.as_ref()?;
+        let session = session.borrow();
+        let report = session.recovery();
+        if !report.recovered && report.replayed == 0 && !report.discarded_records {
+            return None;
+        }
+        let mut note = if report.recovered {
+            format!(
+                "Recovered unsaved edits ({} replayed) from the autosave",
+                report.replayed
+            )
+        } else {
+            format!("Replayed {} journal edit(s)", report.replayed)
+        };
+        if report.discarded_records {
+            note.push_str("; the unreplayed tail was kept beside the project");
+        }
+        Some(note)
+    }
+
     /// Drain media-header probes from the demo worker. Probe refresh is cached metadata, so the
     /// view does not need rebuilding; the next validation simply sees the real source duration.
     fn poll_asset_probes(&mut self) -> ProbePoll {
@@ -1235,6 +1265,14 @@ impl Timeline {
 
     /// Save status is independent of selection; it remains reachable with no clip selected.
     fn project_status(&mut self, ui: &mut Ui) {
+        if let Some(note) = self.recovery_notice() {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(note)
+                    .size(9.0)
+                    .color(Color32::from_rgb(0x8a, 0xc8, 0x8a)),
+            );
+        }
         let Some(error) = self.project_error.clone() else {
             return;
         };

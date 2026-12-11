@@ -6,6 +6,7 @@
 use arc_core::engine::{ApplyRequest, Committed};
 use arc_core::ids::{AssetId, ClipId, TrackId};
 use arc_core::model::{AssetKind, AudioInfo, ClipAudio, Probe, Project, VideoInfo};
+use arc_core::store::{ProjectStore, RecoveryReport};
 use arc_core::time::Ratio;
 use arc_core::{Command, Engine, Source, TimeInput};
 use std::path::{Path, PathBuf};
@@ -36,6 +37,11 @@ pub struct ProjectSession {
     path: Option<PathBuf>,
     media_root: PathBuf,
     engine: Engine,
+    /// Journal + session lock for a project opened from disk. `None` for the in-memory demo,
+    /// which has no file to protect.
+    store: Option<ProjectStore>,
+    /// What recovery did on open (empty for a new in-memory session or a clean open).
+    recovery: RecoveryReport,
     dirty: bool,
     /// Results of the demo media probe worker; `None` once it has finished.
     probe_rx: Option<mpsc::Receiver<(AssetId, Probe)>>,
@@ -72,15 +78,25 @@ impl ProjectSession {
         Arc::clone(&self.dry_run_calls)
     }
 
+    /// Open a project from disk with crash recovery and the documented session lock.
+    ///
+    /// The lock (docs/06 §2, docs/08 §4.1) is taken before any read, so two editors cannot open
+    /// the same project. A sidecar left by a crashed session is replayed by the same recovery code
+    /// the CLI uses, so reopening the GUI never resurrects an older container over newer edits and
+    /// never silently discards them.
     pub fn open(path: &Path) -> Result<ProjectSession, String> {
-        let (project, manifest) = arc_core::store::load_container(path)
-            .map_err(|e| format!("open {}: {e}", path.display()))?;
-        let engine = Engine::new(project, manifest.revision, arc_render::builtin::catalog())
-            .map_err(|e| format!("engine: {e}"))?;
+        let (engine, store, recovery) = arc_core::runtime::EngineHost::open_session(
+            path,
+            arc_render::builtin::catalog(),
+            arc_core::journal::Durability::Default,
+        )
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
         Ok(ProjectSession {
             path: Some(path.to_path_buf()),
             media_root: path.parent().unwrap_or(Path::new(".")).to_path_buf(),
             engine,
+            store: Some(store),
+            recovery,
             dirty: false,
             probe_rx: None,
             probe_cancel: None,
@@ -105,6 +121,15 @@ impl ProjectSession {
             path: None,
             media_root: media_root.to_path_buf(),
             engine,
+            store: None,
+            recovery: RecoveryReport {
+                recovered: false,
+                base: "demo".into(),
+                base_revision: 0,
+                replayed: 0,
+                discarded_records: false,
+                tail_error: None,
+            },
             dirty: false,
             probe_rx: Some(probe_rx),
             probe_cancel: Some(probe_cancel),
@@ -217,10 +242,7 @@ impl ProjectSession {
                 ..Default::default()
             })
             .map_err(|e| SessionError::Command(format!("transform: {e}")))?;
-        self.engine.confirm(committed.result.revision);
-        self.dirty = true;
-        self.save().map_err(SessionError::Save)?;
-        Ok(committed)
+        self.commit(committed)
     }
 
     /// Change the sequence canvas size (the project ratio) as one undo entry.
@@ -236,10 +258,7 @@ impl ProjectSession {
                 ..Default::default()
             })
             .map_err(|e| SessionError::Command(format!("resolution: {e}")))?;
-        self.engine.confirm(committed.result.revision);
-        self.dirty = true;
-        self.save().map_err(SessionError::Save)?;
-        Ok(committed)
+        self.commit(committed)
     }
 
     /// One command batch for a complete audio gesture. The Engine turns this into exactly one
@@ -268,10 +287,7 @@ impl ProjectSession {
                 ..Default::default()
             })
             .map_err(|e| SessionError::Command(format!("audio edit: {e}")))?;
-        self.engine.confirm(committed.result.revision);
-        self.dirty = true;
-        self.save().map_err(SessionError::Save)?;
-        Ok(committed)
+        self.commit(committed)
     }
 
     /// One atomic batch for a single or multi-selection move.
@@ -322,10 +338,7 @@ impl ProjectSession {
                 ..Default::default()
             })
             .map_err(|e| SessionError::Command(format!("move: {e}")))?;
-        self.engine.confirm(committed.result.revision);
-        self.dirty = true;
-        self.save().map_err(SessionError::Save)?;
-        Ok(committed)
+        self.commit(committed)
     }
 
     /// Append a `TrackRemove` for every track that will be empty after this batch and is safe to
@@ -478,10 +491,7 @@ impl ProjectSession {
                 ..Default::default()
             })
             .map_err(|e| SessionError::Command(format!("{what}: {e}")))?;
-        self.engine.confirm(committed.result.revision);
-        self.dirty = true;
-        self.save().map_err(SessionError::Save)?;
-        Ok(committed)
+        self.commit(committed)
     }
 
     pub fn check_trim(
@@ -527,10 +537,7 @@ impl ProjectSession {
                 ..Default::default()
             })
             .map_err(|e| SessionError::Command(format!("trim: {e}")))?;
-        self.engine.confirm(committed.result.revision);
-        self.dirty = true;
-        self.save().map_err(SessionError::Save)?;
-        Ok(committed)
+        self.commit(committed)
     }
 
     pub fn undo(&mut self) -> Result<Committed, SessionError> {
@@ -538,10 +545,7 @@ impl ProjectSession {
             .engine
             .undo(Source::Human)
             .map_err(|e| SessionError::Command(format!("undo: {e}")))?;
-        self.engine.confirm(committed.result.revision);
-        self.dirty = true;
-        self.save().map_err(SessionError::Save)?;
-        Ok(committed)
+        self.commit(committed)
     }
 
     pub fn redo(&mut self) -> Result<Committed, SessionError> {
@@ -549,10 +553,7 @@ impl ProjectSession {
             .engine
             .redo(Source::Human)
             .map_err(|e| SessionError::Command(format!("redo: {e}")))?;
-        self.engine.confirm(committed.result.revision);
-        self.dirty = true;
-        self.save().map_err(SessionError::Save)?;
-        Ok(committed)
+        self.commit(committed)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -560,12 +561,42 @@ impl ProjectSession {
         self.dirty
     }
 
+    /// What recovery did when this session opened (for the UI to surface, docs/08 §4.6).
+    pub fn recovery(&self) -> &RecoveryReport {
+        &self.recovery
+    }
+
+    /// Shared tail of every accepted edit: acknowledge the revision, journal it (so a crash loses
+    /// nothing), then save the container. The journal append is the commit point — if it fails the
+    /// edit is not acknowledged and `dirty` stays set; the container save is a checkpoint, and a
+    /// failed save keeps the session dirty so the Inspector can offer a retry.
+    fn commit(&mut self, committed: Committed) -> Result<Committed, SessionError> {
+        let revision = committed.result.revision;
+        self.engine.confirm(revision);
+        self.dirty = true;
+        if let Some(store) = self.store.as_mut() {
+            store
+                .record(&committed.entry)
+                .map_err(|e| SessionError::Save(format!("journal: {e}")))?;
+        }
+        self.save().map_err(SessionError::Save)?;
+        Ok(committed)
+    }
+
     pub fn save(&mut self) -> Result<(), String> {
         let Some(path) = &self.path else {
             self.dirty = false;
             return Ok(());
         };
-        match arc_core::store::save_container(path, &self.project(), self.engine.revision()) {
+        let project = self.project();
+        let revision = self.engine.revision();
+        let result = match self.store.as_mut() {
+            Some(store) => store.save(&project, revision).map_err(|e| e.to_string()),
+            None => {
+                arc_core::store::save_container(path, &project, revision).map_err(|e| e.to_string())
+            }
+        };
+        match result {
             Ok(()) => {
                 self.dirty = false;
                 Ok(())
@@ -574,6 +605,15 @@ impl ProjectSession {
                 self.dirty = true;
                 Err(format!("save {}: {e}", path.display()))
             }
+        }
+    }
+
+    /// Release the session lock and remove the sidecar if the latest revision is saved. Callers
+    /// that hold a `ProjectSession` should prefer this to just dropping it so a clean close leaves
+    /// no stale sidecar behind.
+    pub fn close(&mut self) {
+        if let Some(store) = self.store.take() {
+            store.close(self.engine.revision());
         }
     }
 }
@@ -1438,6 +1478,8 @@ mod tests {
             .map(|c| c.transform)
             .expect("clip");
         assert_eq!(after_reopen, t, "the transform was saved");
+        // The session holds the project lock, so a second open must wait for this one to close.
+        drop(reopened);
         // Undo inside the same session restores the stored transform.
         let mut live = ProjectSession::open(&path).expect("reopen in-session");
         let mut u = arc_core::model::Transform::default();
@@ -1474,5 +1516,80 @@ mod tests {
         std::fs::remove_dir(&path).expect("remove directory");
         assert!(s.save().is_ok(), "retry after restoring the path");
         assert!(!s.dirty());
+    }
+
+    /// The GUI session holds the documented `session.lock`: a second open of the same project is
+    /// refused while the first is alive, and allowed again once it is closed.
+    #[test]
+    fn a_second_open_is_refused_while_the_project_is_locked() {
+        let (path, _) = fixture();
+        let first = ProjectSession::open(&path).expect("first open");
+        let error = ProjectSession::open(&path).expect_err("second open must be refused");
+        assert!(error.contains("another process"), "{error}");
+        drop(first);
+        // Once the holder is gone the lock is free again.
+        let reopened = ProjectSession::open(&path).expect("reopen after release");
+        drop(reopened);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// A clean close that saved every revision removes the sidecar (docs/08 §4.5).
+    #[test]
+    fn clean_close_removes_the_sidecar() {
+        let (path, clip_id) = fixture();
+        let sidecar = arc_core::store::ProjectPaths::new(&path).sidecar;
+        let mut s = ProjectSession::open(&path).expect("open");
+        s.apply_transform(clip_id.clone(), {
+            let mut t = arc_core::model::Transform::default();
+            t.position.x = 0.2;
+            t
+        })
+        .expect("edit"); // commits and saves
+        s.close();
+        assert!(
+            !sidecar.exists(),
+            "a clean, fully-saved close removes the sidecar"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Crash recovery for the GUI: a sidecar whose snapshot is newer than the container (the
+    /// container was not written before the process died) is replayed on reopen, so an edit made
+    /// after the last container write is not lost. The old GUI path loaded only the container and
+    /// silently discarded everything newer.
+    #[test]
+    fn reopening_prefers_the_newer_sidecar_snapshot_over_the_container() {
+        let (path, clip_id) = fixture();
+        let base_bytes = std::fs::read(&path).expect("base container");
+        let mut s = ProjectSession::open(&path).expect("open");
+        let mut t = arc_core::model::Transform::default();
+        t.position.x = 0.42;
+        s.apply_transform(clip_id.clone(), t).expect("edit");
+        let revision_after = s.engine.revision();
+        drop(s); // no close: leave the sidecar, as a crash would
+
+        // Roll the container back to the pre-edit state, as if it had not been rewritten.
+        std::fs::write(&path, &base_bytes).expect("restore old container");
+
+        let recovered = ProjectSession::open(&path).expect("recover");
+        assert_eq!(
+            recovered.engine.revision(),
+            revision_after,
+            "the newer sidecar snapshot must win over the stale container"
+        );
+        assert!(recovered.recovery().recovered, "recovery was reported");
+        let stored = recovered
+            .project()
+            .sequence()
+            .and_then(|seq| {
+                seq.tracks
+                    .iter()
+                    .flat_map(|tr| tr.clips.iter())
+                    .find(|c| c.id == clip_id)
+            })
+            .map(|c| c.transform)
+            .expect("clip");
+        assert_eq!(stored.position.x, 0.42, "the edit survived the crash");
+        let _ = std::fs::remove_file(path);
     }
 }

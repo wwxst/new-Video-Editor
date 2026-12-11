@@ -146,6 +146,11 @@ impl Shell {
         self.timeline.save()
     }
 
+    /// Release the project session lock on shutdown (docs/08 §4.5 clean close).
+    pub fn close_project(&mut self) {
+        self.timeline.close();
+    }
+
     /// Draw the four panels into the root UI of one frame.
     pub fn ui(&mut self, ui: &mut Ui) {
         let rect = ui.max_rect();

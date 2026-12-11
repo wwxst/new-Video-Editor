@@ -418,6 +418,9 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn exiting(&mut self, _el: &ActiveEventLoop) {
+        // Release the project session lock and drop the sidecar if everything was saved, so a clean
+        // close does not leave a stale autosave for the next open to replay.
+        self.shell.close_project();
         if let Some(mut g) = self.gfx.take() {
             g.painter.destroy();
         }

@@ -138,53 +138,21 @@ impl EngineHost {
         catalog: Arc<dyn EffectCatalog>,
         durability: Durability,
     ) -> Result<EngineHost, HostError> {
-        let opened = ProjectStore::open(path, durability)?;
-        let mut store = opened.store;
-        let mut engine = Engine::new(opened.base, opened.base_revision, catalog)?;
-        let mut replayed = 0usize;
-        let mut rejected: Vec<&JournalEntry> = Vec::new();
-        for (i, e) in opened.entries.iter().enumerate() {
-            if engine.replay(e).is_err() {
-                rejected.extend(opened.entries[i..].iter());
-                break;
-            }
-            replayed += 1;
-        }
-        let discarded = opened.tail.is_some() || !rejected.is_empty();
-        if !rejected.is_empty() {
-            // Keep the untrusted journal bytes for support, then start a clean journal at the
-            // recovered revision. This must truncate even when the revision did not change:
-            // appending behind the rejected record would lose the new edits at the next open
-            // (audit F-01; docs/08 §4.6).
-            let jpath = store.paths().journal(store.snapshot_revision());
-            if let Ok(bytes) = std::fs::read(&jpath) {
-                // Distinct from the torn-tail evidence that `ProjectStore::open` writes to
-                // `journal-<rev>.bin.rejected`; both may occur in the same recovery.
-                let _ = std::fs::write(jpath.with_extension("bin.replay-rejected"), &bytes);
-            }
-            let p = store
-                .paths()
-                .sidecar
-                .join(format!("replay-rejected-{}.json", engine.revision()));
-            let _ = std::fs::write(&p, serde_json::to_vec_pretty(&rejected).unwrap_or_default());
-            store.restart_journal(&engine.snapshot(), engine.revision())?;
-        } else if replayed > 0 || discarded {
-            // start a clean journal at the recovered revision
-            store.write_snapshot(&engine.snapshot(), engine.revision())?;
-        }
-        let report = RecoveryReport {
-            recovered: opened.from_sidecar,
-            base: if opened.from_sidecar {
-                "sidecar".into()
-            } else {
-                "container".into()
-            },
-            base_revision: opened.base_revision,
-            replayed,
-            discarded_records: discarded,
-            tail_error: opened.tail.map(|t| format!("{t:?}")),
-        };
+        let (engine, store, report) = recover(path, catalog, durability)?;
         Ok(Self::start(engine, store, report))
+    }
+
+    /// Open a project for a caller that keeps its own [`Engine`] in the same process instead of
+    /// the worker-thread host (the GUI). Returns the recovered engine, its report and the locked
+    /// [`ProjectStore`]; the store holds the session lock for as long as the caller keeps it, so
+    /// a second process cannot open the same project. Recovery is the same code path as
+    /// [`EngineHost::open`], so both see identical state.
+    pub fn open_session(
+        path: &Path,
+        catalog: Arc<dyn EffectCatalog>,
+        durability: Durability,
+    ) -> Result<(Engine, ProjectStore, RecoveryReport), HostError> {
+        recover(path, catalog, durability)
     }
 
     fn start(engine: Engine, store: ProjectStore, recovery: RecoveryReport) -> EngineHost {
@@ -292,6 +260,61 @@ impl Drop for EngineHost {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Open a project and replay its journal (docs/08 §4.6). Shared by [`EngineHost::open`] and the
+/// in-process session, so both recover to identical state and leave identical sidecar evidence.
+fn recover(
+    path: &Path,
+    catalog: Arc<dyn EffectCatalog>,
+    durability: Durability,
+) -> Result<(Engine, ProjectStore, RecoveryReport), HostError> {
+    let opened = ProjectStore::open(path, durability)?;
+    let mut store = opened.store;
+    let mut engine = Engine::new(opened.base, opened.base_revision, catalog)?;
+    let mut replayed = 0usize;
+    let mut rejected: Vec<&JournalEntry> = Vec::new();
+    for (i, e) in opened.entries.iter().enumerate() {
+        if engine.replay(e).is_err() {
+            rejected.extend(opened.entries[i..].iter());
+            break;
+        }
+        replayed += 1;
+    }
+    let discarded = opened.tail.is_some() || !rejected.is_empty();
+    if !rejected.is_empty() {
+        // Keep the untrusted journal bytes for support, then start a clean journal at the
+        // recovered revision. This must truncate even when the revision did not change: appending
+        // behind the rejected record would lose the new edits at the next open (audit F-01).
+        let jpath = store.paths().journal(store.snapshot_revision());
+        if let Ok(bytes) = std::fs::read(&jpath) {
+            // Distinct from the torn-tail evidence that `ProjectStore::open` writes to
+            // `journal-<rev>.bin.rejected`; both may occur in the same recovery.
+            let _ = std::fs::write(jpath.with_extension("bin.replay-rejected"), &bytes);
+        }
+        let p = store
+            .paths()
+            .sidecar
+            .join(format!("replay-rejected-{}.json", engine.revision()));
+        let _ = std::fs::write(&p, serde_json::to_vec_pretty(&rejected).unwrap_or_default());
+        store.restart_journal(&engine.snapshot(), engine.revision())?;
+    } else if replayed > 0 || discarded {
+        // start a clean journal at the recovered revision
+        store.write_snapshot(&engine.snapshot(), engine.revision())?;
+    }
+    let report = RecoveryReport {
+        recovered: opened.from_sidecar,
+        base: if opened.from_sidecar {
+            "sidecar".into()
+        } else {
+            "container".into()
+        },
+        base_revision: opened.base_revision,
+        replayed,
+        discarded_records: discarded,
+        tail_error: opened.tail.map(|t| format!("{t:?}")),
+    };
+    Ok((engine, store, report))
 }
 
 fn recv<T>(rx: Receiver<CmdResult<T>>) -> CmdResult<T> {

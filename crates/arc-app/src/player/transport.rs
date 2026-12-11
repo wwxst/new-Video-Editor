@@ -214,12 +214,19 @@ impl Playback {
     }
 
     /// Project frame index for the current position.
+    ///
+    /// Uses exact rational maths (`FrameRate::frame_at`) for fractional rates like 29.97/59.94, so
+    /// the mapping from position back to a frame agrees with `seek_exact_frame` instead of drifting
+    /// by a fraction of a frame from float rounding.
     pub fn frame_index(&self, info: TimelineInfo) -> i64 {
-        let fps = info.rate.to_f64_lossy();
-        if fps <= 0.0 {
+        let Some(rate) = arc_core::time::FrameRate::from_ratio(info.rate).ok() else {
             return 0;
-        }
-        ((self.position.max(0.0) * fps).round() as i64).clamp(0, info.total_frames - 1)
+        };
+        let micros = (self.position.max(0.0) * 1_000_000.0).round() as i64;
+        let t = arc_core::Time::new(micros, 1_000_000).unwrap_or(arc_core::Time::ZERO);
+        rate.frame_at(t, arc_core::Round::Nearest)
+            .unwrap_or(0)
+            .clamp(0, info.total_frames - 1)
     }
 
     /// The current project frame index (0 when no pipeline).
@@ -462,5 +469,30 @@ mod tests {
         let p = Playback::default();
         assert!(!p.is_playing());
         assert!(p.repaint_after().is_none());
+    }
+
+    /// A fractional project rate (29.97) must map position→frame and frame→position with the exact
+    /// rational rate, not a float rounding that drifts by a fraction of a frame. Ported from the
+    /// preview branch's fractional-rate regression now that the viewer lives in the player.
+    #[test]
+    fn fractional_frame_rate_position_maps_exactly() {
+        let rate = FrameRate::Fps29_97;
+        let info = TimelineInfo {
+            rate: rate.rate(),
+            total_frames: 300,
+            canvas: (1920, 1080),
+        };
+        let p = Playback {
+            position: 1001.0 / 1000.0, // exactly 30 frames at 29.97
+            ..Playback::default()
+        };
+        assert_eq!(p.frame_index(info), 30);
+        // Frame 100 lands exactly on its boundary (100 * 1001/30000 s), no float drift either way.
+        let at_100 = rate.time_of_frame(100).to_f64_lossy();
+        let p = Playback {
+            position: at_100,
+            ..Playback::default()
+        };
+        assert_eq!(p.frame_index(info), 100);
     }
 }

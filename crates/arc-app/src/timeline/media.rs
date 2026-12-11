@@ -493,8 +493,7 @@ impl MediaHub {
         source_rate: FrameRate,
         vfr: bool,
     ) -> Option<ThumbVisual> {
-        let micros = (time.max(0.0) * 1_000_000.0).round() as i64;
-        let time = Time::new(micros, 1_000_000).unwrap_or(Time::ZERO);
+        let time = Time::from_secs_f64(time);
         self.video_frame_exact(path, time, source_rate, vfr)
     }
 
@@ -840,7 +839,7 @@ pub fn clamp_sample_to_media(time: Time, media_duration: Option<f64>) -> Time {
     };
     let last = (duration - 0.001).max(0.0);
     if time.to_f64_lossy() > last {
-        Time::new((last * 1_000_000.0).round() as i64, 1_000_000).unwrap_or(time)
+        Time::from_secs_f64(last)
     } else {
         time
     }
@@ -1070,9 +1069,7 @@ fn decode_frame(
         .map(|d| d.to_f64_lossy())
         .unwrap_or(f64::INFINITY);
     let t = time.clamp(0.0, (duration - 0.001).max(0.0));
-    let micros = (t * 1_000_000.0).round() as i64;
-    let time =
-        Time::new(micros, 1_000_000).map_err(|error| FrameError::Other(error.to_string()))?;
+    let time = Time::from_secs_f64(t);
     let tick_time = Time::new(
         decoder.info().time_base.num(),
         i64::from(decoder.info().time_base.den()),

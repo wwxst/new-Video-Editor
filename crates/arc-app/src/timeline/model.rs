@@ -161,14 +161,6 @@ impl Clip {
     }
 }
 
-/// Stable view-layer names for the Phase 4 data foundation.
-#[allow(dead_code)]
-pub type TimelineView = TimelineModel;
-#[allow(dead_code)]
-pub type TrackView = Track;
-#[allow(dead_code)]
-pub type ClipView = Clip;
-
 /// Directory of the demo media checked into the repository, used by the mock timeline. This is
 /// presentation data for the Phase 1 visualisation; imported projects will resolve real asset paths.
 pub fn demo_media(name: &str) -> std::path::PathBuf {

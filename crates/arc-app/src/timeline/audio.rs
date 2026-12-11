@@ -34,8 +34,7 @@ pub fn time_secs(t: arc_core::time::Time) -> f64 {
 }
 
 pub fn secs_to_time(secs: f64) -> arc_core::time::Time {
-    arc_core::time::Time::new((secs * 1_000_000.0).round() as i64, 1_000_000)
-        .unwrap_or(arc_core::time::Time::ZERO)
+    arc_core::time::Time::from_secs_f64(secs)
 }
 
 #[derive(Debug, Clone, Copy)]

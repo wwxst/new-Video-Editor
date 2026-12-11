@@ -222,8 +222,7 @@ impl Playback {
         let Some(rate) = arc_core::time::FrameRate::from_ratio(info.rate).ok() else {
             return 0;
         };
-        let micros = (self.position.max(0.0) * 1_000_000.0).round() as i64;
-        let t = arc_core::Time::new(micros, 1_000_000).unwrap_or(arc_core::Time::ZERO);
+        let t = arc_core::Time::from_secs_f64(self.position);
         rate.frame_at(t, arc_core::Round::Nearest)
             .unwrap_or(0)
             .clamp(0, info.total_frames - 1)
@@ -238,8 +237,7 @@ impl Playback {
     pub fn seek_seconds(&mut self, seconds: f64) -> f64 {
         let snapped = match self.project_frame_rate() {
             Some(rate) => {
-                let micros = (seconds.max(0.0) * 1_000_000.0).round() as i64;
-                let t = arc_core::Time::new(micros, 1_000_000).unwrap_or(arc_core::Time::ZERO);
+                let t = arc_core::Time::from_secs_f64(seconds);
                 let frame = rate.frame_at(t, arc_core::Round::Nearest).unwrap_or(0);
                 rate.time_of_frame(frame).to_f64_lossy()
             }

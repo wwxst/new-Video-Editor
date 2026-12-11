@@ -840,8 +840,7 @@ pub fn tick_step(px_per_sec: f32) -> f64 {
 /// Exact frame time of a real-seconds instant. Used for labels; the ruler itself works in frame
 /// indices.
 pub fn time_of_seconds(seconds: f64) -> Time {
-    let micros = (seconds.max(0.0) * 1_000_000.0).round() as i64;
-    Time::new(micros, 1_000_000).unwrap_or(Time::ZERO)
+    Time::from_secs_f64(seconds)
 }
 
 /// NDF timecode for a duration at the project's exact rate: `HH:MM:SS:FF`, never a decimal.

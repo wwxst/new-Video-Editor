@@ -81,6 +81,18 @@ impl Time {
         Time { num: s, den: 1 }
     }
 
+    /// A `Time` from floating-point seconds, rounded to the nearest microsecond. `f64` seconds are
+    /// the UI's only float in the time path (`docs/02 §2.2`); this is the one place they cross into
+    /// exact `Time`, so every caller converts identically instead of re-deriving `(s * 1e6).round()`.
+    pub fn from_secs_f64(secs: f64) -> Time {
+        if !secs.is_finite() {
+            return Time::ZERO;
+        }
+        let micros = (secs.max(0.0) * 1_000_000.0).round();
+        // Saturate rather than wrap: a hostile/programmatic value cannot panic the caller.
+        Time::new(micros as i64, 1_000_000).unwrap_or(Time::ZERO)
+    }
+
     pub fn num(self) -> i64 {
         self.num
     }
@@ -753,5 +765,21 @@ mod tests {
         let fr: FrameRate = serde_json::from_str(r#"{"num":30000,"den":1001}"#).expect("fr");
         assert_eq!(fr, FrameRate::Fps29_97);
         assert!(serde_json::from_str::<FrameRate>(r#"{"num":48,"den":1}"#).is_err());
+    }
+
+    /// `from_secs_f64` is the single float→exact bridge: it rounds to the nearest microsecond,
+    /// clamps negatives to zero, maps non-finite input to ZERO, and stays exact at a fractional
+    /// NTSC frame boundary (`1001/30000` s).
+    #[test]
+    fn from_secs_f64_rounds_to_microseconds_and_survives_bad_input() {
+        assert_eq!(Time::from_secs_f64(1.5), t(3, 2));
+        assert_eq!(Time::from_secs_f64(-2.0), Time::ZERO);
+        assert_eq!(Time::from_secs_f64(f64::NAN), Time::ZERO);
+        assert_eq!(Time::from_secs_f64(f64::INFINITY), Time::ZERO);
+        // One 29.97 frame is 33366.666… µs → rounds to 33367 µs (not a frame boundary); the
+        // conversion itself must not drift beyond the microsecond rounding.
+        let one_frame = Time::from_secs_f64(1001.0 / 30000.0);
+        assert_eq!(one_frame.num(), 33367);
+        assert_eq!(one_frame.den(), 1_000_000);
     }
 }

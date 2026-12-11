@@ -5,8 +5,8 @@
 //! same process, so the session survives (docs/13 §2.5).
 
 use crate::embed::{self, AppMsg, HostMsg};
-use crate::shell::Shell;
 use crate::poc::Workload;
+use crate::shell::Shell;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -48,6 +48,31 @@ struct Gfx {
     ctx: egui::Context,
 }
 
+/// What the loop should do once a frame has been presented.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NextFrame {
+    /// Ask winit for a redraw immediately: something is animating or the player is running.
+    Now,
+    /// Sleep until this instant, then redraw (the player's bounded poll while a frame is in flight).
+    At(Instant),
+    /// Nothing to draw. Block until the next window or host event.
+    Idle,
+}
+
+/// Translate egui's repaint request into a scheduling decision.
+///
+/// `repaint_delay` is [`Duration::ZERO`] for "now", a bounded delay while the player waits on a
+/// worker, and [`Duration::MAX`] when no frame is needed at all. `Instant + Duration::MAX`
+/// overflows, so the delay is added with [`Instant::checked_add`] and an unrepresentable deadline
+/// degrades to [`NextFrame::Idle`] rather than panicking.
+fn next_frame(always_redraw: bool, delay: Duration, now: Instant) -> NextFrame {
+    if always_redraw || delay.is_zero() {
+        NextFrame::Now
+    } else {
+        now.checked_add(delay).map_or(NextFrame::Idle, NextFrame::At)
+    }
+}
+
 pub struct App {
     opts: Options,
     gfx: Option<Gfx>,
@@ -59,6 +84,12 @@ pub struct App {
     started: Instant,
     popped_out: Option<String>,
     exit_requested: bool,
+    /// When egui asked for the next frame (`request_repaint_after`). The loop sleeps until then
+    /// instead of redrawing continuously: the preview player must not burn a frame when it is
+    /// paused with nothing in flight.
+    next_repaint: Option<Instant>,
+    /// PoC sessions animate a workload; they keep the old continuous-redraw behaviour.
+    always_redraw: bool,
 }
 
 impl std::fmt::Debug for App {
@@ -77,6 +108,8 @@ impl App {
             .as_deref()
             .and_then(|path| Shell::open_project(path).ok())
             .unwrap_or_default();
+        // Read the PoC flags before `opts` is moved into the struct.
+        let always_redraw = opts.poc_seconds.is_some() || opts.parent.is_some() || opts.embed_stdio;
         App {
             parent: opts.parent,
             opts,
@@ -86,6 +119,8 @@ impl App {
             started: Instant::now(),
             popped_out: None,
             exit_requested: false,
+            next_repaint: None,
+            always_redraw,
         }
     }
 
@@ -187,9 +222,7 @@ impl App {
             size.height,
             self.started.elapsed().as_secs_f32()
         );
-        let poc_mode =
-            self.opts.poc_seconds.is_some() || self.opts.parent.is_some() || self.opts.embed_stdio;
-        let mut out = if poc_mode {
+        let mut out = if self.always_redraw {
             let workload = &mut self.workload;
             g.ctx.run_ui(input, |ui| {
                 workload.ui(ui, "Arcline - embedding PoC", &live)
@@ -211,7 +244,21 @@ impl App {
             &g.window,
         );
         self.workload.tick();
-        g.window.request_redraw();
+        // Honour egui's repaint request instead of redrawing unconditionally. Redrawing every frame
+        // keeps a redraw permanently queued, so `ControlFlow::Wait` in `about_to_wait` never takes
+        // effect and an idle window burns a whole core (and its fan).
+        let delay = out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map_or(Duration::MAX, |v| v.repaint_delay);
+        match next_frame(self.always_redraw, delay, Instant::now()) {
+            NextFrame::Now => {
+                g.window.request_redraw();
+                self.next_repaint = None;
+            }
+            NextFrame::At(at) => self.next_repaint = Some(at),
+            NextFrame::Idle => self.next_repaint = None,
+        }
     }
 
     fn stats(&self) -> crate::poc::FrameStats {
@@ -337,6 +384,18 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        // Paused with nothing to show: sleep until an event or the player's next bounded poll.
+        match self.next_repaint {
+            Some(at) if at <= Instant::now() => {
+                self.next_repaint = None;
+                if let Some(g) = &self.gfx {
+                    g.window.request_redraw();
+                }
+                el.set_control_flow(ControlFlow::Wait);
+            }
+            Some(at) => el.set_control_flow(ControlFlow::WaitUntil(at)),
+            None => el.set_control_flow(ControlFlow::Wait),
+        }
         if let Some(p) = self.parent {
             if !embed::is_window(p) {
                 self.pop_out(el, "parent window disappeared");
@@ -398,5 +457,35 @@ mod tests {
         assert!(!poc_enabled(None));
         assert!(poc_enabled(Some(2.0)));
         assert_eq!(POC_HANG_MAX_MS, 5_000);
+    }
+
+    /// An idle project window must not schedule a frame: this is the difference between a sleeping
+    /// loop and one that pins a core at 100%.
+    #[test]
+    fn an_idle_window_schedules_no_frame() {
+        let now = Instant::now();
+        assert_eq!(next_frame(false, Duration::MAX, now), NextFrame::Idle);
+    }
+
+    /// A zero delay (playback, an active interaction) must redraw without sleeping.
+    #[test]
+    fn a_zero_delay_redraws_immediately() {
+        let now = Instant::now();
+        assert_eq!(next_frame(false, Duration::ZERO, now), NextFrame::Now);
+    }
+
+    /// The player's bounded poll becomes a sleep, not a spin.
+    #[test]
+    fn a_bounded_delay_becomes_a_deadline() {
+        let now = Instant::now();
+        let delay = Duration::from_millis(33);
+        assert_eq!(next_frame(false, delay, now), NextFrame::At(now + delay));
+    }
+
+    /// PoC sessions animate a workload and keep the continuous-redraw behaviour.
+    #[test]
+    fn always_redraw_ignores_the_delay() {
+        let now = Instant::now();
+        assert_eq!(next_frame(true, Duration::MAX, now), NextFrame::Now);
     }
 }

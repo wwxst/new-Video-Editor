@@ -112,6 +112,9 @@ pub struct Renderer {
     sampler: wgpu::Sampler,
     pipes: Pipelines,
     adapter_info: String,
+    /// True when the adapter is a software rasteriser (the CI fallback adapter, WARP, lavapipe).
+    /// Throughput measured on it says more about the host CPU than about the renderer.
+    software_adapter: bool,
     pool: Vec<(u32, u32, wgpu::TextureFormat, wgpu::Texture)>,
 }
 
@@ -224,11 +227,12 @@ impl Renderer {
             ..Default::default()
         }))
         .map_err(|e| RenderError::Device(e.to_string()))?;
-        Ok(Self::with_device(
-            device,
-            queue,
-            format!("{} ({:?})", info.name, info.backend),
-        ))
+        let mut renderer =
+            Self::with_device(device, queue, format!("{} ({:?})", info.name, info.backend));
+        // A requested fallback adapter is always software: the CI sets this on purpose, and WARP /
+        // lavapipe may not report `DeviceType::Cpu` reliably.
+        renderer.software_adapter = force_fallback || info.device_type == wgpu::DeviceType::Cpu;
+        Ok(renderer)
     }
 
     /// Share an existing device (the GUI passes egui-wgpu's device so the viewer needs no copies).
@@ -356,12 +360,20 @@ impl Renderer {
             sampler,
             pipes,
             adapter_info,
+            software_adapter: false,
             pool: Vec::new(),
         }
     }
 
     pub fn adapter_info(&self) -> &str {
         &self.adapter_info
+    }
+
+    /// True when frames are rasterised on the CPU (fallback adapter, WARP, lavapipe). Throughput
+    /// measured on such an adapter reflects the host CPU, not the renderer, so benchmarks should
+    /// treat it as a correctness run rather than a performance gate.
+    pub fn is_software_adapter(&self) -> bool {
+        self.software_adapter
     }
 
     pub fn device(&self) -> &wgpu::Device {

@@ -1,7 +1,8 @@
 //! Phase C preview benchmark (docs/specs/phase-c-plan.md C3): 1080p canvas, 4 video tracks, 8
 //! effects, measured through the preview pipeline. The numbers are printed and recorded in
-//! reports/phase-c-c3-2026-11-26.md; this test only asserts that the pipeline works at a sane rate,
-//! so a slow CI software adapter never blocks the suite.
+//! reports/phase-c-c3-2026-11-26.md. Correctness (canvas, output size, non-blank pixels) is
+//! asserted on every adapter; the throughput gate only runs on real GPUs, because a software
+//! rasteriser's speed says nothing about the compositor and would make CI host-dependent.
 
 use arc_cli::preview::{PreviewEngine, PreviewQuality};
 use arc_core::Command;
@@ -81,17 +82,60 @@ fn bench_project(dir: &Path) -> Project {
     (*engine.snapshot()).clone()
 }
 
-fn measure(engine: &mut PreviewEngine, quality: PreviewQuality, frames: i64) -> (f64, f64) {
+fn measure(
+    engine: &mut PreviewEngine,
+    quality: PreviewQuality,
+    frames: i64,
+) -> (f64, f64, arc_cli::preview::PreviewFrame) {
     engine.set_quality(quality);
     for f in 0..2 {
         engine.frame(f).expect("warm-up");
     }
     let started = Instant::now();
+    let mut last = None;
     for f in 0..frames {
-        engine.frame(f).expect("bench frame");
+        last = Some(engine.frame(f).expect("bench frame"));
     }
     let elapsed = started.elapsed().as_secs_f64();
-    (frames as f64 / elapsed, elapsed * 1000.0 / frames as f64)
+    (
+        frames as f64 / elapsed,
+        elapsed * 1000.0 / frames as f64,
+        last.expect("at least one measured frame"),
+    )
+}
+
+/// Independent of adapter speed: the frame must cover the full sequence canvas, carry a correctly
+/// sized RGBA buffer, decode its source and actually draw something.
+fn assert_frame(frame: &arc_cli::preview::PreviewFrame, width: u32, height: u32) {
+    assert_eq!(frame.canvas, (1920, 1080), "sequence canvas");
+    assert_eq!((frame.width, frame.height), (width, height), "output size");
+    assert_eq!(
+        frame.rgba.len(),
+        width as usize * height as usize * 4,
+        "RGBA buffer length"
+    );
+    assert!(
+        frame
+            .source_sizes
+            .iter()
+            .any(|(asset, size)| asset.as_str() == "as_a" && *size == (1920, 1080)),
+        "the 1080p source must decode at native size: {:?}",
+        frame.source_sizes
+    );
+    // The background is opaque black, so alpha says nothing; look at the colour channels, where
+    // the testsrc2 fixture and the composited layers must leave visible content.
+    assert!(
+        frame
+            .rgba
+            .chunks_exact(4)
+            .any(|px| px[0] != 0 || px[1] != 0 || px[2] != 0),
+        "the composed frame must not be blank"
+    );
+    assert!(
+        frame.warnings.is_empty(),
+        "no warnings expected: {:?}",
+        frame.warnings
+    );
 }
 
 /// Prints the C3 benchmark data point: 1080p, 4 tracks, 8 effects, full and half quality.
@@ -102,21 +146,28 @@ fn preview_benchmark_1080p_4_tracks_8_effects() {
     let project = bench_project(dir.path());
     let mut engine = PreviewEngine::new(project, dir.path().to_path_buf(), PreviewQuality::Full)
         .expect("preview engine");
-    let frames = 20;
-    let (full_fps, full_ms) = measure(&mut engine, PreviewQuality::Full, frames);
-    let (half_fps, half_ms) = measure(&mut engine, PreviewQuality::Half, frames);
+    let software = engine.is_software_adapter();
+    // A software rasteriser needs seconds per 1080p frame; a few frames still prove correctness
+    // while keeping the CI job bounded.
+    let frames = if software { 3 } else { 20 };
+    let (full_fps, full_ms, full) = measure(&mut engine, PreviewQuality::Full, frames);
+    let (half_fps, half_ms, half) = measure(&mut engine, PreviewQuality::Half, frames);
     eprintln!(
-        "C3 benchmark: adapter={} canvas=1920x1080 tracks=4 effects=8 frames={frames} full={full_fps:.2} fps ({full_ms:.2} ms/frame) half={half_fps:.2} fps ({half_ms:.2} ms/frame)",
+        "C3 benchmark: adapter={} software={software} canvas=1920x1080 tracks=4 effects=8 frames={frames} full={full_fps:.2} fps ({full_ms:.2} ms/frame) half={half_fps:.2} fps ({half_ms:.2} ms/frame)",
         engine.adapter_info()
     );
-    assert!(
-        full_fps > 0.5,
-        "the pipeline must at least run: {full_fps} fps"
-    );
-    assert!(half_fps > 0.5, "half quality must run: {half_fps} fps");
-    // The half-quality path composes a quarter of the pixels; it must not be slower.
-    assert!(
-        half_fps >= full_fps * 0.8,
-        "half quality should not be slower than full: {half_fps} vs {full_fps}"
-    );
+    assert_frame(&full, 1920, 1080);
+    assert_frame(&half, 960, 540);
+    if !software {
+        assert!(
+            full_fps > 0.5,
+            "the pipeline must at least run: {full_fps} fps"
+        );
+        assert!(half_fps > 0.5, "half quality must run: {half_fps} fps");
+        // The half-quality path composes a quarter of the pixels; it must not be slower.
+        assert!(
+            half_fps >= full_fps * 0.8,
+            "half quality should not be slower than full: {half_fps} vs {full_fps}"
+        );
+    }
 }

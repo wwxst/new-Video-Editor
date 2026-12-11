@@ -315,6 +315,12 @@ impl PreviewEngine {
         self.renderer.adapter_info()
     }
 
+    /// True when rendering happens on a CPU rasteriser (CI fallback adapter, WARP, lavapipe), so
+    /// throughput numbers describe the host and not the compositor.
+    pub fn is_software_adapter(&self) -> bool {
+        self.renderer.is_software_adapter()
+    }
+
     /// Decoded-source memory budget; larger frames therefore cache fewer entries.
     pub fn set_cache_budget(&mut self, bytes: u64) {
         self.budget_bytes = bytes.max(1);

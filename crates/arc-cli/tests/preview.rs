@@ -378,7 +378,11 @@ fn half_quality_titles_keep_the_same_frame_fraction() {
                 any = true;
             }
         }
-        assert!(any, "the title must be visible at {}×{}", frame.width, frame.height);
+        assert!(
+            any,
+            "the title must be visible at {}×{}",
+            frame.width, frame.height
+        );
         (max_x - min_x + 1) as f64 / frame.width as f64
     };
     let mut preview = engine(&project, dir.path());
@@ -589,6 +593,47 @@ fn no_sequence_is_a_typed_error() {
         Err(PreviewError::NoSequence) => {}
         other => panic!("expected NoSequence, got {other:?}"),
     }
+}
+
+/// A document edit does not change a decoded source frame, so the frame cache must survive it: a
+/// transform drag commits one edit per release and used to re-decode the whole visible frame each
+/// time. A relink (same asset id, different file) must still drop the old frames.
+#[test]
+fn an_edit_keeps_decoded_frames_and_a_relink_drops_them() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().expect("tmp");
+    let project = project_with_clip(dir.path());
+    let mut e = engine(&project, dir.path());
+    e.frame(0).expect("first frame");
+    let decoded = e.stats().decodes;
+    assert!(decoded > 0, "the first frame decodes its source");
+
+    // An edit that does not touch the media: rename the project.
+    let mut renamed = project.clone();
+    renamed.meta.name = "Renamed".into();
+    e.set_project(renamed);
+    e.frame(0).expect("after rename");
+    assert_eq!(
+        e.stats().decodes,
+        decoded,
+        "an unrelated edit must not re-decode the source"
+    );
+
+    // A relink to another file invalidates the frames of that asset.
+    let other = dir.path().join("other.mkv");
+    write_counter_video(&other, 30, FrameRate::Fps30.rate(), 160, 90, false).expect("fixture");
+    let mut relinked = project.clone();
+    let asset_id = AssetId::parse("as_a").expect("asset id");
+    let mut asset = relinked.assets.get(&asset_id).expect("asset").clone();
+    asset.path = other.to_str().expect("utf8").to_string();
+    relinked.assets.insert(asset_id, asset);
+    e.set_project(relinked);
+    e.frame(0).expect("after relink");
+    assert_eq!(
+        e.stats().decodes,
+        decoded + 1,
+        "the relinked source is decoded again, not served from the old cache"
+    );
 }
 
 /// A changed asset path (relink/repair) must reopen the decoder instead of serving stale frames.

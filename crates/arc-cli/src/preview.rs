@@ -269,8 +269,13 @@ impl PreviewEngine {
         &self.project
     }
 
-    /// Replace the snapshot after an edit or a document change. Decoders of removed assets are
-    /// dropped and the decoded-frame cache is cleared; a later slice can invalidate incrementally.
+    /// Replace the snapshot after an edit or a document change.
+    ///
+    /// A decoded source frame depends only on its asset's file and time, not on the document, so the
+    /// frame cache survives an edit. Before, every edit (a transform drag commits one per release,
+    /// an audio drag one per gesture) cleared the cache and re-decoded the whole visible frame — the
+    /// compositor's largest per-frame cost after the first one. Frames of removed or relinked assets
+    /// are dropped instead, and the cache keeps its byte budget.
     pub fn set_project(&mut self, project: Project) {
         // Keep a decoder (and an "unavailable" verdict) only while the asset's path is unchanged;
         // a relink or a repaired file must be retried instead of serving a stale decoder.
@@ -286,9 +291,32 @@ impl PreviewEngine {
                 .get(id)
                 .is_some_and(|asset| *known == file_fingerprint(&self.media_root, asset))
         });
-        self.cache.clear();
-        self.order.clear();
-        self.cache_bytes = 0;
+        // Drop the frames of assets the document no longer has (removed, or relinked to another
+        // file: the asset id survives, the file does not).
+        let keep: Vec<FrameKey> = self
+            .cache
+            .keys()
+            .filter(|key| {
+                project.assets.get(&key.asset).is_some_and(|asset| {
+                    self.decoders.get(&key.asset).is_some_and(|(known, _)| {
+                        *known == file_fingerprint(&self.media_root, asset)
+                    })
+                })
+            })
+            .cloned()
+            .collect();
+        if keep.len() != self.cache.len() {
+            self.cache_bytes = 0;
+            let mut kept = HashMap::with_capacity(keep.len());
+            for key in &keep {
+                if let Some(frame) = self.cache.get(key) {
+                    self.cache_bytes += frame.bytes();
+                    kept.insert(key.clone(), frame.clone());
+                }
+            }
+            self.cache = kept;
+            self.order.retain(|key| self.cache.contains_key(key));
+        }
         // A new document can rename or re-place titles; drop the glyph cache and any gesture
         // preview, which belonged to the old snapshot.
         self.titles.clear();

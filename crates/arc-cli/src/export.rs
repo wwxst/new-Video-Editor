@@ -142,9 +142,11 @@ pub fn export(
             decoders: HashMap::new(),
             warnings: Vec::new(),
         };
-        let samples = mixer.render(&mut src, s0, s1, 4096)?;
+        // Stream the mix: a full-length sequence at 48 kHz stereo float is several GiB, which the
+        // old whole-buffer `Mixer::render` held in RAM and wrote through a 32-bit WAV size field
+        // (audit F-17). The mixer's block parity contract makes streaming bit-identical.
+        write_mix(&wav, &mut mixer, &mut src, s0, s1)?;
         warnings.append(&mut src.warnings);
-        arc_audio::write_wav_f32(&wav, sr, &samples).map_err(|e| format!("write audio: {e}"))?;
         AudioInput::Wav(wav.clone())
     };
 
@@ -291,4 +293,36 @@ pub fn export(
 fn shader_hash() -> String {
     let src = include_str!("../../arc-render/src/shaders/compositor.wgsl");
     blake3::hash(src.as_bytes()).to_hex()[..16].to_string()
+}
+
+/// One second of mixed audio at 48 kHz stereo, in frames. The export's WAV is written a second at a
+/// time: the size no longer depends on how long the sequence is.
+const MIX_BLOCK_FRAMES: usize = 48_000;
+
+/// Render `[s0, s1)` of the mix straight into the WAV file, one block at a time.
+///
+/// [`Mixer::process`] computes every sample from its index alone (`block_size_independent_parity`),
+/// so streaming produces the same bytes as one large render while holding one block in memory.
+fn write_mix(
+    path: &Path,
+    mixer: &mut Mixer,
+    source: &mut AudioSources<'_>,
+    s0: i64,
+    s1: i64,
+) -> Result<(), String> {
+    let frames = (s1 - s0).max(0) as u64;
+    let mut wav = arc_audio::WavWriter::begin(path, mixer.sample_rate(), frames)
+        .map_err(|e| format!("write audio: {e}"))?;
+    let mut block = vec![0.0f32; MIX_BLOCK_FRAMES * 2];
+    let mut pos = s0;
+    while pos < s1 {
+        let n = ((s1 - pos) as usize).min(MIX_BLOCK_FRAMES);
+        mixer
+            .process(source, pos, &mut block[..n * 2])
+            .map_err(|e| format!("mix audio: {e}"))?;
+        wav.write_block(&block[..n * 2])
+            .map_err(|e| format!("write audio: {e}"))?;
+        pos += n as i64;
+    }
+    wav.finish().map_err(|e| format!("write audio: {e}"))
 }

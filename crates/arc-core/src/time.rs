@@ -135,6 +135,14 @@ impl Time {
     pub fn to_f64_lossy(self) -> f64 {
         self.num as f64 / self.den as f64
     }
+
+    /// Truncated microseconds, for formats whose timestamp field is an integer microsecond
+    /// (container metadata, subprocess output). Timing decisions never use this: they compare
+    /// `Time` values directly. Use [`Time::from_secs_f64`] for the inverse.
+    pub fn to_micros_trunc(self) -> i64 {
+        (self.num as i128 * 1_000_000 / self.den as i128).clamp(i64::MIN as i128, i64::MAX as i128)
+            as i64
+    }
 }
 
 impl Ord for Time {
@@ -770,6 +778,22 @@ mod tests {
     /// `from_secs_f64` is the single float→exact bridge: it rounds to the nearest microsecond,
     /// clamps negatives to zero, maps non-finite input to ZERO, and stays exact at a fractional
     /// NTSC frame boundary (`1001/30000` s).
+    /// The inverse bridge: `Time` → integer microseconds, used by container metadata and probe
+    /// output. It truncates toward zero and cannot overflow.
+    #[test]
+    fn to_micros_trunc_is_exact_adverse_of_from_secs_f64() {
+        for (num, den) in [(1, 1), (33367, 1_000_000), (1001, 1000), (0, 1)] {
+            let t = Time::new(num, den).expect("time");
+            assert_eq!(
+                t.to_micros_trunc(),
+                (num as i128 * 1_000_000 / den as i128) as i64
+            );
+        }
+        // A value past `i64` saturates instead of wrapping.
+        let huge = Time::new(i64::MAX, 1).expect("time");
+        assert_eq!(huge.to_micros_trunc(), i64::MAX);
+    }
+
     #[test]
     fn from_secs_f64_rounds_to_microseconds_and_survives_bad_input() {
         assert_eq!(Time::from_secs_f64(1.5), t(3, 2));

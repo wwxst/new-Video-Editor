@@ -18,6 +18,11 @@ ulid.workspace = true
 zip.workspace = true
 thiserror.workspace = true
 
+[features]
+# Test seam: expose a journal file injector so the runtime/session failure path can be driven by
+# `cargo test` without a full disk. Off for every normal build.
+fault-injection = []
+
 [dev-dependencies]
 proptest.workspace = true
 tempfile.workspace = true

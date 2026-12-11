@@ -218,18 +218,28 @@ pub fn load_container(path: &Path) -> Result<(Project, Manifest), StoreError> {
 
 // ---- lock ----------------------------------------------------------------------------------------
 
-/// Held for the lifetime of an open session. On Windows the file is opened without sharing, so
-/// a crashed process releases it automatically.
+/// Held for the lifetime of an open session. The lock is an **OS-level advisory lock on the file**
+/// (`std::fs::File::lock`), which the operating system releases when the handle is closed — so a
+/// crashed process never leaves the project locked. The same-process case is excluded too:
+/// POSIX `fcntl` locks and Windows terminated-process locks both reject a second handle, and the
+/// std lock does not admit a second handle from the same process (verified on Windows).
+///
+/// An earlier version opened the lock file without sharing on Windows only and relied on a `/proc`
+/// PID check elsewhere; that could not tell a live holder from a stale PID and did not exclude a
+/// second handle inside one process on Linux/macOS.
 #[derive(Debug)]
 pub struct SessionLock {
     path: PathBuf,
-    _file: File,
+    file: File,
 }
 
-/// Only a Windows sharing violation means "another process holds this project"; any other failure
-/// to open the lock file (a read-only folder, a directory in its place) is a permission problem
-/// (audit F-24).
-fn map_lock_error(path: &Path, e: io::Error) -> StoreError {
+/// Only a cross-process lock conflict means "another session holds this project"; any other
+/// failure to open or lock the file (a read-only folder, a directory in its place) is a
+/// permission problem (audit F-24). The *open* and the *lock* step fail for different reasons, so
+/// they are classified separately: a held lock is `ERROR_LOCK_VIOLATION`/`EACCES`/`EWOULDBLOCK` at
+/// the lock call, while a genuine access problem surfaces at `open`.
+fn map_open_error(path: &Path, e: io::Error) -> StoreError {
+    // Windows reports "this file is open without sharing" as ERROR_SHARING_VIOLATION (32).
     if e.raw_os_error() == Some(32) {
         StoreError::Locked(path.to_path_buf())
     } else {
@@ -240,43 +250,68 @@ fn map_lock_error(path: &Path, e: io::Error) -> StoreError {
     }
 }
 
+fn map_lock_error(path: &Path, e: io::Error) -> StoreError {
+    if is_lock_conflict(&e) {
+        StoreError::Locked(path.to_path_buf())
+    } else {
+        StoreError::Io {
+            path: path.to_path_buf(),
+            source: e,
+        }
+    }
+}
+
+/// Whether a failed `try_lock` is a conflict rather than a general access failure.
+///
+/// Windows reports a held `lock` as `ERROR_LOCK_VIOLATION` (33), which std maps to
+/// `PermissionDenied` — the same kind as a genuine access problem — so the raw code decides.
+/// POSIX reports `EACCES` (13) or `EWOULDBLOCK`/`EAGAIN` (11) from `fcntl`.
+fn is_lock_conflict(e: &io::Error) -> bool {
+    match e.raw_os_error() {
+        Some(code) => matches!(code, 33 | 32 | 11 | 35 | 13),
+        // A synthetic error (no OS code) has no evidence of a conflict: `PermissionDenied` there is
+        // a real access problem, and only `WouldBlock` can only mean "held".
+        None => e.kind() == io::ErrorKind::WouldBlock,
+    }
+}
+
 impl SessionLock {
     pub fn acquire(path: &Path) -> Result<SessionLock, StoreError> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            opts.share_mode(0);
-        }
-        #[cfg(not(windows))]
-        if let Ok(s) = fs::read_to_string(path) {
-            if let Some(pid) = s
-                .split_whitespace()
-                .next()
-                .and_then(|p| p.parse::<u32>().ok())
-            {
-                let alive = Path::new(&format!("/proc/{pid}")).exists();
-                if alive && pid != std::process::id() {
-                    return Err(StoreError::Locked(path.to_path_buf()));
-                }
-            }
-        }
-        let mut f = match opts.open(path) {
-            Ok(f) => f,
-            Err(e) => return Err(map_lock_error(path, e)),
-        };
-        let _ = writeln!(f, "{} {}", std::process::id(), APP_VERSION);
-        let _ = f.sync_all();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|e| map_open_error(path, e))?;
+        file.try_lock()
+            .map_err(|e| map_lock_error(path, e.into()))?;
         Ok(SessionLock {
             path: path.to_path_buf(),
-            _file: f,
+            file,
         })
+    }
+
+    /// Write the holder identity (diagnostics only: the OS lock, not this text, decides ownership).
+    pub fn record_holder(&mut self) -> Result<(), StoreError> {
+        self.file.set_len(0).map_err(io_err(&self.path))?;
+        use std::io::{Seek, SeekFrom};
+        self.file
+            .seek(SeekFrom::Start(0))
+            .map_err(io_err(&self.path))?;
+        let holder = format!("{} {}", std::process::id(), APP_VERSION);
+        self.file
+            .write_all(holder.as_bytes())
+            .and_then(|()| self.file.sync_data())
+            .map_err(io_err(&self.path))
     }
 }
 
 impl Drop for SessionLock {
     fn drop(&mut self) {
+        // Releasing the OS lock happens when the handle closes; deleting the file is cosmetic but
+        // keeps a clean close from leaving an empty `session.lock` behind.
+        let _ = self.file.unlock();
         let _ = fs::remove_file(&self.path);
     }
 }
@@ -309,7 +344,7 @@ pub struct ProjectStore {
     paths: ProjectPaths,
     _lock: SessionLock,
     snapshot_rev: u64,
-    journal: JournalWriter<File>,
+    journal: JournalWriter<JournalSink>,
     durability: Durability,
     saved_revision: u64,
 }
@@ -411,7 +446,8 @@ impl ProjectStore {
     ) -> Result<ProjectStore, StoreError> {
         let paths = ProjectPaths::new(path);
         fs::create_dir_all(&paths.sidecar).map_err(io_err(&paths.sidecar))?;
-        let lock = SessionLock::acquire(&paths.lock())?;
+        let mut lock = SessionLock::acquire(&paths.lock())?;
+        lock.record_holder()?;
         if !overwrite && path.exists() {
             return Err(StoreError::Exists(path.to_path_buf()));
         }
@@ -420,7 +456,7 @@ impl ProjectStore {
         move_stale_sidecar_aside(&paths)?;
         save_container(path, project, 0)?;
         let mut store = ProjectStore {
-            journal: JournalWriter::new(open_journal(&paths.journal(0), 0)?, 0, durability),
+            journal: JournalWriter::new(journal_sink(&paths.journal(0), 0)?, 0, durability),
             paths,
             _lock: lock,
             snapshot_rev: 0,
@@ -436,7 +472,8 @@ impl ProjectStore {
         let paths = ProjectPaths::new(path);
         let container = load_container(path);
         fs::create_dir_all(&paths.sidecar).map_err(io_err(&paths.sidecar))?;
-        let lock = SessionLock::acquire(&paths.lock())?;
+        let mut lock = SessionLock::acquire(&paths.lock())?;
+        lock.record_holder()?;
 
         let expected_id = container
             .as_ref()
@@ -468,7 +505,7 @@ impl ProjectStore {
             let rejected = jpath.with_extension("bin.rejected");
             let _ = fs::write(&rejected, &bytes[decoded.valid_len..]);
         }
-        let file = open_journal(&jpath, decoded.valid_len as u64)?;
+        let file = journal_sink(&jpath, decoded.valid_len as u64)?;
         let store = ProjectStore {
             journal: JournalWriter::new(file, decoded.valid_len as u64, durability),
             paths,
@@ -547,7 +584,7 @@ impl ProjectStore {
         let rotating = old != rev || !jpath.exists();
         let mut next_journal = None;
         if rotating {
-            match open_journal(&jpath, 0) {
+            match journal_sink(&jpath, 0) {
                 Ok(f) => next_journal = Some(JournalWriter::new(f, 0, self.durability)),
                 Err(e) => {
                     let _ = fs::remove_file(&tmp);
@@ -586,7 +623,7 @@ impl ProjectStore {
         let bytes = serde_json::to_vec(&file).map_err(|e| StoreError::Document(e.to_string()))?;
         write_atomic(&self.paths.snapshot(rev), &bytes)?;
         let jpath = self.paths.journal(rev);
-        let f = open_journal(&jpath, 0)?;
+        let f = journal_sink(&jpath, 0)?;
         self.journal = JournalWriter::new(f, 0, self.durability);
         let old = self.snapshot_rev;
         if old != rev {
@@ -627,6 +664,39 @@ impl ProjectStore {
     }
 }
 
+/// The file the session journal writes to. A plain file in product builds; with the
+/// `fault-injection` feature the same handle can be armed to fail one write (tests).
+#[derive(Debug)]
+pub(crate) enum JournalSink {
+    File(File),
+    #[cfg(feature = "fault-injection")]
+    Injected(journal::inject::FailingFile),
+}
+
+impl journal::JournalFile for JournalSink {
+    fn write_some(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            JournalSink::File(f) => io::Write::write(f, buf),
+            #[cfg(feature = "fault-injection")]
+            JournalSink::Injected(f) => journal::JournalFile::write_some(f, buf),
+        }
+    }
+    fn sync(&mut self) -> io::Result<()> {
+        match self {
+            JournalSink::File(f) => f.sync_data(),
+            #[cfg(feature = "fault-injection")]
+            JournalSink::Injected(f) => journal::JournalFile::sync(f),
+        }
+    }
+    fn truncate_to(&mut self, len: u64) -> io::Result<()> {
+        match self {
+            JournalSink::File(f) => journal::JournalFile::truncate_to(f, len),
+            #[cfg(feature = "fault-injection")]
+            JournalSink::Injected(f) => journal::JournalFile::truncate_to(f, len),
+        }
+    }
+}
+
 fn open_journal(path: &Path, valid_len: u64) -> Result<File, StoreError> {
     let mut f = OpenOptions::new()
         .read(true)
@@ -639,6 +709,23 @@ fn open_journal(path: &Path, valid_len: u64) -> Result<File, StoreError> {
     Ok(f)
 }
 
+#[cfg(feature = "fault-injection")]
+fn journal_sink(path: &Path, valid_len: u64) -> Result<JournalSink, StoreError> {
+    let f = open_journal(path, valid_len)?;
+    if journal::inject::armed(path) {
+        return Ok(JournalSink::Injected(journal::inject::FailingFile {
+            inner: f,
+            fail_next_write: true,
+        }));
+    }
+    Ok(JournalSink::File(f))
+}
+
+#[cfg(not(feature = "fault-injection"))]
+fn journal_sink(path: &Path, valid_len: u64) -> Result<JournalSink, StoreError> {
+    open_journal(path, valid_len).map(JournalSink::File)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -648,12 +735,29 @@ mod tests {
     #[test]
     fn lock_errors_distinguish_a_held_lock_from_a_permission_problem() {
         let p = Path::new("project.arcline.lock");
+        // A held lock is reported by `try_lock`: ERROR_LOCK_VIOLATION / ERROR_SHARING_VIOLATION on
+        // Windows, EACCES/EWOULDBLOCK on POSIX.
+        for code in [33, 32, 13, 11] {
+            assert!(
+                matches!(
+                    map_lock_error(p, io::Error::from_raw_os_error(code)),
+                    StoreError::Locked(_)
+                ),
+                "os error {code} is a lock conflict"
+            );
+        }
+        // A genuine access problem on the lock file is not a lock conflict.
         assert!(matches!(
-            map_lock_error(p, io::Error::from_raw_os_error(32)),
+            map_lock_error(p, io::Error::from(io::ErrorKind::PermissionDenied)),
+            StoreError::Io { .. }
+        ));
+        // A sharing violation at `open` (Windows) is "another process has the file open".
+        assert!(matches!(
+            map_open_error(p, io::Error::from_raw_os_error(32)),
             StoreError::Locked(_)
         ));
         assert!(matches!(
-            map_lock_error(p, io::Error::from(io::ErrorKind::PermissionDenied)),
+            map_open_error(p, io::Error::from(io::ErrorKind::PermissionDenied)),
             StoreError::Io { .. }
         ));
     }

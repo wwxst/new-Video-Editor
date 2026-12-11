@@ -20,14 +20,15 @@ use std::sync::mpsc::{self, TryRecvError};
 pub enum SessionError {
     /// Engine rejected the command; the project is unchanged.
     Command(String),
-    /// Engine accepted the command, but the container write failed; dirty remains set.
-    Save(String),
+    /// The journal write failed. The batch was rolled back and the session is read-only until a
+    /// copy is saved (docs/08 §4.3).
+    Journal(String),
 }
 
 impl std::fmt::Display for SessionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            SessionError::Command(message) | SessionError::Save(message) => f.write_str(message),
+            SessionError::Command(message) | SessionError::Journal(message) => f.write_str(message),
         }
     }
 }
@@ -43,6 +44,12 @@ pub struct ProjectSession {
     /// What recovery did on open (empty for a new in-memory session or a clean open).
     recovery: RecoveryReport,
     dirty: bool,
+    /// Set when the journal is unusable: edits are refused until the project is copied elsewhere
+    /// (docs/08 §4.3 read-only degraded mode). Holds the user-facing reason.
+    sealed: Option<String>,
+    /// The last container checkpoint failure. The edit itself is journaled, so this is only a
+    /// warning the Inspector shows next to the retry button.
+    checkpoint_error: Option<String>,
     /// Results of the demo media probe worker; `None` once it has finished.
     probe_rx: Option<mpsc::Receiver<(AssetId, Probe)>>,
     /// Signals the demo probe worker to stop reading headers when the session is dropped.
@@ -98,6 +105,8 @@ impl ProjectSession {
             store: Some(store),
             recovery,
             dirty: false,
+            sealed: None,
+            checkpoint_error: None,
             probe_rx: None,
             probe_cancel: None,
             #[cfg(test)]
@@ -131,6 +140,8 @@ impl ProjectSession {
                 tail_error: None,
             },
             dirty: false,
+            sealed: None,
+            checkpoint_error: None,
             probe_rx: Some(probe_rx),
             probe_cancel: Some(probe_cancel),
             #[cfg(test)]
@@ -206,6 +217,16 @@ impl ProjectSession {
         self.engine.can_redo()
     }
 
+    /// True when a journal write failed and every edit would be refused (docs/08 §4.3).
+    #[cfg(test)]
+    pub fn is_sealed(&self) -> bool {
+        self.sealed.is_some()
+    }
+
+    fn sealed_error(&self) -> Option<SessionError> {
+        self.sealed.clone().map(SessionError::Journal)
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn audio(&self, clip: &ClipId) -> Option<ClipAudio> {
         let p = self.project();
@@ -227,6 +248,9 @@ impl ProjectSession {
         clip: ClipId,
         transform: arc_core::model::Transform,
     ) -> Result<Committed, SessionError> {
+        if let Some(error) = self.sealed_error() {
+            return Err(error);
+        }
         let committed = self
             .engine
             .apply(ApplyRequest {
@@ -250,6 +274,9 @@ impl ProjectSession {
         &mut self,
         resolution: arc_core::model::Resolution,
     ) -> Result<Committed, SessionError> {
+        if let Some(error) = self.sealed_error() {
+            return Err(error);
+        }
         let committed = self
             .engine
             .apply(ApplyRequest {
@@ -268,6 +295,9 @@ impl ProjectSession {
         clip: ClipId,
         audio: ClipAudio,
     ) -> Result<Committed, SessionError> {
+        if let Some(error) = self.sealed_error() {
+            return Err(error);
+        }
         let commands = vec![
             Command::AudioSetGain {
                 clip: clip.clone(),
@@ -321,6 +351,9 @@ impl ProjectSession {
         &mut self,
         moves: Vec<(ClipId, TrackId, arc_core::Time)>,
     ) -> Result<Committed, SessionError> {
+        if let Some(error) = self.sealed_error() {
+            return Err(error);
+        }
         let commands = moves
             .into_iter()
             .map(|(clip, track, start)| Command::MoveClip {
@@ -415,6 +448,9 @@ impl ProjectSession {
         moves: Vec<(ClipId, arc_core::Time)>,
         forward: bool,
     ) -> Result<Committed, SessionError> {
+        if let Some(error) = self.sealed_error() {
+            return Err(error);
+        }
         let track = TrackId::generate();
         let mut commands = vec![Command::TrackAdd {
             id: Some(track.clone()),
@@ -451,6 +487,9 @@ impl ProjectSession {
         clips: Vec<ClipId>,
         at: arc_core::Time,
     ) -> Result<Committed, SessionError> {
+        if let Some(error) = self.sealed_error() {
+            return Err(error);
+        }
         let commands = clips
             .into_iter()
             .map(|clip| Command::SplitClip {
@@ -465,6 +504,9 @@ impl ProjectSession {
 
     /// One atomic batch delete with `Ripple::None`: later clips keep their positions.
     pub fn remove_clips(&mut self, clips: Vec<ClipId>) -> Result<Committed, SessionError> {
+        if let Some(error) = self.sealed_error() {
+            return Err(error);
+        }
         let commands = clips
             .into_iter()
             .map(|clip| Command::RemoveClip {
@@ -483,6 +525,9 @@ impl ProjectSession {
         commands: Vec<Command>,
         what: &str,
     ) -> Result<Committed, SessionError> {
+        if let Some(error) = self.sealed_error() {
+            return Err(error);
+        }
         let committed = self
             .engine
             .apply(ApplyRequest {
@@ -524,6 +569,9 @@ impl ProjectSession {
         edge: arc_core::Edge,
         to: arc_core::Time,
     ) -> Result<Committed, SessionError> {
+        if let Some(error) = self.sealed_error() {
+            return Err(error);
+        }
         let committed = self
             .engine
             .apply(ApplyRequest {
@@ -541,6 +589,9 @@ impl ProjectSession {
     }
 
     pub fn undo(&mut self) -> Result<Committed, SessionError> {
+        if let Some(error) = self.sealed_error() {
+            return Err(error);
+        }
         let committed = self
             .engine
             .undo(Source::Human)
@@ -549,6 +600,9 @@ impl ProjectSession {
     }
 
     pub fn redo(&mut self) -> Result<Committed, SessionError> {
+        if let Some(error) = self.sealed_error() {
+            return Err(error);
+        }
         let committed = self
             .engine
             .redo(Source::Human)
@@ -566,21 +620,56 @@ impl ProjectSession {
         &self.recovery
     }
 
-    /// Shared tail of every accepted edit: acknowledge the revision, journal it (so a crash loses
-    /// nothing), then save the container. The journal append is the commit point — if it fails the
-    /// edit is not acknowledged and `dirty` stays set; the container save is a checkpoint, and a
-    /// failed save keeps the session dirty so the Inspector can offer a retry.
+    /// Shared tail of every accepted edit: journal it (the commit point), acknowledge the
+    /// revision, then save the container as a checkpoint.
+    ///
+    /// The order matters. `Engine::confirm` releases every pending revision up to and including
+    /// `revision`, so confirming *before* the append acknowledged a revision whose record never
+    /// reached the disk — and a later successful append then confirmed it too. docs/08 §4.3: the
+    /// journal write is the commit point and nothing is acknowledged before it. If the append
+    /// fails the batch is rolled back (not acknowledged) and the session becomes read-only, so the
+    /// next revision cannot silently supersede the missing record.
     fn commit(&mut self, committed: Committed) -> Result<Committed, SessionError> {
         let revision = committed.result.revision;
-        self.engine.confirm(revision);
-        self.dirty = true;
-        if let Some(store) = self.store.as_mut() {
-            store
-                .record(&committed.entry)
-                .map_err(|e| SessionError::Save(format!("journal: {e}")))?;
+        if let Some(store) = self.store.as_mut()
+            && let Err(error) = store.record(&committed.entry)
+        {
+            return Err(self.roll_back(error));
         }
-        self.save().map_err(SessionError::Save)?;
+        self.engine.confirm(revision);
+        self.sealed = None;
+        self.dirty = true;
+        // A checkpoint failure leaves the record journaled: the edit survives a crash and the
+        // Inspector offers a retry. It is reported, never silently dropped.
+        if let Err(error) = self.save() {
+            self.checkpoint_error = Some(error);
+        }
         Ok(committed)
+    }
+
+    /// Journal write failure (docs/08 §4.3): roll back every unacknowledged revision and refuse
+    /// further edits until the project is saved to a new location.
+    fn roll_back(&mut self, cause: arc_core::store::StoreError) -> SessionError {
+        let revisions = self.engine.rollback_unconfirmed();
+        self.dirty = self.dirty || !revisions.is_empty();
+        let message = format!(
+            "the project journal cannot be written ({cause}); the session is read-only — \
+             save a copy with Save As to continue"
+        );
+        self.sealed = Some(message.clone());
+        SessionError::Journal(message)
+    }
+
+    /// Why the session is read-only, if a journal write has failed.
+    pub fn sealed(&self) -> Option<&str> {
+        self.sealed.as_deref()
+    }
+
+    /// The last checkpoint (container) failure, which does not block editing because the edit is
+    /// already in the journal.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn checkpoint_error(&self) -> Option<&str> {
+        self.checkpoint_error.as_deref()
     }
 
     pub fn save(&mut self) -> Result<(), String> {
@@ -599,6 +688,7 @@ impl ProjectSession {
         match result {
             Ok(()) => {
                 self.dirty = false;
+                self.checkpoint_error = None;
                 Ok(())
             }
             Err(e) => {
@@ -1506,6 +1596,115 @@ mod tests {
         assert_eq!(undone, t, "undo restores the previous transform");
         // NOTE: undo history is in-memory; reopening a project keeps the saved state but starts a
         // fresh history. This test no longer asserts undo across a reopen.
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// docs/08 §4.3: a failed journal append must **not** acknowledge the batch. Before the fix
+    /// `commit` confirmed the revision first, so the GUI acknowledged an edit whose record never
+    /// reached the disk and a later successful append silently confirmed it too. The failure now
+    /// rolls back the speculative revision and seals the session read-only.
+    #[test]
+    fn a_failed_journal_append_rolls_back_and_seals_the_session() {
+        let (path, clip_id) = fixture();
+        let journal = arc_core::store::ProjectPaths::new(&path)
+            .sidecar
+            .join("journal-0.bin");
+        // Arm before the open: the injector is bound to the journal file the store opens.
+        arc_core::journal::arm_fault(&journal);
+        let mut s = ProjectSession::open(&path).expect("open");
+        let before = s.engine.revision();
+        let project_before = s.project().canonical_hash();
+
+        let error = s
+            .apply_transform(clip_id.clone(), {
+                let mut t = arc_core::model::Transform::default();
+                t.position.x = 0.3;
+                t
+            })
+            .expect_err("a failing journal must refuse the edit");
+        arc_core::journal::clear_faults();
+
+        assert!(
+            matches!(error, SessionError::Journal(_)),
+            "a journal failure is not a checkpoint failure: {error:?}"
+        );
+        assert_eq!(
+            s.engine.revision(),
+            before,
+            "the unjournaled revision was rolled back, not acknowledged"
+        );
+        assert_eq!(
+            s.project().canonical_hash(),
+            project_before,
+            "the rolled-back edit is not in the live document"
+        );
+        assert_eq!(
+            s.engine.confirmed_revision(),
+            before,
+            "nothing past the last journaled revision is acknowledged"
+        );
+        assert!(s.is_sealed(), "the session became read-only");
+        let again = s
+            .apply_audio(clip_id, ClipAudio::default())
+            .expect_err("a sealed session refuses every further edit");
+        assert!(
+            matches!(again, SessionError::Journal(_)) && again.to_string().contains("read-only"),
+            "{again:?}"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// A checkpoint (container) failure must not look like a failed edit: the record is already in
+    /// the journal, so the edit survives a crash and the failure is reported as a warning with a
+    /// retry. Before the fix a failed save returned `Err`, which the callers treated as "the edit
+    /// was refused" even though it had been applied and journaled.
+    #[test]
+    fn a_failed_checkpoint_keeps_the_journaled_edit_and_reports_it() {
+        let (path, clip_id) = fixture();
+        let mut s = ProjectSession::open(&path).expect("open");
+        let revision = s.engine.revision();
+        let moved = path.with_extension("held");
+        std::fs::rename(&path, &moved).expect("move container aside");
+        std::fs::create_dir(&path).expect("block the container path with a directory");
+
+        let mut t = arc_core::model::Transform::default();
+        t.position.x = 0.31;
+        s.apply_transform(clip_id.clone(), t)
+            .expect("the edit is accepted: it is journaled");
+        assert_eq!(s.engine.revision(), revision + 1);
+        assert!(s.dirty(), "a failed checkpoint keeps the session dirty");
+        assert!(
+            s.checkpoint_error().is_some_and(|e| e.contains("save")),
+            "{:?}",
+            s.checkpoint_error()
+        );
+        assert!(
+            !s.is_sealed(),
+            "a checkpoint failure does not seal the session"
+        );
+
+        // The record is in the journal: a crash before the retry still recovers the edit.
+        let sidecar = arc_core::store::ProjectPaths::new(&path).sidecar;
+        let journal =
+            std::fs::read(sidecar.join(format!("journal-{revision}.bin"))).expect("journal bytes");
+        assert!(!journal.is_empty(), "the acknowledged edit is on disk");
+        drop(s);
+
+        std::fs::remove_dir(&path).expect("unblock the container path");
+        std::fs::rename(&moved, &path).expect("restore the container");
+        let recovered = ProjectSession::open(&path).expect("reopen");
+        let stored = recovered
+            .project()
+            .sequence()
+            .and_then(|seq| {
+                seq.tracks
+                    .iter()
+                    .flat_map(|tr| tr.clips.iter())
+                    .find(|c| c.id == clip_id)
+            })
+            .map(|c| c.transform)
+            .expect("clip");
+        assert_eq!(stored.position.x, 0.31, "the journaled edit survived");
         let _ = std::fs::remove_file(path);
     }
 

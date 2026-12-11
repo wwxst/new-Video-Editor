@@ -164,6 +164,69 @@ pub fn decode(bytes: &[u8]) -> Decoded {
     }
 }
 
+/// Test seam (`fault-injection` feature): make the *next* journal file opened for this path fail
+/// its first write, as a full disk or a removed device would. Used by the session/runtime tests to
+/// exercise the read-only degraded path deterministically; never installed by product code.
+#[cfg(feature = "fault-injection")]
+pub(crate) mod inject {
+    use std::collections::HashSet;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
+
+    fn set() -> &'static Mutex<HashSet<PathBuf>> {
+        static SET: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+        SET.get_or_init(Default::default)
+    }
+
+    /// Arm the injector for `path`.
+    pub fn arm(path: &Path) {
+        if let Ok(mut s) = set().lock() {
+            s.insert(path.to_path_buf());
+        }
+    }
+
+    /// Disarm every injector (tests must not leak one into the next test in the same binary).
+    pub fn clear() {
+        if let Ok(mut s) = set().lock() {
+            s.clear();
+        }
+    }
+
+    pub(crate) fn armed(path: &Path) -> bool {
+        set().lock().is_ok_and(|s| s.contains(path))
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct FailingFile {
+        pub(crate) inner: std::fs::File,
+        pub(crate) fail_next_write: bool,
+    }
+
+    impl super::JournalFile for FailingFile {
+        fn write_some(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if std::mem::take(&mut self.fail_next_write) {
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "injected: disk full",
+                ));
+            }
+            std::io::Write::write(&mut self.inner, buf)
+        }
+        fn sync(&mut self) -> io::Result<()> {
+            self.inner.sync_data()
+        }
+        fn truncate_to(&mut self, len: u64) -> io::Result<()> {
+            self.inner.set_len(len)?;
+            std::io::Seek::seek(&mut self.inner, io::SeekFrom::Start(len))?;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(feature = "fault-injection")]
+pub use inject::{arm as arm_fault, clear as clear_faults};
+
 /// The file operations the writer needs; implemented for `std::fs::File` and fault injectors.
 pub trait JournalFile: Send {
     /// May write fewer bytes than given (a partial write).

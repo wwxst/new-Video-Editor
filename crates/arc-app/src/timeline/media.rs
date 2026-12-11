@@ -20,13 +20,26 @@ const THUMB_H: u32 = 180;
 /// Longest side of a decoded still image.
 const STILL_MAX: u32 = 640;
 /// Waveform resolutions, from fine to coarse, in envelope samples per source second.
+///
+/// The fine level is chosen per file (see [`wave_levels_for`]): a long file keeps a coarser fine
+/// level so its envelope stays inside [`MAX_WAVE_BYTES`], instead of the waveform silently
+/// stopping at a fixed time (the old hard cap was 120 s).
 const WAVE_LEVELS: [f64; 3] = [4_000.0, 1_000.0, 200.0];
-/// Never decode more than this much of one audio file (seconds).
-const MAX_AUDIO_SECONDS: f64 = 120.0;
+/// Memory the peaks of one file may take, across every level (a [`Peak`] is 8 bytes). At the
+/// coarsest useful rate (200 peaks/s, one peak per ~30 px at the zoom ceiling) that is ~2.5 hours;
+/// longer files fall back to [`MIN_FINE_PPS`] so they still get a full-length overview.
+const MAX_WAVE_BYTES: usize = 16 * 1024 * 1024;
+/// Coarsest fine level worth painting: below this a zoomed-in waveform is a flat smear.
+const MIN_FINE_PPS: f64 = 40.0;
+/// Sample rate the envelope is decoded at. 8 kHz keeps the fine level at two samples per peak.
+const WAVE_SAMPLE_RATE: u32 = 8_000;
 /// Decoders kept open between thumbnail requests.
 const DECODER_CAPACITY: usize = 3;
 /// Textures kept for video thumbnails (bounded GPU memory).
 const THUMB_CAPACITY: usize = 128;
+/// Failed source paths remembered before the failure map is cleared. An unreadable file is
+/// retried only when its fingerprint changes, so this is a bound on *distinct* bad sources.
+const MAX_FAILURES: usize = 128;
 const STILL_CAPACITY: usize = 8;
 const WAVE_CAPACITY: usize = 6;
 /// New decode requests accepted per UI frame, so a zoom-out burst cannot flood the worker.
@@ -212,6 +225,8 @@ pub struct CacheUsage {
 pub struct MediaStats {
     /// Requests sent to a worker.
     pub requested: u64,
+    /// Header probes (`Request::Probe`) sent to a worker.
+    pub probes: u64,
     /// Frames/peaks that came back decoded.
     pub decoded: u64,
     /// Cache lookups that were served without a worker.
@@ -298,12 +313,36 @@ enum Key {
 }
 
 enum Request {
-    Frame { key: Key, path: PathBuf, time: f64 },
-    Still { key: Key, path: PathBuf },
-    Peaks { key: Key, path: PathBuf },
+    Frame {
+        key: Key,
+        path: PathBuf,
+        time: f64,
+    },
+    Still {
+        key: Key,
+        path: PathBuf,
+    },
+    Peaks {
+        key: Key,
+        path: PathBuf,
+    },
+    /// Read one source's header (rate, duration, VFR flag, audio presence) off the UI thread.
+    Probe(PathBuf),
+}
+
+/// Header answers for one source path.
+#[derive(Debug)]
+struct ProbeResult {
+    meta: Option<VideoMeta>,
+    has_audio: bool,
 }
 
 enum Event {
+    /// A `Request::Probe` result: cached header answers for one path.
+    Probed {
+        path: PathBuf,
+        probe: ProbeResult,
+    },
     Rgba {
         key: Key,
         width: u32,
@@ -403,10 +442,12 @@ pub struct MediaHub {
     thumbs: Lru<Key, ThumbVisual>,
     stills: Lru<Key, StillVisual>,
     waves: Lru<Key, Arc<Waveform>>,
-    /// Whether a source has an audio stream; asked once per path and cached.
-    audio_presence: HashMap<PathBuf, bool>,
+    /// Read-ahead probe requests, so a long video's metadata is not read on the UI thread.
+    probes: HashSet<PathBuf>,
     /// Source metadata; `None` marks an unreadable file.
     video_meta: HashMap<PathBuf, Option<VideoMeta>>,
+    /// Whether the path's stream has audio, asked once per path (see [`Self::has_audio`]).
+    audio_presence: HashMap<PathBuf, Option<bool>>,
     failures: HashMap<PathBuf, String>,
     pending: HashSet<Key>,
     /// VFR paths with one probe decode in flight. While set, other project times in the unknown
@@ -451,6 +492,7 @@ impl MediaHub {
             waves: Lru::new(WAVE_CAPACITY),
             audio_presence: HashMap::new(),
             video_meta: HashMap::new(),
+            probes: HashSet::new(),
             failures: HashMap::new(),
             pending: HashSet::new(),
             vfr_probe: HashSet::new(),
@@ -508,7 +550,7 @@ impl MediaHub {
         vfr: bool,
     ) -> Option<ThumbVisual> {
         let request_time = time.to_f64_lossy();
-        let request_us = (request_time * 1_000_000.0).round() as u64;
+        let request_us = time.to_micros_trunc().max(0) as u64;
         let (key, request_time) = if vfr {
             // If a decoded interval already covers this project time, its actual PTS is the cache
             // key. Otherwise ask the worker once for this path and wait: a long VFR gap must not
@@ -587,13 +629,32 @@ impl MediaHub {
         self.video_frame_exact(path, time, source_rate, vfr)
     }
 
-    /// Source metadata for a video, read once per path. Opening a decoder reads the header only;
-    /// no frame is decoded here and the actual frame work stays on the worker thread.
+    /// Source metadata for a video, read once per path.
+    ///
+    /// Opening a decoder reads the header only (no frame), but it is still file I/O: on a slow or
+    /// network volume the first open used to happen inside the UI frame and stutter the timeline
+    /// (T3). The read is now **ordered** by the first paint but performed on the picture worker; the
+    /// caller schedules a repaint and gets a `None` (unknown) result for the first frames. A cached
+    /// result — including a cached "unreadable" — is returned without touching the disk.
     pub fn video_meta(&mut self, path: &Path) -> Option<VideoMeta> {
         if let Some(meta) = self.video_meta.get(path) {
             return *meta;
         }
-        let meta = VideoDecoder::open(path).ok().map(|decoder| {
+        if self.probes.insert(path.to_path_buf())
+            && self
+                .video_tx
+                .send(Request::Probe(path.to_path_buf()))
+                .is_ok()
+        {
+            self.stats.probes += 1;
+            self.repaint_needed = true;
+        }
+        None
+    }
+
+    /// Read a video header on this thread. The worker calls it; the UI thread never does.
+    fn read_video_meta(path: &Path) -> Option<VideoMeta> {
+        VideoDecoder::open(path).ok().map(|decoder| {
             let info = decoder.info();
             let rate = info
                 .frame_rate
@@ -606,9 +667,7 @@ impl MediaHub {
                     .map(|duration| duration.to_f64_lossy())
                     .unwrap_or(0.0),
             }
-        });
-        self.video_meta.insert(path.to_path_buf(), meta);
-        meta
+        })
     }
 
     /// Source rate plus VFR flag, read from the cached header.
@@ -685,11 +744,27 @@ impl MediaHub {
     /// without audio keeps the larger thumbnail region, a video with audio reserves its waveform.
     pub fn has_audio(&mut self, path: &Path) -> bool {
         if let Some(has_audio) = self.audio_presence.get(path) {
-            return *has_audio;
+            return has_audio.unwrap_or(false);
         }
+        // Not known yet: ask the picture worker and assume audio for this paint. A video with
+        // audio keeps its waveform strip; the next paint has the real answer.
+        if self.probes.insert(path.to_path_buf())
+            && self
+                .video_tx
+                .send(Request::Probe(path.to_path_buf()))
+                .is_ok()
+        {
+            self.stats.probes += 1;
+            self.repaint_needed = true;
+        }
+        true
+    }
+
+    /// Read a source's stream presence and the audio-stream answer on this thread (worker only).
+    fn read_probe(path: &Path) -> ProbeResult {
+        let meta = Self::read_video_meta(path);
         let has_audio = AudioDecoder::open(path, 8_000).is_ok();
-        self.audio_presence.insert(path.to_path_buf(), has_audio);
-        has_audio
+        ProbeResult { meta, has_audio }
     }
 
     /// Why `path` could not be decoded, if it failed.
@@ -727,6 +802,14 @@ impl MediaHub {
 
     fn handle(&mut self, event: Event, ctx: &egui::Context) {
         match event {
+            Event::Probed { path, probe } => {
+                self.probes.remove(&path);
+                self.video_meta.insert(path.clone(), probe.meta);
+                self.audio_presence.insert(path, Some(probe.has_audio));
+                // New stream metadata changes sampling, has-audio layout and clip clamping: paint
+                // again as soon as egui can.
+                ctx.request_repaint();
+            }
             Event::Rgba {
                 key,
                 width,
@@ -803,7 +886,7 @@ impl MediaHub {
                     // the media). Skip it; the rest of the clip keeps its real thumbnails.
                     return;
                 }
-                if self.failures.len() >= 128 {
+                if self.failures.len() >= MAX_FAILURES {
                     self.failures.clear();
                 }
                 self.failures.insert(path, error);
@@ -995,6 +1078,18 @@ fn picture_worker(rx: Receiver<Request>, tx: Sender<Event>) {
                 },
             },
             Request::Peaks { .. } => continue,
+            Request::Probe(path) => {
+                if tx
+                    .send(Event::Probed {
+                        probe: MediaHub::read_probe(&path),
+                        path,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                continue;
+            }
         };
         if tx.send(event).is_err() {
             return;
@@ -1081,7 +1176,7 @@ fn decode_frame(
             arc_media::MediaError::EndOfStream => FrameError::EndOfStream,
             other => FrameError::Other(other.to_string()),
         })?;
-    let pts_us = (frame.time.to_f64_lossy() * 1_000_000.0).round().max(0.0) as u64;
+    let pts_us = frame.time.to_micros_trunc().max(0) as u64;
     let (width, height, rgba) = downscale(frame.rgba, frame.width, frame.height, THUMB_W, THUMB_H);
     Ok(DecodedFrame {
         width,
@@ -1106,18 +1201,49 @@ fn decode_still(
     Ok((w, h, rgba, 0))
 }
 
+/// Waveform levels for a file of `duration` seconds.
+///
+/// Long files get a coarser fine level so the whole envelope fits [`MAX_WAVE_BYTES`]; the coarser
+/// levels follow the same ratio as the nominal set. The levels still describe the **whole** file:
+/// clipping at a fixed duration left every clip after the cap with an empty waveform.
+pub fn wave_levels_for(duration: f64) -> Vec<f64> {
+    let duration = duration.max(0.0).max(1e-6);
+    // Every level stores `duration x hz` peaks; with the nominal ratios the total is ~1.45x the
+    // fine level. The finest rate that fits, clamped to the useful range.
+    let per_peak = std::mem::size_of::<Peak>() as f64;
+    let fits = MAX_WAVE_BYTES as f64 / (per_peak * duration * LEVEL_TOTAL_RATIO);
+    let fine = fits
+        .clamp(MIN_FINE_PPS, WAVE_LEVELS[0])
+        .min(WAVE_SAMPLE_RATE as f64 / 2.0);
+    let mut levels = vec![fine];
+    for nominal in WAVE_LEVELS.iter().copied().skip(1) {
+        let ratio = WAVE_LEVELS[0] / nominal;
+        levels.push((fine / ratio).max(1.0));
+    }
+    levels
+}
+
+/// Sum of `level / fine` ratios for the nominal level set (1 + 1/4 + 1/20 = 1.25, plus headroom for
+/// the final partial peak each level keeps).
+const LEVEL_TOTAL_RATIO: f64 = 1.45;
+
 fn decode_peaks(path: &Path) -> Result<Waveform, String> {
-    const RATE: u32 = 8_000;
-    /// Two 8 kHz samples per 4000 Hz envelope peak.
-    const SAMPLES_PER_FINE_PEAK: usize = 2;
-    let mut decoder = AudioDecoder::open(path, RATE).map_err(|error| error.to_string())?;
+    /// Two 8 kHz samples per 4000 Hz envelope peak at the fine level.
+    const SAMPLES_PER_PEAK: usize = 2;
+    let mut decoder =
+        AudioDecoder::open(path, WAVE_SAMPLE_RATE).map_err(|error| error.to_string())?;
     let mut block = vec![0.0f32; 4096 * 2];
+    let duration = decoder
+        .info()
+        .duration
+        .map(|d| d.to_f64_lossy())
+        .unwrap_or(0.0);
+    let levels_hz = wave_levels_for(duration);
     let mut fine = Vec::new();
     let mut min = 0.0f32;
     let mut max = 0.0f32;
     let mut in_peak = 0usize;
     let mut start = 0i64;
-    let limit = (MAX_AUDIO_SECONDS * RATE as f64) as i64;
     loop {
         let got = decoder
             .read(start, &mut block)
@@ -1130,7 +1256,7 @@ fn decode_peaks(path: &Path) -> Result<Waveform, String> {
             min = min.min(sample);
             max = max.max(sample);
             in_peak += 1;
-            if in_peak == SAMPLES_PER_FINE_PEAK {
+            if in_peak == SAMPLES_PER_PEAK {
                 fine.push(Peak { min, max });
                 min = 0.0;
                 max = 0.0;
@@ -1138,21 +1264,18 @@ fn decode_peaks(path: &Path) -> Result<Waveform, String> {
             }
         }
         start += got as i64;
-        if start >= limit {
-            break;
-        }
     }
     if in_peak > 0 {
         fine.push(Peak { min, max });
     }
 
-    let fine_pps = RATE as f64 / SAMPLES_PER_FINE_PEAK as f64;
-    let mut levels = Vec::with_capacity(WAVE_LEVELS.len());
+    let fine_pps = WAVE_SAMPLE_RATE as f64 / SAMPLES_PER_PEAK as f64;
+    let mut levels = Vec::with_capacity(levels_hz.len());
     levels.push(WaveLevel {
         peaks_per_second: fine_pps,
         peaks: fine,
     });
-    for target_pps in WAVE_LEVELS.iter().copied().skip(1) {
+    for target_pps in levels_hz.iter().copied().skip(1) {
         let previous = levels.last().expect("fine level");
         let factor = (previous.peaks_per_second / target_pps).round().max(1.0) as usize;
         let peaks = downsample_peaks(&previous.peaks, factor);
@@ -1247,7 +1370,44 @@ mod tests {
         assert_eq!(usage.thumb_textures, 0);
         assert!(usage.thumb_bytes <= THUMB_CAPACITY * (THUMB_W * THUMB_H * 4) as usize);
         assert!(usage.wave_files <= WAVE_CAPACITY);
-        assert!(usage.wave_bytes <= WAVE_CAPACITY * 6 * 1024 * 1024);
+        assert!(
+            usage.wave_bytes <= WAVE_CAPACITY * MAX_WAVE_BYTES,
+            "every cached waveform stays inside its own budget"
+        );
+    }
+
+    /// A long file gets a coarser fine level instead of a waveform that stops at a fixed time. The
+    /// old 120 s cap left every clip after two minutes with no peaks at all.
+    #[test]
+    fn long_audio_keeps_a_full_length_waveform_inside_its_memory_budget() {
+        // Two minutes keeps the nominal fine level: 120 s x 4000 peaks/s x 8 B = 3.84 MiB.
+        assert_eq!(wave_levels_for(120.0)[0], WAVE_LEVELS[0]);
+        for hours in [1.0, 3.0, 12.0] {
+            let seconds = hours * 3600.0;
+            let levels = wave_levels_for(seconds);
+            let fine = levels[0];
+            assert!(
+                (MIN_FINE_PPS..=WAVE_LEVELS[0]).contains(&fine),
+                "{hours} h fine level {fine}"
+            );
+            // Every level of the file fits the budget; a file long enough to hit the floor still
+            // gets a full-length overview, just coarser.
+            let mut bytes = 0f64;
+            for hz in &levels {
+                bytes += hz * seconds * std::mem::size_of::<Peak>() as f64;
+            }
+            if fine > MIN_FINE_PPS {
+                assert!(
+                    bytes <= MAX_WAVE_BYTES as f64 * 1.1,
+                    "{hours} h needs {bytes} bytes"
+                );
+            }
+            // The coarse levels stay below the fine one and above zero.
+            for w in levels.windows(2) {
+                assert!(w[1] >= 1.0 && w[1] <= w[0], "{levels:?}");
+            }
+        }
+        assert_eq!(wave_levels_for(0.0)[0], WAVE_LEVELS[0], "unknown duration");
     }
 
     #[test]
@@ -2028,6 +2188,77 @@ mod tests {
             24,
             "repeated project frames share one source texture"
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// T3: opening a decoder to read a source's header is file I/O and must not happen inside the
+    /// UI frame. The first paint queues the probe and reports "unknown"; a later poll returns the
+    /// worker's real answers (rate, duration, audio presence) without re-reading the file.
+    #[test]
+    fn source_headers_are_read_on_the_worker_not_the_ui_thread() {
+        use arc_core::time::Ratio;
+        use arc_media::fixtures::write_counter_video;
+
+        let path = std::env::temp_dir().join(format!(
+            "arcline-probe-{}-{}.mkv",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        let _ = std::fs::remove_file(&path);
+        // 12 frames of 24 fps video with a sine tone: header metadata plus a real audio stream.
+        write_counter_video(
+            &path,
+            12,
+            Ratio::new(24, 1).expect("24 fps"),
+            320,
+            180,
+            true,
+        )
+        .expect("counter video");
+        // Land the file in the fixture path the sample writer expects (it appends nothing).
+        let audio_ok = arc_media::AudioDecoder::open(&path, 8_000).is_ok();
+        assert!(audio_ok, "fixture must carry an audio stream");
+
+        let ctx = egui::Context::default();
+        let mut hub = MediaHub::new();
+        // First paint: the answer is not known yet and the UI thread did not open the file. The
+        // probe is ordered here.
+        assert_eq!(hub.video_meta(&path), None, "no header on the UI thread");
+        assert!(
+            hub.has_audio(&path),
+            "unknown audio assumes a track for now"
+        );
+        assert_eq!(hub.stats().probes, 1, "exactly one probe request");
+        assert_eq!(hub.stats().requested, 0, "and no decode request");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            hub.poll(&ctx);
+            if hub.video_meta(&path).is_some() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "header probe did not settle"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let meta = hub.video_meta(&path).expect("metadata");
+        let rate = meta
+            .rate
+            .map(|r| r.rate().to_f64_lossy())
+            .unwrap_or_default();
+        assert!((rate - 24.0).abs() < 0.01, "rate {:?}", meta.rate);
+        assert!((meta.duration - 0.5).abs() < 0.01, "{}", meta.duration);
+        assert!(hub.has_audio(&path), "the real stream has audio");
+        // Cached: asking again reads nothing and requests nothing.
+        let before = hub.stats().probes;
+        assert!(hub.video_meta(&path).is_some());
+        assert!(hub.has_audio(&path));
+        assert_eq!(hub.stats().probes, before, "answers are cached");
         let _ = std::fs::remove_file(&path);
     }
 

@@ -21,6 +21,8 @@ pub enum RenderError {
     Readback(String),
     #[error("source image has {got} bytes, expected {expected}")]
     BadImage { got: usize, expected: usize },
+    #[error("frame {w}x{h} exceeds the device limit ({limit})")]
+    FrameTooLarge { w: u32, h: u32, limit: u32 },
 }
 
 /// A decoded source image (RGBA8, sRGB, straight alpha).
@@ -115,6 +117,9 @@ pub struct Renderer {
     /// True when the adapter is a software rasteriser (the CI fallback adapter, WARP, lavapipe).
     /// Throughput measured on it says more about the host CPU than about the renderer.
     software_adapter: bool,
+    /// Largest square texture this device accepts. A decoded source or a rasterised title beyond it
+    /// cannot be uploaded; it is downscaled to fit instead of failing the whole frame (audit F-18).
+    max_source_dim: u32,
     pool: Vec<(u32, u32, wgpu::TextureFormat, wgpu::Texture)>,
 }
 
@@ -222,8 +227,13 @@ impl Renderer {
         }))
         .map_err(|e| RenderError::NoAdapter(e.to_string()))?;
         let info = adapter.get_info();
+        // Ask for what the adapter actually supports. `DeviceDescriptor::default()` caps
+        // `max_texture_dimension_2d` at 8192, which silently made larger stills and 8K sources
+        // unrenderable on GPUs that can hold them (audit F-18). A source beyond even the adapter's
+        // limit is downscaled in `fit_source` below.
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("arc-render"),
+            required_limits: adapter.limits(),
             ..Default::default()
         }))
         .map_err(|e| RenderError::Device(e.to_string()))?;
@@ -353,6 +363,7 @@ impl Renderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let max_source_dim = device.limits().max_texture_dimension_2d;
         Renderer {
             device,
             queue,
@@ -361,6 +372,7 @@ impl Renderer {
             pipes,
             adapter_info,
             software_adapter: false,
+            max_source_dim: max_source_dim.max(1),
             pool: Vec::new(),
         }
     }
@@ -374,6 +386,11 @@ impl Renderer {
     /// treat it as a correctness run rather than a performance gate.
     pub fn is_software_adapter(&self) -> bool {
         self.software_adapter
+    }
+
+    /// Largest source texture the device can hold (`max_texture_dimension_2d`).
+    pub fn max_source_dim(&self) -> u32 {
+        self.max_source_dim
     }
 
     pub fn device(&self) -> &wgpu::Device {
@@ -618,14 +635,18 @@ impl Renderer {
             let layer_view = layer_tex.create_view(&Default::default());
             Self::clear(&mut enc, &layer_view, wgpu::Color::TRANSPARENT);
             for item in &layer.items {
-                let (sw, sh) = (item.image.width, item.image.height);
-                let expected = sw as usize * sh as usize * 4;
-                if item.image.rgba.len() != expected || sw == 0 || sh == 0 {
+                let (iw, ih) = (item.image.width, item.image.height);
+                let expected = iw as usize * ih as usize * 4;
+                if item.image.rgba.len() != expected || iw == 0 || ih == 0 {
                     return Err(RenderError::BadImage {
                         got: item.image.rgba.len(),
                         expected,
                     });
                 }
+                // A source larger than the device's texture limit (a 100 MP still, a 8K+ clip) is
+                // scaled down for upload; the quad keeps the *source* dimensions below, so its
+                // placement in the frame is unchanged (audit F-18).
+                let (sw, sh, pixels) = fit_source(item.image.rgba, iw, ih, self.max_source_dim);
                 let src = self.texture(sw, sh, wgpu::TextureFormat::Rgba8UnormSrgb);
                 self.queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
@@ -634,7 +655,7 @@ impl Renderer {
                         origin: wgpu::Origin3d::ZERO,
                         aspect: wgpu::TextureAspect::All,
                     },
-                    item.image.rgba,
+                    pixels.as_ref(),
                     wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(sw * 4),
@@ -680,7 +701,8 @@ impl Renderer {
                         retired.push(std::mem::replace(&mut cur, next));
                     }
                 }
-                let mut qp = Self::quad_params(&item.transform, sw, sh, w, h, item.opacity);
+                // Placement uses the original source size: the upload may be a downscale of it.
+                let mut qp = Self::quad_params(&item.transform, iw, ih, w, h, item.opacity);
                 let (pipe, vertices) = match item.kind {
                     ItemKind::Media => (
                         if item.additive {
@@ -814,4 +836,79 @@ pub fn color_correct_reference(rgb: [u8; 3], params: &BTreeMap<String, f64>) -> 
     let l = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
     let s = g("saturation", 1.0);
     c.map(|x| enc((l + (x - l) * s).max(0.0)))
+}
+/// Fit a source image into the device's texture limit, box-filtering when it does not already fit.
+///
+/// A source at or below `limit` on both axes is returned untouched (borrowed, no copy). The returned
+/// size keeps the source aspect ratio; the drawing quad still uses the original source dimensions,
+/// so the picture lands where it would have without the limit. This is an upload-only reduction at
+/// output scale (a source larger than the canvas is being scaled down for the frame anyway).
+fn fit_source<'a>(
+    rgba: &'a [u8],
+    w: u32,
+    h: u32,
+    limit: u32,
+) -> (u32, u32, std::borrow::Cow<'a, [u8]>) {
+    use std::borrow::Cow;
+    if w <= limit && h <= limit {
+        return (w, h, Cow::Borrowed(rgba));
+    }
+    let scale = (limit as f64 / w as f64).min(limit as f64 / h as f64);
+    let dw = ((w as f64 * scale).floor() as u32).clamp(1, limit);
+    let dh = ((h as f64 * scale).floor() as u32).clamp(1, limit);
+    let mut out = vec![0u8; dw as usize * dh as usize * 4];
+    for dy in 0..dh {
+        let y0 = dy as u64 * h as u64 / dh as u64;
+        let y1 = (((dy as u64 + 1) * h as u64).div_ceil(dh as u64)).max(y0 + 1);
+        for dx in 0..dw {
+            let x0 = dx as u64 * w as u64 / dw as u64;
+            let x1 = (((dx as u64 + 1) * w as u64).div_ceil(dw as u64)).max(x0 + 1);
+            let mut acc = [0u32; 4];
+            let mut n = 0u32;
+            for y in (y0 as u32)..(y1 as u32).min(h) {
+                for x in (x0 as u32)..(x1 as u32).min(w) {
+                    let i = ((y * w + x) * 4) as usize;
+                    acc[0] += u32::from(rgba[i]);
+                    acc[1] += u32::from(rgba[i + 1]);
+                    acc[2] += u32::from(rgba[i + 2]);
+                    acc[3] += u32::from(rgba[i + 3]);
+                    n += 1;
+                }
+            }
+            let n = n.max(1);
+            let o = ((dy * dw + dx) * 4) as usize;
+            out[o] = (acc[0] / n) as u8;
+            out[o + 1] = (acc[1] / n) as u8;
+            out[o + 2] = (acc[2] / n) as u8;
+            out[o + 3] = (acc[3] / n) as u8;
+        }
+    }
+    (dw, dh, Cow::Owned(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A source beyond the device texture limit is downscaled for upload, not rejected: a large
+    /// still used to abort the whole frame with `BadImage`-style failures (audit F-18).
+    #[test]
+    fn oversized_sources_are_fitted_to_the_texture_limit() {
+        let w = 12_u32;
+        let h = 4_u32;
+        let rgba = vec![200u8; (w * h * 4) as usize];
+        // Within the limit: untouched, no copy.
+        let (fw, fh, px) = fit_source(&rgba, w, h, 16);
+        assert_eq!((fw, fh), (w, h));
+        assert!(matches!(px, std::borrow::Cow::Borrowed(_)));
+        // Beyond it: fitted, aspect preserved, small enough for the device.
+        let (fw, fh, px) = fit_source(&rgba, w, h, 6);
+        assert!(fw <= 6 && fh <= 6, "{fw}x{fh}");
+        assert_eq!((fw, fh), (6, 2), "12x4 fitted into 6 keeps 3:1");
+        assert_eq!(px.len(), (fw * fh * 4) as usize);
+        assert!(px.iter().all(|&b| b == 200), "grey source stays grey");
+        // A tall source is limited by its height, and wide stays wide.
+        let (fw, fh, _) = fit_source(&vec![0u8; 4 * 400 * 4 * 400], 4, 400, 10);
+        assert!(fh <= 10 && fw >= 1, "{fw}x{fh}");
+    }
 }

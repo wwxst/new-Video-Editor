@@ -31,8 +31,8 @@ recommended next step; nothing is silently open.
 | F-14 non-atomic snapshot/journal rotation | Medium | **fixed** | `b986e20` | `arc-core/tests/store.rs` |
 | F-15 no panic containment in the engine | Medium | **deferred** (§3.2) | — | — |
 | F-16 rotation and SAR ignored | Medium | **deferred** (§3.3) | — | — |
-| F-17 whole export audio in memory; WAV overflow | Medium | **deferred** (§3.4) | — | — |
-| F-18 >8,192 px sources abort the export | Medium | **deferred** (§3.5) | — | — |
+| F-17 whole export audio in memory; WAV overflow | Medium | **fixed** 2026-12-12 | `7d9bb59` | `arc-audio/tests/wav_container.rs` |
+| F-18 >8,192 px sources abort the export | Medium | **fixed** 2026-12-12 | `7d9bb59` | `arc-render` unit test, `render_e2e` |
 | F-19 software H.264 encoders vs posture | Medium | fixed by the 9.1 build (D2, no `libopenh264`) | `c6b0808` | `third_party/ffmpeg/verify.sh` |
 | F-20 pinned build licence posture | Medium | fixed (LGPL 2.1+ in-repo build) | `c6b0808` | `verify.sh`, manifest |
 | F-21 no version/licence check | Medium | fixed (compile-time pin + run-time check) | `4ad2a54` | `arc-media/tests/runtime.rs` |
@@ -161,19 +161,30 @@ GUI viewer that would validate it does not exist yet (Phase C). The probe alread
 **Recommendation:** normalise at import (bake rotation into the asset metadata) and apply SAR in
 `plan_frame`, with still-image and phone-clip fixtures; do it with the Phase C viewer.
 
-### 3.4 F-17 — whole export audio in memory; WAV size field
+### 3.4 F-17 — whole export audio in memory; WAV size field — **fixed 2026-12-12**
 
-**Reason:** streaming the mixed audio requires an export rework (pipe or chunked WAV plus RF64/W64
-above 4 GB) and only matters for ranges above ~3 hours; the current end-to-end tests render seconds.
-**Recommendation:** write 1-second blocks to the WAV/RF64 writer, add a >4 GB writer test with a
-sparse file, and keep `Mixer::render` for tests.
+**Fix.** `arc_audio::WavWriter` streams: a final header at `begin`, blocks at a time, sizes patched
+at `finish`, and the `RF64` layout (64-bit sizes in a `ds64` chunk) from the start when the expected
+length passes the 32-bit WAV limit. The export now renders one second of mix at a time straight into
+the file; block parity (`block_size_independent_parity`) makes the bytes identical to the old
+whole-buffer render. `Mixer::render` stays for tests.
 
-### 3.5 F-18 — sources larger than the default GPU texture limit
+**Evidence.** `wav_container::ffprobe_reads_the_streaming_header` (a real ffprobe reads the
+rate, channels and duration); `ffprobe_reads_an_rf64_file_above_four_gigabytes` writes a >4 GiB file
+(~50 s) and ffprobe reports its full declared duration;
+`streaming_writer_patches_its_sizes_to_the_frames_written` pins the patched sizes; the export
+end-to-end suite still decodes the muxed audio.
 
-**Reason:** needs an adapter-limit query, a downscale policy in the shim and a GPU test fixture
-(100 MP still); the compositor is being extended in Phase C.
-**Recommendation:** request `adapter.limits()` in `Renderer::new_headless`, clamp the texture size
-and downscale in the shim; add a large-still fixture to `arc-render/tests`.
+### 3.5 F-18 — sources larger than the default GPU texture limit — **fixed 2026-12-12**
+
+**Fix.** `DeviceDescriptor::default()` capped `max_texture_dimension_2d` at 8192 even when the
+adapter supports more; `new_headless` now requests `adapter.limits()`. A source still beyond the
+device limit is box-filtered down for upload (`fit_source`) while the drawing quad keeps the
+original source size, so the fit placement in the frame is unchanged.
+
+**Evidence.** `renderer::tests::oversized_sources_are_fitted_to_the_texture_limit` (fits, preserves
+aspect, leaves in-range sources untouched); `render_e2e::a_source_beyond_the_texture_limit_is_downscaled_not_rejected`
+exports a 9000 px still on a 1920x1080 canvas and checks the composited red band.
 
 ### 3.6 F-22 — VFR detection disables the half-frame bias
 

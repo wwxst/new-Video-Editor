@@ -1,0 +1,1276 @@
+warning: this `if` statement can be collapsed
+    --> crates\arc-core\src\command.rs:1424:13
+     |
+1424 | /             if let Some((end, other)) = prev_end {
+1425 | |                 if c.start < end {
+1426 | |                     return Err(err(
+1427 | |                         ErrorKind::Overlap,
+...    |
+1432 | |             }
+     | |_____________^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#collapsible_if
+     = note: `#[warn(clippy::collapsible_if)]` on by default
+help: collapse nested if block
+     |
+1424 ~             if let Some((end, other)) = prev_end
+1425 ~                 && c.start < end {
+1426 |                     return Err(err(
+ ...
+1430 |                     .with_details(serde_json::json!({"track": t.id, "clips": [other, c.id]})));
+1431 ~                 }
+     |
+
+warning: this `if` statement can be collapsed
+    --> crates\arc-core\src\command.rs:1488:13
+     |
+1488 | /             if asset.kind != AssetKind::Image {
+1489 | |                 if let Some(pr) = &asset.probe {
+1490 | |                     if c.source_out()? > pr.duration {
+1491 | |                         return Err(err(ErrorKind::SourceRangeExceeded, cp("source range exceeds the media duration"))
+...    |
+1495 | |             }
+     | |_____________^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#collapsible_if
+help: collapse nested if block
+     |
+1488 ~             if asset.kind != AssetKind::Image
+1489 ~                 && let Some(pr) = &asset.probe {
+1490 |                     if c.source_out()? > pr.duration {
+ ...
+1493 |                     }
+1494 ~                 }
+     |
+
+warning: this `if` statement can be collapsed
+    --> crates\arc-core\src\command.rs:1489:17
+     |
+1489 | /                 if let Some(pr) = &asset.probe {
+1490 | |                     if c.source_out()? > pr.duration {
+1491 | |                         return Err(err(ErrorKind::SourceRangeExceeded, cp("source range exceeds the media duration"))
+1492 | |                             .with_details(serde_json::json!({"source_out": c.source_out()?, "media_duration": pr.duration})));
+1493 | |                     }
+1494 | |                 }
+     | |_________________^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#collapsible_if
+help: collapse nested if block
+     |
+1489 ~                 if let Some(pr) = &asset.probe
+1490 ~                     && c.source_out()? > pr.duration {
+1491 |                         return Err(err(ErrorKind::SourceRangeExceeded, cp("source range exceeds the media duration"))
+1492 |                             .with_details(serde_json::json!({"source_out": c.source_out()?, "media_duration": pr.duration})));
+1493 ~                     }
+     |
+
+warning: this `if` statement can be collapsed
+    --> crates\arc-core\src\command.rs:1685:5
+     |
+1685 | /     if a.title.is_none() {
+1686 | |         if let Some(d) = a_dur {
+1687 | |             if a_need > d {
+1688 | |                 return Err(err(
+...    |
+1697 | |     }
+     | |_____^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#collapsible_if
+help: collapse nested if block
+     |
+1685 ~     if a.title.is_none()
+1686 ~         && let Some(d) = a_dur {
+1687 |             if a_need > d {
+ ...
+1695 |             }
+1696 ~         }
+     |
+
+warning: this `if` statement can be collapsed
+    --> crates\arc-core\src\command.rs:1686:9
+     |
+1686 | /         if let Some(d) = a_dur {
+1687 | |             if a_need > d {
+1688 | |                 return Err(err(
+1689 | |                     ErrorKind::TransitionInvalid,
+...    |
+1696 | |         }
+     | |_________^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#collapsible_if
+help: collapse nested if block
+     |
+1686 ~         if let Some(d) = a_dur
+1687 ~             && a_need > d {
+1688 |                 return Err(err(
+ ...
+1694 |                 ));
+1695 ~             }
+     |
+
+warning: usage of an `Arc` that is not `Send` and `Sync`
+   --> crates\arc-core\src\engine.rs:203:30
+    |
+203 |         self.state.current = Arc::new(work);
+    |                              ^^^^^^^^^^^^^^
+    |
+    = note: `Arc<Project>` is not `Send` and `Sync` as `Project` is neither `Send` nor `Sync`
+    = help: if the `Arc` will not be used across threads replace it with an `Rc`
+    = help: otherwise make `Project` `Send` and `Sync` or consider a wrapper type such as `Mutex`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#arc_with_non_send_sync
+    = note: `#[warn(clippy::arc_with_non_send_sync)]` on by default
+
+warning: this `if` statement can be collapsed
+   --> crates\arc-core\src\engine.rs:232:9
+    |
+232 | /         if let Some(key) = &req.idempotency_key {
+233 | |             if let Some((_, r)) = self.idempotency.iter().find(|(k, _)| k == key) {
+234 | |                 return Ok(Committed {
+235 | |                     result: r.clone(),
+...   |
+246 | |         }
+    | |_________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#collapsible_if
+help: collapse nested if block
+    |
+232 ~         if let Some(key) = &req.idempotency_key
+233 ~             && let Some((_, r)) = self.idempotency.iter().find(|(k, _)| k == key) {
+234 |                 return Ok(Committed {
+...
+244 |                 });
+245 ~             }
+    |
+
+warning: this `if` statement can be collapsed
+   --> crates\arc-core\src\engine.rs:259:9
+    |
+259 | /         if source != Source::System {
+260 | |             if let Some((i, _)) = req
+261 | |                 .commands
+262 | |                 .iter()
+...   |
+272 | |         }
+    | |_________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#collapsible_if
+help: collapse nested if block
+    |
+259 ~         if source != Source::System
+260 ~             && let Some((i, _)) = req
+261 |                 .commands
+...
+270 |                 .at(format!("commands[{i}]")));
+271 ~             }
+    |
+
+warning: this `if` statement can be collapsed
+   --> crates\arc-core\src\engine.rs:273:9
+    |
+273 | /         if let Some(base) = req.base_revision {
+274 | |             if base != self.state.revision {
+275 | |                 return Err(CommandError::new(
+276 | |                     ErrorKind::StaleRevision,
+...   |
+284 | |         }
+    | |_________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#collapsible_if
+help: collapse nested if block
+    |
+273 ~         if let Some(base) = req.base_revision
+274 ~             && base != self.state.revision {
+275 |                 return Err(CommandError::new(
+...
+282 |                 .with_details(serde_json::json!({"current_revision": self.state.revision})));
+283 ~             }
+    |
+
+warning: this `if` statement can be collapsed
+   --> crates\arc-core\src\store.rs:175:5
+    |
+175 | /     if let Some(sum) = manifest.checksums.get("project.json") {
+176 | |         if blake3::hash(&doc).to_hex().as_str() != sum {
+177 | |             return Err(StoreError::Checksum("project.json".into()));
+178 | |         }
+179 | |     }
+    | |_____^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#collapsible_if
+help: collapse nested if block
+    |
+175 ~     if let Some(sum) = manifest.checksums.get("project.json")
+176 ~         && blake3::hash(&doc).to_hex().as_str() != sum {
+177 |             return Err(StoreError::Checksum("project.json".into()));
+178 ~         }
+    |
+
+   Compiling arc-media v0.1.0 (D:\Develop\Projects\Video Editing\crates\arc-media)
+warning: `arc-core` (lib) generated 10 warnings (run `cargo clippy --fix --lib -p arc-core -- ` to apply 9 suggestions)
+warning: `arc-core` (lib test) generated 10 warnings (10 duplicates)
+warning: the use of negated comparison operators on partially ordered types produces code that is hard to read and refactor, please consider using the `partial_cmp` method instead, to make it clear that the two values could be incomparable
+   --> crates\arc-media\src\fixtures.rs:105:26
+    |
+105 |     if gap_every == 0 || !(gap_seconds > 0.0) {
+    |                          ^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#neg_cmp_op_on_partial_ord
+    = note: `#[warn(clippy::neg_cmp_op_on_partial_ord)]` on by default
+
+warning: this `if` statement can be collapsed
+  --> crates\arc-media\src\tools.rs:63:5
+   |
+63 | /     if path_override_allowed() {
+64 | |         if let Some(p) = find_on_path(&exe) {
+65 | |             return Ok(p);
+66 | |         }
+67 | |     }
+   | |_____^
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#collapsible_if
+   = note: `#[warn(clippy::collapsible_if)]` on by default
+help: collapse nested if block
+   |
+63 ~     if path_override_allowed()
+64 ~         && let Some(p) = find_on_path(&exe) {
+65 |             return Ok(p);
+66 ~         }
+   |
+
+warning: `arc-media` (lib) generated 2 warnings (run `cargo clippy --fix --lib -p arc-media -- ` to apply 1 suggestion)
+    Checking arc-cli v0.1.0 (D:\Develop\Projects\Video Editing\crates\arc-cli)
+warning: `arc-media` (lib test) generated 2 warnings (2 duplicates)
+warning: using `chunks_exact` with a constant chunk size
+  --> crates\arc-media\tests\param_change.rs:78:30
+   |
+78 | ...                   .chunks_exact(4)
+   |                        ^^^^^^^^^^^^^^^ help: consider using `as_chunks` instead: `as_chunks::<4>().0.iter()`
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#chunks_exact_to_as_chunks
+   = note: `#[warn(clippy::chunks_exact_to_as_chunks)]` on by default
+
+warning: `arc-media` (test "param_change") generated 1 warning (run `cargo clippy --fix --test "param_change" -p arc-media -- ` to apply 1 suggestion)
+warning: this `if` statement can be collapsed
+   --> crates\arc-cli\src\inspect.rs:181:13
+    |
+181 | /             if let Some((from, to)) = range {
+182 | |                 if end <= from || c.start >= to {
+183 | |                     continue;
+184 | |                 }
+185 | |             }
+    | |_____________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#collapsible_if
+    = note: `#[warn(clippy::collapsible_if)]` on by default
+help: collapse nested if block
+    |
+181 ~             if let Some((from, to)) = range
+182 ~                 && (end <= from || c.start >= to) {
+183 |                     continue;
+184 ~                 }
+    |
+
+warning: `arc-cli` (lib) generated 1 warning (run `cargo clippy --fix --lib -p arc-cli -- ` to apply 1 suggestion)
+    Checking arc-app v0.1.0 (D:\Develop\Projects\Video Editing\crates\arc-app)
+warning: `arc-cli` (lib test) generated 1 warning (1 duplicate)
+warning: this `if` statement can be collapsed
+   --> crates\arc-app\examples\embed_host.rs:323:17
+    |
+323 | /                 if let Some(t) = self.sent.remove(&seq) {
+324 | |                     if self.phase == Phase::Embedded {
+325 | |                         self.rtts_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+326 | |                     }
+327 | |                 }
+    | |_________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#collapsible_if
+    = note: `#[warn(clippy::collapsible_if)]` on by default
+help: collapse nested if block
+    |
+323 ~                 if let Some(t) = self.sent.remove(&seq)
+324 ~                     && self.phase == Phase::Embedded {
+325 |                         self.rtts_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+326 ~                     }
+    |
+
+warning: `arc-app` (example "embed_host") generated 1 warning (run `cargo clippy --fix --example "embed_host" -p arc-app -- ` to apply 1 suggestion)
+warning: manual implementation of `.is_multiple_of()`
+   --> crates\arc-cli\src\main.rs:155:28
+    |
+155 |     if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 || w > 8192 || h > 8192 {
+    |                            ^^^^^^^^^^ help: replace with: `!w.is_multiple_of(2)`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#manual_is_multiple_of
+    = note: `#[warn(clippy::manual_is_multiple_of)]` on by default
+
+warning: manual implementation of `.is_multiple_of()`
+   --> crates\arc-cli\src\main.rs:155:42
+    |
+155 |     if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 || w > 8192 || h > 8192 {
+    |                                          ^^^^^^^^^^ help: replace with: `!h.is_multiple_of(2)`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#manual_is_multiple_of
+
+warning: `arc-cli` (bin "arcline-cli") generated 2 warnings (run `cargo clippy --fix --bin "arcline-cli" -p arc-cli -- ` to apply 2 suggestions)
+warning: `arc-cli` (bin "arcline-cli" test) generated 2 warnings (2 duplicates)
+warning: unnecessary `>= y + 1` or `x - 1 >=`
+    --> crates\arc-app\src\timeline\mod.rs:2316:35
+     |
+2316 |                     start >= 0 && start <= orig_end - 1
+     |                                   ^^^^^^^^^^^^^^^^^^^^^ help: change it to: `start < orig_end`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#int_plus_one
+     = note: `#[warn(clippy::int_plus_one)]` on by default
+
+warning: unnecessary `>= y + 1` or `x - 1 >=`
+    --> crates\arc-app\src\timeline\mod.rs:2318:40
+     |
+2318 |                 arc_core::Edge::Out => orig_end + delta >= orig_start + 1,
+     |                                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: change it to: `orig_end + delta > orig_start`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#int_plus_one
+
+warning: this `if` statement can be collapsed
+   --> crates\arc-app\src\app.rs:269:17
+    |
+269 | /                 if grant {
+270 | |                     if let Some(g) = &self.gfx {
+271 | |                         g.window.focus_window();
+272 | |                     }
+273 | |                 }
+    | |_________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#collapsible_if
+    = note: `#[warn(clippy::collapsible_if)]` on by default
+help: collapse nested if block
+    |
+269 ~                 if grant
+270 ~                     && let Some(g) = &self.gfx {
+271 |                         g.window.focus_window();
+272 ~                     }
+    |
+
+warning: this `if` statement can be collapsed
+   --> crates\arc-app\src\app.rs:377:9
+    |
+377 | /         if let Some(p) = self.parent {
+378 | |             if !embed::is_window(p) {
+379 | |                 self.pop_out(el, "parent window disappeared");
+380 | |             }
+381 | |         }
+    | |_________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#collapsible_if
+help: collapse nested if block
+    |
+377 ~         if let Some(p) = self.parent
+378 ~             && !embed::is_window(p) {
+379 |                 self.pop_out(el, "parent window disappeared");
+380 ~             }
+    |
+
+warning: this `if` statement can be collapsed
+   --> crates\arc-app\src\app.rs:382:9
+    |
+382 | /         if let Some(secs) = self.opts.poc_seconds {
+383 | |             if self.started.elapsed().as_secs_f64() >= secs && !self.exit_requested {
+384 | |                 if self.opts.embed_stdio {
+385 | |                     embed::send(&AppMsg::Stats(self.stats()));
+...   |
+395 | |         }
+    | |_________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#collapsible_if
+help: collapse nested if block
+    |
+382 ~         if let Some(secs) = self.opts.poc_seconds
+383 ~             && self.started.elapsed().as_secs_f64() >= secs && !self.exit_requested {
+384 |                 if self.opts.embed_stdio {
+...
+393 |                 el.exit();
+394 ~             }
+    |
+
+warning: this `if` statement can be collapsed
+   --> crates\arc-app\src\player\mod.rs:191:13
+    |
+191 | /             if !self.edit.is_title && self.edit.source.is_none() {
+192 | |                 if let Some(size) = clip.asset.as_ref().and_then(|a| {
+193 | |                     self.playback.source_size(a).or_else(|| {
+194 | |                         project
+...   |
+204 | |             }
+    | |_____________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#collapsible_if
+help: collapse nested if block
+    |
+191 ~             if !self.edit.is_title && self.edit.source.is_none()
+192 ~                 && let Some(size) = clip.asset.as_ref().and_then(|a| {
+193 |                     self.playback.source_size(a).or_else(|| {
+...
+202 |                     self.edit.source = Some(size);
+203 ~                 }
+    |
+
+warning: unnecessary map of the identity function
+   --> crates\arc-app\src\shell.rs:256:21
+    |
+256 |           .into_iter()
+    |  _____________________^
+257 | |         .map(|(t, c, name, kind)| (t, c, name, kind))
+    | |_____________________________________________________^ help: remove the call to `map`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#map_identity
+    = note: `#[warn(clippy::map_identity)]` on by default
+
+warning: manual implementation of `.is_multiple_of()`
+  --> crates\arc-app\src\timeline\draw.rs:46:8
+   |
+46 |     if index % 2 == 0 { LANE_BG_A } else { LANE_BG_B }
+   |        ^^^^^^^^^^^^^^ help: replace with: `index.is_multiple_of(2)`
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#manual_is_multiple_of
+   = note: `#[warn(clippy::manual_is_multiple_of)]` on by default
+
+warning: this function has too many arguments (10/7)
+   --> crates\arc-app\src\timeline\draw.rs:226:1
+    |
+226 | / pub fn draw_waveform_bars(
+227 | |     painter: &Painter,
+228 | |     rect: Rect,
+229 | |     clip_left: f32,
+...   |
+236 | |     speed: f64,
+237 | | ) {
+    | |_^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#too_many_arguments
+    = note: `#[warn(clippy::too_many_arguments)]` on by default
+
+warning: field assignment outside of initializer for an instance created with Default::default()
+   --> crates\arc-app\src\timeline\mod.rs:728:9
+    |
+728 |         timeline.model = model;
+    |         ^^^^^^^^^^^^^^^^^^^^^^^
+    |
+note: consider initializing the variable with `timeline::Timeline { model: model, ..Default::default() }` and removing relevant reassignments
+   --> crates\arc-app\src\timeline\mod.rs:727:9
+    |
+727 |         let mut timeline = Timeline::default();
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#field_reassign_with_default
+    = note: `#[warn(clippy::field_reassign_with_default)]` on by default
+
+warning: this `if` statement can be collapsed
+    --> crates\arc-app\src\timeline\mod.rs:1778:25
+     |
+1778 | /                         if let Some(c) = audio::controls(&g, &clip.audio, clip.duration) {
+1779 | |                             if let Some(zone) = audio::hit_test(&c, pointer) {
+1780 | |                                 hit.zone = zone;
+1781 | |                             }
+1782 | |                         }
+     | |_________________________^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#collapsible_if
+help: collapse nested if block
+     |
+1778 ~                         if let Some(c) = audio::controls(&g, &clip.audio, clip.duration)
+1779 ~                             && let Some(zone) = audio::hit_test(&c, pointer) {
+1780 |                                 hit.zone = zone;
+1781 ~                             }
+     |
+
+warning: this `if` statement can be collapsed
+    --> crates\arc-app\src\timeline\mod.rs:2856:9
+     |
+2856 | /         if drag.zone == Zone::Middle
+2857 | |             && drag.line_down
+2858 | |             && main_row.is_some_and(|row| centre_y >= row.bottom())
+...    |
+2867 | |         }
+     | |_________^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#collapsible_if
+help: collapse nested if block
+     |
+2858 ~             && main_row.is_some_and(|row| centre_y >= row.bottom())
+2859 ~             && let Some(new_track) = insertion_at(&self.model.tracks, drag.zone, bounds.bottom_gap)
+2860 |             {
+ ...
+2864 |                 return;
+2865 ~             }
+     |
+
+warning: this `if` has identical blocks
+    --> crates\arc-app\src\timeline\mod.rs:3379:92
+     |
+3379 |                           } else if self.selection.contains(&id) && self.selection.len() > 1 {
+     |  ____________________________________________________________________________________________^
+3380 | |                             self.selection.select_only(id);
+3381 | |                         } else {
+     | |_________________________^
+     |
+note: same as this
+    --> crates\arc-app\src\timeline\mod.rs:3381:32
+     |
+3381 |                           } else {
+     |  ________________________________^
+3382 | |                             self.selection.select_only(id);
+3383 | |                         }
+     | |_________________________^
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#if_same_then_else
+     = note: `#[warn(clippy::if_same_then_else)]` on by default
+
+warning: this `if` statement can be collapsed
+    --> crates\arc-app\src\timeline\mod.rs:3770:17
+     |
+3770 | /                 if has_audio
+3771 | |                     && !track.locked
+3772 | |                     && !track.muted
+3773 | |                     && !move_covers_track(move_drag.as_ref(), index)
+...    |
+3785 | |                 }
+     | |_________________^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#collapsible_if
+help: collapse nested if block
+     |
+3774 ~                     && (hovered.is_some() || dragging)
+3775 ~                     && let Some(c) = audio::controls(&g, &clip.audio, clip.duration) {
+3776 |                         audio::draw(
+ ...
+3782 |                         );
+3783 ~                     }
+     |
+
+warning: this function has too many arguments (8/7)
+    --> crates\arc-app\src\timeline\mod.rs:3958:1
+     |
+3958 | / fn paint_clip_content(
+3959 | |     media: Option<&mut MediaHub>,
+3960 | |     painter: &egui::Painter,
+3961 | |     body: Rect,
+...    |
+3966 | |     muted: bool,
+3967 | | ) {
+     | |_^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#too_many_arguments
+
+warning: this function has too many arguments (12/7)
+    --> crates\arc-app\src\timeline\mod.rs:4151:1
+     |
+4151 | / fn paint_video_audio(
+4152 | |     media: &mut MediaHub,
+4153 | |     painter: &egui::Painter,
+4154 | |     body: Rect,
+...    |
+4163 | |     speed: arc_core::Ratio,
+4164 | | ) {
+     | |_^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#too_many_arguments
+
+warning: this function has too many arguments (12/7)
+    --> crates\arc-app\src\timeline\mod.rs:4236:1
+     |
+4236 | / fn paint_audio(
+4237 | |     media: &mut MediaHub,
+4238 | |     painter: &egui::Painter,
+4239 | |     body: Rect,
+...    |
+4248 | |     speed: arc_core::Ratio,
+4249 | | ) {
+     | |_^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#too_many_arguments
+
+warning: `arc-app` (bin "arcline") generated 17 warnings (run `cargo clippy --fix --bin "arcline" -p arc-app -- ` to apply 11 suggestions)
+warning: field assignment outside of initializer for an instance created with Default::default()
+    --> crates\arc-app\src\player\mod.rs:1514:9
+     |
+1514 |         player.synced = timeline.project_snapshot();
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+note: consider initializing the variable with `player::Player { synced: timeline.project_snapshot(), ..Default::default() }` and removing relevant reassignments
+    --> crates\arc-app\src\player\mod.rs:1513:9
+     |
+1513 |         let mut player = Player::default();
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#field_reassign_with_default
+     = note: `#[warn(clippy::field_reassign_with_default)]` on by default
+
+warning: used `unwrap()` on a `Result` value
+   --> crates\arc-app\src\project_session.rs:710:13
+    |
+710 | /             std::time::SystemTime::now()
+711 | |                 .duration_since(std::time::UNIX_EPOCH)
+712 | |                 .unwrap()
+    | |_________________________^
+    |
+    = note: if this value is an `Err`, it will panic
+    = help: consider using `expect()` to provide a better panic message
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+    = note: requested on the command line with `-W clippy::unwrap-used`
+
+warning: used `unwrap()` on a `Result` value
+   --> crates\arc-app\src\project_session.rs:729:31
+    |
+729 |                     duration: Time::new(4, 1).unwrap(),
+    |                               ^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: if this value is an `Err`, it will panic
+    = help: consider using `expect()` to provide a better panic message
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on an `Option` value
+   --> crates\arc-app\src\project_session.rs:737:19
+    |
+737 |         let seq = p.sequences.get_mut(&seq_id).unwrap();
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: if this value is `None`, it will panic
+    = help: consider using `expect()` to provide a better panic message
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+   --> crates\arc-app\src\project_session.rs:758:23
+    |
+758 |             duration: Time::new(4, 1).unwrap(),
+    |                       ^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: if this value is an `Err`, it will panic
+    = help: consider using `expect()` to provide a better panic message
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+   --> crates\arc-app\src\project_session.rs:800:23
+    |
+800 |             duration: Time::new(4, 1).unwrap(),
+    |                       ^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: if this value is an `Err`, it will panic
+    = help: consider using `expect()` to provide a better panic message
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+    --> crates\arc-app\src\project_session.rs:1064:22
+     |
+1064 |             fade_in: Time::new(1, 2).unwrap(),
+     |                      ^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+    --> crates\arc-app\src\project_session.rs:1065:23
+     |
+1065 |             fade_out: Time::new(3, 4).unwrap(),
+     |                       ^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+    --> crates\arc-app\src\project_session.rs:1105:36
+     |
+1105 |             vec![(clip_id.clone(), Time::new(1, 1).unwrap())],
+     |                                    ^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+    --> crates\arc-app\src\project_session.rs:1166:56
+     |
+1166 |         s.apply_moves(vec![(clip_id.clone(), track_id, Time::new(1, 1).unwrap())])
+     |                                                        ^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+    --> crates\arc-app\src\project_session.rs:1177:18
+     |
+1177 |             Some(Time::new(1, 1).unwrap())
+     |                  ^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+    --> crates\arc-app\src\project_session.rs:1204:18
+     |
+1204 |             Some(Time::new(1, 1).unwrap())
+     |                  ^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+    --> crates\arc-app\src\project_session.rs:1216:13
+     |
+1216 |             Time::new(3, 1).unwrap(),
+     |             ^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+    --> crates\arc-app\src\project_session.rs:1230:39
+     |
+1230 |         assert_eq!(duration(&s), Some(Time::new(3, 1).unwrap()));
+     |                                       ^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+    --> crates\arc-app\src\project_session.rs:1232:39
+     |
+1232 |         assert_eq!(duration(&s), Some(Time::new(4, 1).unwrap()));
+     |                                       ^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+    --> crates\arc-app\src\project_session.rs:1236:46
+     |
+1236 |         assert_eq!(duration(&reopened), Some(Time::new(3, 1).unwrap()));
+     |                                              ^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+    --> crates\arc-app\src\project_session.rs:1362:17
+     |
+1362 |                 Time::new(5, 1).unwrap()
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+    --> crates\arc-app\src\project_session.rs:1375:18
+     |
+1375 |             Some(Time::new(4, 1).unwrap())
+     |                  ^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+    --> crates\arc-app\src\project_session.rs:1380:26
+     |
+1380 |                 fade_in: Time::new(3, 1).unwrap(),
+     |                          ^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+    --> crates\arc-app\src\project_session.rs:1381:27
+     |
+1381 |                 fade_out: Time::new(1, 1).unwrap(),
+     |                           ^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+    --> crates\arc-app\src\project_session.rs:1390:17
+     |
+1390 |                 Time::new(2, 1).unwrap()
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: field assignment outside of initializer for an instance created with Default::default()
+   --> crates\arc-app\src\shell.rs:424:13
+    |
+424 |             input.screen_rect = Some(screen);
+    |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+note: consider initializing the variable with `egui::RawInput { screen_rect: Some(screen), events: events, ..Default::default() }` and removing relevant reassignments
+   --> crates\arc-app\src\shell.rs:423:13
+    |
+423 |             let mut input = egui::RawInput::default();
+    |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#field_reassign_with_default
+
+warning: used `unwrap()` on a `Result` value
+   --> crates\arc-app\src\timeline\audio.rs:279:22
+    |
+279 |             fade_in: arc_core::time::Time::new(1, 1).unwrap(),
+    |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: if this value is an `Err`, it will panic
+    = help: consider using `expect()` to provide a better panic message
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+   --> crates\arc-app\src\timeline\audio.rs:280:23
+    |
+280 |             fade_out: arc_core::time::Time::new(2, 1).unwrap(),
+    |                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: if this value is an `Err`, it will panic
+    = help: consider using `expect()` to provide a better panic message
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on an `Option` value
+   --> crates\arc-app\src\timeline\interaction.rs:336:20
+    |
+336 |         assert_eq!(g.thumb.unwrap().height(), 38.0);
+    |                    ^^^^^^^^^^^^^^^^
+    |
+    = note: if this value is `None`, it will panic
+    = help: consider using `expect()` to provide a better panic message
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on an `Option` value
+   --> crates\arc-app\src\timeline\interaction.rs:337:20
+    |
+337 |         assert_eq!(g.audio.unwrap().height(), 16.0);
+    |                    ^^^^^^^^^^^^^^^^
+    |
+    = note: if this value is `None`, it will panic
+    = help: consider using `expect()` to provide a better panic message
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on an `Option` value
+   --> crates\arc-app\src\timeline\interaction.rs:339:20
+    |
+339 |         assert_eq!(g.thumb.unwrap().height(), 54.0);
+    |                    ^^^^^^^^^^^^^^^^
+    |
+    = note: if this value is `None`, it will panic
+    = help: consider using `expect()` to provide a better panic message
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on an `Option` value
+   --> crates\arc-app\src\timeline\interaction.rs:343:20
+    |
+343 |         assert_eq!(g.wave.unwrap().height(), 30.0);
+    |                    ^^^^^^^^^^^^^^^
+    |
+    = note: if this value is `None`, it will panic
+    = help: consider using `expect()` to provide a better panic message
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on an `Option` value
+   --> crates\arc-app\src\timeline\interaction.rs:355:19
+    |
+355 |           let hit = hit_test_clip(
+    |  ___________________^
+356 | |             ClipRef { track: 0, clip: 0 },
+357 | |             &g,
+358 | |             content,
+...   |
+362 | |         .unwrap();
+    | |_________________^
+    |
+    = note: if this value is `None`, it will panic
+    = help: consider using `expect()` to provide a better panic message
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on an `Option` value
+   --> crates\arc-app\src\timeline\interaction.rs:367:19
+    |
+367 |           let hit = hit_test_clip(
+    |  ___________________^
+368 | |             ClipRef { track: 0, clip: 0 },
+369 | |             &g,
+370 | |             content,
+...   |
+374 | |         .unwrap();
+    | |_________________^
+    |
+    = note: if this value is `None`, it will panic
+    = help: consider using `expect()` to provide a better panic message
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+    --> crates\arc-app\src\timeline\media.rs:1645:48
+     |
+1645 |             write_counter_video(&path, frames, Ratio::new(fps, 1).unwrap(), 320, 180, false)
+     |                                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+    --> crates\arc-app\src\timeline\media.rs:1655:24
+     |
+1655 |             let time = Time::new((t * 1e6).round() as i64, 1_000_000).unwrap();
+     |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+    --> crates\arc-app\src\timeline\media.rs:1675:24
+     |
+1675 |             let time = Time::new((t * 1e6).round() as i64, 1_000_000).unwrap();
+     |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+    --> crates\arc-app\src\timeline\media.rs:1711:25
+     |
+1711 |         let base_rate = Ratio::new(30, 1).unwrap();
+     |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+    --> crates\arc-app\src\timeline\media.rs:1725:28
+     |
+1725 |                 let time = Time::new((t * 1e6).round() as i64, 1_000_000).unwrap();
+     |                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+    --> crates\arc-app\src\timeline\media.rs:1766:44
+     |
+1766 |         write_vfr_counter_video(&path, 30, Ratio::new(30, 1).unwrap(), 320, 180, 10, 0.2)
+     |                                            ^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+    --> crates\arc-app\src\timeline\media.rs:1876:42
+     |
+1876 |                     let expected_index = source_rate.frame_at(sample, Round::Floor).unwrap() as u32;
+     |                                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+    --> crates\arc-app\src\timeline\media.rs:1904:25
+     |
+1904 |         let base_rate = Ratio::new(30, 1).unwrap();
+     |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+    --> crates\arc-app\src\timeline\media.rs:1996:40
+     |
+1996 |         write_counter_video(&path, 24, Ratio::new(24, 1).unwrap(), 320, 180, false)
+     |                                        ^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+   --> crates\arc-app\src\timeline\model.rs:697:27
+    |
+697 |         clip.start_time = Time::new(1, 3).unwrap();
+    |                           ^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: if this value is an `Err`, it will panic
+    = help: consider using `expect()` to provide a better panic message
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+   --> crates\arc-app\src\timeline\model.rs:698:30
+    |
+698 |         clip.duration_time = Time::new(2, 7).unwrap();
+    |                              ^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: if this value is an `Err`, it will panic
+    = help: consider using `expect()` to provide a better panic message
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+   --> crates\arc-app\src\timeline\model.rs:699:26
+    |
+699 |         clip.source_in = Time::new(1, 5).unwrap();
+    |                          ^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: if this value is an `Err`, it will panic
+    = help: consider using `expect()` to provide a better panic message
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+   --> crates\arc-app\src\timeline\model.rs:700:22
+    |
+700 |         clip.speed = arc_core::Ratio::new(2, 1).unwrap();
+    |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: if this value is an `Err`, it will panic
+    = help: consider using `expect()` to provide a better panic message
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+   --> crates\arc-app\src\timeline\model.rs:712:37
+    |
+712 |         assert_eq!(core_clip.start, Time::new(1, 3).unwrap());
+    |                                     ^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: if this value is an `Err`, it will panic
+    = help: consider using `expect()` to provide a better panic message
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+   --> crates\arc-app\src\timeline\model.rs:713:40
+    |
+713 |         assert_eq!(core_clip.duration, Time::new(2, 7).unwrap());
+    |                                        ^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: if this value is an `Err`, it will panic
+    = help: consider using `expect()` to provide a better panic message
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+   --> crates\arc-app\src\timeline\model.rs:714:41
+    |
+714 |         assert_eq!(core_clip.source_in, Time::new(1, 5).unwrap());
+    |                                         ^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: if this value is an `Err`, it will panic
+    = help: consider using `expect()` to provide a better panic message
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+   --> crates\arc-app\src\timeline\model.rs:715:37
+    |
+715 |         assert_eq!(core_clip.speed, arc_core::Ratio::new(2, 1).unwrap());
+    |                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: if this value is an `Err`, it will panic
+    = help: consider using `expect()` to provide a better panic message
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+   --> crates\arc-app\src\timeline\model.rs:724:41
+    |
+724 |                 .any(|c| c.source_in == Time::new(1, 5).unwrap()
+    |                                         ^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: if this value is an `Err`, it will panic
+    = help: consider using `expect()` to provide a better panic message
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+   --> crates\arc-app\src\timeline\model.rs:725:35
+    |
+725 |                     && c.speed == arc_core::Ratio::new(2, 1).unwrap())
+    |                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: if this value is an `Err`, it will panic
+    = help: consider using `expect()` to provide a better panic message
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+   --> crates\arc-app\src\timeline\model.rs:787:26
+    |
+787 |             clip.speed = arc_core::Ratio::new(3, 2).unwrap();
+    |                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: if this value is an `Err`, it will panic
+    = help: consider using `expect()` to provide a better panic message
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+   --> crates\arc-app\src\timeline\model.rs:796:36
+    |
+796 |             assert_eq!(clip.speed, arc_core::Ratio::new(3, 2).unwrap());
+    |                                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: if this value is an `Err`, it will panic
+    = help: consider using `expect()` to provide a better panic message
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: field assignment outside of initializer for an instance created with Default::default()
+   --> crates\arc-app\src\timeline\mod.rs:728:9
+    |
+728 |         timeline.model = model;
+    |         ^^^^^^^^^^^^^^^^^^^^^^^
+    |
+note: consider initializing the variable with `timeline::Timeline { model: model, ..Default::default() }` and removing relevant reassignments
+   --> crates\arc-app\src\timeline\mod.rs:727:9
+    |
+727 |         let mut timeline = Timeline::default();
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#field_reassign_with_default
+
+warning: used `unwrap()` on an `Option` value
+    --> crates\arc-app\src\timeline\mod.rs:5318:17
+     |
+5318 |         assert!(t.session.as_ref().unwrap().borrow().can_undo());
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is `None`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on an `Option` value
+    --> crates\arc-app\src\timeline\mod.rs:5374:13
+     |
+5374 |             t.model.tracks[0].clips[0].id.clone().unwrap(),
+     |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is `None`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on an `Option` value
+    --> crates\arc-app\src\timeline\mod.rs:5375:13
+     |
+5375 |             t.model.tracks[0].clips[1].id.clone().unwrap(),
+     |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is `None`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on an `Option` value
+    --> crates\arc-app\src\timeline\mod.rs:5406:13
+     |
+5406 |             t.model.tracks[0].clips[0].id.clone().unwrap(),
+     |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is `None`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on an `Option` value
+    --> crates\arc-app\src\timeline\mod.rs:5407:13
+     |
+5407 |             t.model.tracks[0].clips[1].id.clone().unwrap(),
+     |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is `None`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on an `Option` value
+    --> crates\arc-app\src\timeline\mod.rs:6005:32
+     |
+6005 |         seam_ys.sort_by(|a, b| a.partial_cmp(b).unwrap());
+     |                                ^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is `None`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on an `Option` value
+    --> crates\arc-app\src\timeline\mod.rs:7448:17
+     |
+7448 |         assert!(t.session.as_ref().unwrap().borrow().can_undo());
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is `None`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+    --> crates\arc-app\src\timeline\mod.rs:7458:26
+     |
+7458 |         clip.source_in = Time::new(2, 1).unwrap();
+     |                          ^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+    --> crates\arc-app\src\timeline\mod.rs:7459:22
+     |
+7459 |         clip.speed = arc_core::Ratio::new(2, 1).unwrap();
+     |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on a `Result` value
+    --> crates\arc-app\src\timeline\mod.rs:7486:36
+     |
+7486 |         assert_eq!(clip.source_in, Time::new(4, 1).unwrap());
+     |                                    ^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is an `Err`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on an `Option` value
+    --> crates\arc-app\src\timeline\mod.rs:7634:18
+     |
+7634 |         assert!(!t.session.as_ref().unwrap().borrow().can_undo());
+     |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is `None`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on an `Option` value
+    --> crates\arc-app\src\timeline\mod.rs:9767:18
+     |
+9767 |         assert!(!t.session.as_ref().unwrap().borrow().can_undo());
+     |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is `None`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on an `Option` value
+    --> crates\arc-app\src\timeline\mod.rs:9788:22
+     |
+9788 |             assert!(!t.session.as_ref().unwrap().borrow().can_undo());
+     |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is `None`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: used `unwrap()` on an `Option` value
+    --> crates\arc-app\src\timeline\mod.rs:9844:18
+     |
+9844 |         assert!(!t.session.as_ref().unwrap().borrow().can_undo());
+     |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: if this value is `None`, it will panic
+     = help: consider using `expect()` to provide a better panic message
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+
+warning: `arc-app` (bin "arcline" test) generated 82 warnings (16 duplicates)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.10s

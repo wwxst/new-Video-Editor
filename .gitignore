@@ -2,6 +2,9 @@
 /target/
 **/target/
 
+# Local validation scratch projects (build output and generated fixtures)
+/poc/
+
 # Local, non-portable editor state
 .vscode/
 .idea/

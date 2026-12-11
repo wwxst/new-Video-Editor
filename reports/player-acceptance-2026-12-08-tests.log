@@ -1,0 +1,690 @@
+   Compiling arc-media v0.1.0 (D:\Develop\Projects\Video Editing\crates\arc-media)
+   Compiling arc-cli v0.1.0 (D:\Develop\Projects\Video Editing\crates\arc-cli)
+   Compiling arc-app v0.1.0 (D:\Develop\Projects\Video Editing\crates\arc-app)
+    Finished `test` profile [optimized + debuginfo] target(s) in 1m 51s
+     Running unittests src\main.rs (target\debug\build\arc-app/fae67454e340592e\out\arcline-fae67454e340592e.exe)
+
+running 238 tests
+test app::tests::poc_messages_are_gated_on_a_poc_session ... ok
+test editor::tests::fit_size_keeps_the_aspect_ratio_and_never_upscales ... ok
+test player::edit::tests::a_move_without_motion_commits_nothing ... ok
+test player::edit::tests::a_title_edits_on_its_placed_glyph_box ... ok
+test player::edit::tests::move_snaps_the_centre_to_the_canvas_centre ... ok
+test player::edit::tests::cancelling_restores_the_document_transform ... ok
+test player::overlay::tests::the_rotation_zone_sits_above_the_top_edge ... ok
+test player::edit::tests::corner_scaling_keeps_the_opposite_corner_fixed ... ok
+test player::edit::tests::a_media_clip_without_a_known_size_cannot_be_edited_yet ... ok
+test player::edit::tests::a_move_drag_maps_screen_points_to_a_normalized_position ... ok
+test player::edit::tests::rotation_tracks_the_pointer_angle ... ok
+test player::overlay::tests::a_point_outside_the_quad_is_not_a_hit ... ok
+test player::overlay::tests::a_full_frame_clip_has_a_box_around_the_canvas ... ok
+test player::overlay::tests::a_rotated_box_still_hits_its_corners ... ok
+test player::overlay::tests::corners_and_edges_hit_their_handles ... ok
+test player::overlay::tests::scale_helper_clamps_and_leaves_the_source_alone ... ok
+test editor::tests::timecode_formats_minutes_and_seconds ... ok
+test player::overlay::tests::zooming_the_viewport_does_not_change_the_transform ... ok
+test player::tests::ratio_labels_reduce_the_canvas ... ok
+test player::tests::the_player_starts_fitted_and_idle ... ok
+test player::transport::tests::an_idle_paused_player_requests_no_repaint ... ok
+test player::transport::tests::frame_and_seconds_agree_at_the_project_rate ... ok
+test player::viewport::tests::project_and_screen_round_trip ... ok
+test player::transport::tests::seek_clamps_to_the_sequence ... ok
+test player::transport::tests::stepping_without_a_pipeline_is_harmless ... ok
+test player::viewport::tests::a_degenerate_canvas_does_not_divide_by_zero ... ok
+test player::transport::tests::timeline_info_reads_the_project_canvas_and_frame_count ... ok
+test player::viewport::tests::fit_letterboxes_and_centres_the_canvas ... ok
+test player::viewport::tests::panning_moves_the_canvas_but_not_the_project ... ok
+test player::viewport::tests::zoom_keeps_the_point_under_the_anchor ... ok
+test player::viewport::tests::safe_areas_are_centred_and_nested ... ok
+test project_session::tests::demo_rejects_an_invalid_project_before_probing_media ... ok
+test project_session::tests::cancelled_probe_worker_stops_before_reading_media ... ok
+test project_session::tests::failed_probe_install_finishes_without_keeping_the_session_pending ... ok
+test shell::tests::fractions_can_reach_the_clamps ... ok
+test shell::tests::panels_are_separated_by_gaps_without_overlap ... ok
+test player::viewport::tests::zoom_is_clamped_and_returns_to_fit ... ok
+test shell::tests::proportions_match_the_reference ... ok
+test shell::tests::splitters_are_centred_on_the_gaps ... ok
+test timeline::audio::tests::controls_expose_gain_and_both_fade_nodes ... ok
+test shell::tests::tiny_windows_keep_every_card_usable ... ok
+test timeline::draw::tests::frame_tick_labels_follow_the_project_frame_rate ... ok
+test timeline::audio::tests::gain_mapping_and_fade_envelope ... ok
+test timeline::audio::tests::envelope_stops_at_diamond_edges ... ok
+test timeline::audio::tests::body_area_of_the_audio_region_is_not_a_control ... ok
+test timeline::draw::tests::clip_timecode_is_frame_accurate_and_never_decimal ... ok
+test timeline::draw::tests::elide_keeps_short_text_and_truncates_long_text ... ok
+test timeline::draw::tests::internal_clip_regions_fill_the_approved_heights ... ok
+test timeline::draw::tests::non_integer_rates_place_frames_on_real_boundaries ... ok
+test timeline::draw::tests::ruler_labels_never_overlap_across_rates_and_zooms ... ok
+test timeline::draw::tests::ruler_labels_are_mmss_and_never_decimal_seconds ... ok
+test timeline::interaction::tests::geometry_matches_the_fixed_clip_regions ... ok
+test timeline::interaction::tests::trim_zones_shrink_on_narrow_clips_and_use_real_edges ... ok
+test timeline::draw::tests::uv_fill_crops_without_distortion ... ok
+test timeline::interaction::tests::marquee_is_clipped_to_content ... ok
+test timeline::draw::tests::ruler_levels_follow_zoom_and_project_rate ... ok
+test timeline::media::tests::extreme_zoom_thumbnail_cache_reuses_textures ... ignored, needs the pinned FFmpeg DLLs and assets/demo (run with --ignored)
+test timeline::media::tests::final_thumbnail_tile_of_each_demo_video_is_decodable ... ignored, needs the pinned FFmpeg DLLs and assets/demo (run with --ignored)
+test timeline::media::tests::lower_rate_source_repeats_without_extra_decode ... ignored, needs the pinned FFmpeg DLLs and assets/demo (run with --ignored)
+test timeline::media::tests::cache_usage_stays_within_the_bounded_budgets ... ok
+test timeline::interaction::tests::selection_tracks_primary_and_toggle ... ok
+test timeline::media::tests::frame_keys_quantize_the_source_time ... ok
+test timeline::media::tests::multi_frame_tiles_sample_their_midpoint ... ok
+test timeline::media::tests::lru_keeps_the_most_recent_entries ... ok
+test timeline::media::tests::downscale_preserves_aspect_and_averages_blocks ... ok
+test timeline::media::tests::project_frame_sampling_maps_repeats_to_source_pts ... ignored, needs the pinned FFmpeg DLLs and assets/demo (run with --ignored)
+test timeline::media::tests::real_demo_media_decodes ... ignored, needs the pinned FFmpeg DLLs and assets/demo (run with --ignored)
+test timeline::media::tests::partial_last_tile_samples_within_the_clip ... ok
+test timeline::media::tests::pending_requests_are_deduplicated ... ok
+test timeline::media::tests::real_demo_thumbnail_throughput ... ignored, needs the pinned FFmpeg DLLs and assets/demo (run with --ignored)
+test timeline::media::tests::thumbnail_source_frame_matches_displayed_at_cfr_rates_and_reverse ... ignored, needs the pinned FFmpeg DLLs and generated fixtures (run with --ignored)
+test timeline::media::tests::thumbnail_source_frame_matches_displayed_at_vfr_boundaries_and_reverse ... ignored, needs the pinned FFmpeg DLLs and generated fixtures (run with --ignored)
+test timeline::media::tests::thumbnail_sample_time_is_the_exact_project_frame_start ... ok
+test timeline::media::tests::vfr_counter_maps_every_project_frame_to_expected_pts ... ignored, needs the pinned FFmpeg DLLs and generated fixture support (run with --ignored)
+test timeline::media::tests::thumbnail_samples_are_clamped_to_the_media_duration ... ok
+test timeline::media::tests::thumbnail_tiles_step_by_whole_project_frames ... ok
+test timeline::media::tests::vfr_thumbnail_cache_shares_one_texture_per_source_pts ... ignored, needs the pinned FFmpeg DLLs and generated fixture support (run with --ignored)
+test timeline::media::tests::vfr_intervals_cover_a_long_source_gap ... ok
+test timeline::model::tests::a_track_type_comes_from_its_content ... ok
+test timeline::media::tests::waveform_envelope_separates_quiet_and_loud_sections ... ok
+test timeline::model::tests::default_heights_match_the_specification ... ok
+test timeline::media::tests::waveform_picks_a_resolution_for_the_zoom_and_keeps_silence_flat ... ok
+test timeline::media::tests::visible_tiles_only_cover_the_clip_and_the_view ... ok
+test timeline::model::tests::lane_height_follows_the_content_type_and_is_not_editable_state ... ok
+test timeline::model::tests::exact_frame_times_survive_every_project_rate ... ok
+test timeline::model::tests::mock_has_real_video_photos_music_and_narration ... ok
+test timeline::model::tests::mixed_video_and_image_lane_roundtrips_asset_kinds ... ok
+test timeline::model::tests::mock_has_every_lane_type_ordered_above_and_below_the_main_video ... ok
+test timeline::model::tests::playhead_snapping_uses_the_real_project_rate ... ok
+test timeline::model::tests::mock_clips_carry_real_content_and_sources ... ok
+test timeline::model::tests::tracks_of_the_same_type_share_one_height ... ok
+[mov,mp4,m4a,3gp,3g2,mj2 @ 0000021b3b470580] moov atom not found
+test timeline::model::tests::project_roundtrip_keeps_exact_time_source_speed_and_empty_tracks ... ok
+test timeline::tests::a_drag_targets_the_material_centre_not_the_pointer ... ok
+test timeline::tests::a_clip_dragged_into_another_region_opens_a_lane_at_its_own_boundary ... ok
+test timeline::tests::a_horizontal_main_track_move_creates_nothing ... ok
+test timeline::tests::a_centre_exactly_on_the_main_bottom_edge_creates_the_lane ... ok
+test timeline::media::tests::missing_media_is_reported_once_and_never_crashes ... ok
+test timeline::tests::a_clip_can_be_dropped_inside_the_right_hand_tail ... ok
+test timeline::tests::a_main_clip_dragged_down_opens_the_line_above_main ... ok
+test project_session::tests::unreadable_demo_media_finishes_without_results ... ok
+test timeline::tests::a_text_clip_creates_a_subtitle_lane_in_the_top_region ... ok
+test timeline::tests::a_video_with_embedded_audio_uses_the_same_controls ... ok
+test timeline::tests::a_pointer_inside_a_lane_never_inserts ... ok
+test timeline::tests::a_same_lane_move_draws_no_insertion_seam ... ok
+test timeline::media::tests::vfr_interval_metadata_is_half_open_and_bounded ... ok
+test timeline::tests::a_new_lane_drop_draws_only_the_line_and_the_clip ... ok
+test timeline::tests::a_small_move_inside_a_lane_creates_no_track ... ok
+test timeline::tests::a_new_lane_drag_keeps_the_preview_on_the_pointer ... ok
+test timeline::tests::clip_labels_stick_to_the_visible_left_edge_and_off_the_panel ... ok
+test timeline::tests::clip_labels_use_frame_timecode_without_decimals ... ok
+test timeline::tests::an_activated_line_survives_an_illegal_drop ... ok
+test timeline::tests::delete_key_keeps_gap_tracks_and_assets_and_is_one_undo_entry ... ok
+test timeline::tests::an_impossible_target_does_not_commit ... ok
+test timeline::tests::an_in_region_cross_track_move_draws_no_line_but_tints_the_lane ... ok
+test timeline::tests::boundary_lines_persist_after_the_material_returns_inside ... ok
+test timeline::tests::creating_a_lane_is_one_undo_entry_and_survives_reopen ... ok
+test timeline::tests::disconnected_demo_probe_worker_stops_polling ... ok
+test timeline::tests::audio_controls_work_at_different_zooms ... ok
+test timeline::tests::drag_preview_follows_the_pointer_in_both_axes ... ok
+test timeline::tests::dragging_a_clip_to_another_compatible_track_changes_track_id ... ok
+test timeline::tests::dragging_a_clip_body_moves_it_as_one_engine_batch ... ok
+test timeline::tests::drag_preview_is_drawn_full_size_on_the_target_lane ... ok
+test timeline::tests::dragging_back_onto_main_is_an_ordinary_move ... ok
+test timeline::tests::dragging_far_outside_the_stack_creates_only_one_lane ... ok
+test timeline::tests::dragging_the_audio_waveform_body_moves_the_clip_not_the_volume ... ok
+test timeline::tests::dragging_the_left_and_right_diamonds_sets_fade_in_and_fade_out ... ok
+test timeline::tests::dragging_the_volume_node_updates_gain_waveform_and_undo_redo ... ok
+test timeline::tests::empty_timeline_has_no_content_and_no_scroll ... ok
+test timeline::tests::dropping_an_auxiliary_visual_clip_on_main_is_a_move_not_an_insert ... ok
+test timeline::tests::escape_cancels_a_move_preview ... ok
+test timeline::tests::escape_clears_the_activated_lines ... ok
+test timeline::tests::escape_restores_trim_preview ... ok
+test timeline::tests::final_overlap_is_resolved_by_push_atomically ... ok
+test timeline::tests::escape_cancels_a_new_lane_drag_without_creating_a_lane ... ok
+test timeline::tests::horizontal_zoom_does_not_change_track_heights ... ok
+test timeline::tests::illegal_insertion_above_main_is_refused ... ok
+test timeline::tests::lane_backgrounds_do_not_change_during_a_move ... ok
+test timeline::tests::keyboard_undo_redo_apply_to_clip_edits ... ok
+test timeline::tests::layout_aligns_ruler_and_canvas_over_the_control_column ... ok
+test timeline::tests::lane_rows_are_fixed_across_horizontal_scroll ... ok
+test timeline::tests::leaving_the_stack_above_creates_one_visual_lane_above_main ... ok
+test timeline::tests::left_trim_clamps_to_the_previous_clip ... ok
+test timeline::tests::left_trim_moves_start_and_source_in_with_speed ... ok
+test timeline::tests::legal_cross_track_move_commits_on_release ... ok
+test timeline::tests::locked_hidden_and_disabled_clips_cannot_be_split_or_deleted ... ok
+test timeline::tests::main_track_survives_becoming_empty ... ok
+test project_session::tests::demo_session_reads_media_headers_on_a_worker_without_history ... ok
+test timeline::tests::max_scroll_accounts_for_content_and_viewport ... ok
+test timeline::tests::horizontal_scroll_moves_the_handle_and_the_line_together ... ok
+test timeline::tests::max_zoom_scales_with_the_project_frame_rate ... ok
+test timeline::tests::multi_select_snap_keeps_relative_offsets ... ok
+test timeline::tests::move_hides_audio_controls_on_source_and_target_lanes ... ok
+test timeline::tests::multi_selection_moves_as_one_batch ... ok
+test timeline::tests::multi_selection_passes_through_a_transient_overlap_when_the_final_is_legal ... ok
+test timeline::tests::no_displacement_and_outside_pointer_do_not_commit ... ok
+test timeline::tests::muted_locked_and_disabled_audio_clips_cannot_be_edited ... ok
+test timeline::tests::occupied_lane_pushes_the_blocker_instead_of_inserting ... ok
+test timeline::tests::outward_trim_clamps_to_the_next_clip ... ok
+test timeline::tests::outward_trim_clamps_to_the_real_media_duration ... ok
+test timeline::tests::dragging_the_playhead_moves_the_handle_and_the_line_in_the_same_frame ... ok
+test timeline::tests::dragging_a_lane_edge_does_not_resize_it ... ok
+test project_session::tests::trim_dry_run_rejects_source_and_fade_violations ... ok
+test timeline::tests::outward_trim_without_a_probe_stops_at_the_edge_and_recovers_inward ... ok
+test timeline::tests::additive_marquee_keeps_the_existing_selection ... ok
+test timeline::tests::ctrl_click_adds_and_plain_click_collapses_the_selection ... ok
+test timeline::tests::pending_demo_probes_schedule_polls_and_stop_after_completion ... ok
+test timeline::tests::dragging_the_scrollbars_changes_the_scroll_offsets ... ok
+test timeline::tests::playhead_position_matches_time_and_scroll ... ok
+test timeline::tests::repeated_refreshes_preserve_track_order ... ok
+test timeline::tests::reclaiming_an_emptied_track_is_one_undo_entry ... ok
+test timeline::tests::right_trim_shortens_and_commits_one_command ... ok
+test timeline::tests::right_trim_stops_at_one_frame_and_zero_trim_is_ignored ... ok
+test timeline::tests::same_lane_horizontal_drag_never_inserts ... ok
+test timeline::tests::selection_is_pruned_when_a_track_becomes_locked_or_hidden ... ok
+test timeline::tests::region_boundaries_are_gaps_of_the_region_not_viewport_edges ... ok
+test timeline::tests::snap_move_targets_other_clip_edges ... ok
+test timeline::tests::hover_distinguishes_body_and_real_edges_but_not_viewport_edges ... ok
+test timeline::tests::snap_at_max_zoom_keeps_the_eight_point_radius ... ok
+test timeline::tests::locked_hidden_and_disabled_clips_are_not_selectable ... ok
+test timeline::tests::snap_move_to_playhead_previews_commits_and_undoes ... ok
+test timeline::tests::snap_off_mid_drag_and_pointer_leave_clear_the_guide ... ok
+test timeline::tests::snap_off_restores_free_move_and_escape_clears_the_guide ... ok
+test timeline::tests::snap_move_works_at_every_project_rate ... ok
+test timeline::tests::snap_radius_is_constant_in_screen_space_across_zoom ... ok
+test timeline::tests::snap_radius_boundary_is_seven_nine_eight_and_eight_one_points ... ok
+test timeline::tests::snap_skips_an_illegal_nearest_target_for_the_next_legal_one ... ok
+test timeline::tests::split_real_cfr_and_vfr_keeps_source_sampling_continuous ... ignored, needs the pinned FFmpeg DLLs and generated fixtures (run with --ignored)
+test timeline::tests::split_selected_clips_at_playhead_is_one_undo_entry ... ok
+test timeline::tests::the_canvas_reserves_scrollable_room_after_the_last_material ... ok
+test timeline::tests::split_and_delete_are_frame_exact_at_every_rate ... ok
+test timeline::tests::snap_state_tracks_pointer_motion_inside_one_frame_without_repeating_dry_runs ... ok
+test timeline::tests::the_stack_reserves_a_blank_operation_band_top_and_bottom ... ok
+test timeline::tests::the_top_region_boundary_includes_presentation_lanes ... ok
+test timeline::tests::the_zoom_slider_covers_the_whole_scale ... ok
+test timeline::tests::timeline_frames_install_demo_media_probes ... ignored, needs the pinned FFmpeg DLLs and assets/demo (run with --ignored)
+test timeline::tests::tick_steps_grow_when_zoomed_out ... ok
+test timeline::tests::timeline_without_demo_probe_jobs_never_schedules_polls ... ok
+test timeline::tests::the_main_down_line_stays_above_main_while_over_the_audio_region ... ok
+test timeline::tests::toolbar_split_and_delete_buttons_edit_the_selection ... ok
+test timeline::tests::toolbar_undo_redo_buttons_follow_engine_history ... ok
+test timeline::tests::marquee_selects_a_region_and_escape_clears ... ok
+test project_session::tests::audio_edit_is_one_engine_history_entry_and_survives_reopen ... ok
+test timeline::tests::trim_snaps_to_playhead_and_other_clip_edges ... ok
+test timeline::tests::trim_survives_pointer_leave_and_reentry_and_never_commits_outside ... ok
+test timeline::tests::trimmed_real_cfr_media_keeps_thumbnails_source_in_and_export_frames_aligned ... ignored, needs the pinned FFmpeg DLLs and generated fixtures (run with --ignored)
+test timeline::tests::trimmed_real_vfr_media_keeps_thumbnails_source_in_and_export_frames_aligned ... ignored, needs the pinned FFmpeg DLLs and generated fixtures (run with --ignored)
+test timeline::tests::undo_shortcut_cancels_a_live_trim_preview ... ok
+test timeline::tests::user_created_track_survives_becoming_empty ... ok
+test timeline::tests::video_and_image_share_a_visual_lane ... ok
+test timeline::tests::trims_can_extend_outward_within_the_source ... ok
+test project_session::tests::failed_save_leaves_dirty_set ... ok
+test timeline::tests::view_start_and_zoom_follow_the_scroll ... ok
+test timeline::tests::trim_keeps_the_two_frame_and_one_frame_steps_at_every_rate ... ok
+test timeline::tests::wheel_zoom_keeps_the_time_under_the_pointer ... ok
+test timeline::tests::zoom_controls_are_right_aligned_and_compact ... ok
+test project_session::tests::insert_track_and_move_is_one_undo_entry_and_survives_reopen ... ok
+test timeline::tests::video_image_text_and_audio_move_on_their_tracks ... ok
+test timeline::tests::video_image_text_and_audio_trim_on_their_tracks ... ok
+test timeline::tests::ruler_interaction_snaps_the_playhead_to_a_frame ... ok
+test project_session::tests::a_transform_commit_is_one_undo_entry_and_persists ... ok
+test project_session::tests::move_survives_save_reopen_and_undo_redo ... ok
+test timeline::tests::scrolling_to_the_right_shows_the_last_clip_completely ... ok
+test timeline::tests::scrolling_to_the_bottom_shows_the_last_lane_completely ... ok
+test timeline::tests::playhead_handle_and_line_share_one_x_across_scroll_and_zoom ... ok
+test timeline::tests::resizing_keeps_the_playhead_mapped_to_its_time ... ok
+test project_session::tests::trim_survives_save_reopen_and_undo_redo ... ok
+test timeline::tests::presentation_lanes_are_never_drop_targets ... ok
+test timeline::tests::wheel_scroll_to_the_bottom_is_clamped_by_the_painted_viewport ... ok
+test timeline::tests::toolbar_zoom_keeps_the_playhead_pixel ... ok
+test timeline::tests::the_fixed_column_swallows_clicks_on_clips_scrolled_beneath_it ... ok
+test timeline::tests::toolbar_zoom_controls_change_the_zoom ... ok
+test project_session::tests::split_and_delete_survive_save_reopen_and_undo_redo ... ok
+test project_session::tests::undo_and_redo_are_persisted_to_the_container ... ok
+test shell::tests::dragging_the_vertical_splitter_resizes_the_left_panel ... ok
+test player::tests::a_canvas_drag_previews_and_commits_one_transform ... ok
+test player::tests::the_selection_geometry_has_hit_testable_handles ... ok
+test player::tests::selecting_a_timeline_clip_creates_a_canvas_selection ... ok
+test player::tests::escape_cancels_a_canvas_drag_without_committing ... ok
+
+test result: ok. 224 passed; 0 failed; 14 ignored; 0 measured; 0 filtered out; finished in 1.42s
+
+     Running unittests src\lib.rs (target\debug\build\arc-audio/fa92e1092f29edae\out\arc_audio-fa92e1092f29edae.exe)
+
+running 5 tests
+test tests::video_track_embedded_audio_is_mixed ... ok
+test tests::positions_gain_pan_fades_speed ... ok
+test tests::fade_out_reaches_silence_at_the_clip_end ... ok
+test tests::wav_writer_header ... ok
+test tests::block_size_independent_parity ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running unittests src\lib.rs (target\debug\build\arc-cli/1a9e62805bfeca1f\out\arc_cli-1a9e62805bfeca1f.exe)
+
+running 4 tests
+test media::tests::device_namespaces_are_rejected_but_unc_is_not ... ok
+test media::tests::scheme_detection_distinguishes_drive_letters ... ok
+test media::tests::unc_and_verbatim_paths_are_stored_as_plain_paths ... ok
+test media::tests::relative_paths_stay_relative ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\main.rs (target\debug\build\arc-cli/f1e94776e9e0332e\out\arcline_cli-f1e94776e9e0332e.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\cli.rs (target\debug\build\arc-cli/6a26a8e81ee3d93e\out\cli-6a26a8e81ee3d93e.exe)
+
+running 6 tests
+test render_help_and_parse_offer_the_same_codecs ... ok
+test usage_and_frame_rate_errors ... ok
+test new_refuses_existing_project_and_overwrite_opts_in ... ok
+test render_without_a_usable_hevc_encoder_reports_no_encoder ... ok
+test new_apply_describe_timeline_undo ... ok
+test apply_checks_client_imports_and_rejects_urls ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.03s
+
+     Running tests\preview.rs (target\debug\build\arc-cli/a783b74bd0596a26\out\preview-a783b74bd0596a26.exe)
+
+running 19 tests
+test a_live_transform_override_changes_the_preview_but_not_the_document ... ok
+test half_quality_titles_keep_the_same_frame_fraction ... ok
+test export_uses_the_same_displayed_source_frame_as_preview ... ok
+test cache_eviction_respects_the_byte_budget ... ok
+test half_quality_decodes_the_source_at_native_size ... ok
+test half_quality_halves_the_frame ... ok
+test changing_an_asset_path_reopens_the_decoder ... ok
+test no_sequence_is_a_typed_error ... ok
+test odd_size_half_quality_floors ... ok
+test preview_frame_matches_the_export ... ok
+test out_of_range_frame_is_a_typed_error ... ok
+test preview_matches_the_export_with_two_layers ... ok
+test preview_uses_the_displayed_source_frame_at_project_rate_mismatch ... ok
+test quality_switch_reuses_cached_sources ... ok
+test repairing_the_file_at_the_same_path_is_picked_up ... ok
+test repeated_frames_are_cache_hits_and_steps_decode_once ... ok
+test set_project_keeps_the_engine_usable ... ok
+test title_clips_are_rendered_as_visible_text ... ok
+test unavailable_asset_warns_and_renders_the_background ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.25s
+
+     Running tests\preview_benchmark.rs (target\debug\build\arc-cli/cae81730223b1e15\out\preview_benchmark-cae81730223b1e15.exe)
+
+running 1 test
+test preview_benchmark_1080p_4_tracks_8_effects ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.30s
+
+     Running tests\preview_scheduler.rs (target\debug\build\arc-cli/1810f4a2fc72b851\out\preview_scheduler-1810f4a2fc72b851.exe)
+
+running 7 tests
+test project_snapshot_and_live_override_reach_the_source ... ok
+test shutdown_and_drop_leave_no_running_worker ... ok
+test slow_render_does_not_block_the_newest ... ok
+test rapid_requests_render_only_the_latest ... ok
+test settling_after_scrub_renders_full_quality ... ok
+test backpressure_keeps_a_single_pending_request ... ok
+test cancel_drops_pending_and_in_flight_results ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.41s
+
+     Running tests\preview_transport.rs (target\debug\build\arc-cli/80d2f929a9f40197\out\preview_transport-80d2f929a9f40197.exe)
+
+running 13 tests
+test seeking_clamps_to_the_sequence ... ok
+test playing_from_the_last_frame_restarts_at_zero ... ok
+test pause_stops_the_playhead ... ok
+test the_first_frame_is_requested_and_displayed ... ok
+test a_pending_frame_is_reported_until_it_arrives ... ok
+test playing_advances_by_elapsed_time ... ok
+test set_project_pushes_the_snapshot_and_recomposes ... ok
+test seeking_requests_the_target_and_displays_it ... ok
+test revisiting_a_cached_frame_does_not_recompose ... ok
+test invalidate_forces_a_fresh_composition_of_the_current_frame ... ok
+test forcing_full_quality_never_requests_half_frames ... ok
+test playback_composes_full_quality_but_scrubbing_stays_half ... ok
+test settle_upgrade_replaces_the_scrub_frame ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+     Running tests\render_e2e.rs (target\debug\build\arc-cli/76e635416bb15b3b\out\render_e2e-76e635416bb15b3b.exe)
+
+running 7 tests
+test dnxhd_exports_are_decodable ... ok
+test mixed_media_export_survives_an_unreadable_asset ... ok
+test render_is_frame_exact_with_audio ... ok
+test audio_edits_change_exported_audio ... ok
+test hevc_exports_are_decodable_and_match_the_spec ... ok
+test av1_and_prores_exports_are_decodable ... ok
+test render_range_and_h264 ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.33s
+
+     Running tests\rpc.rs (target\debug\build\arc-cli/049d6373347bc96f\out\rpc-049d6373347bc96f.exe)
+
+running 4 tests
+test apply_checks_client_imports_and_rejects_urls ... ok
+test session_semantics ... ok
+test create_refuses_locked_and_existing_projects ... ok
+test render_job_runs_out_of_process ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.45s
+
+     Running unittests src\lib.rs (target\debug\build\arc-core/e28e740cff214006\out\arc_core-e28e740cff214006.exe)
+
+running 16 tests
+test ids::tests::parse_and_generate ... ok
+test time::tests::df_vectors_2997 ... ok
+test store::tests::lock_errors_distinguish_a_held_lock_from_a_permission_problem ... ok
+test model::tests::params_eval ... ok
+test time::tests::normalizes ... ok
+test time::tests::df_vectors_5994 ... ok
+test model::tests::json_round_trip_and_hash_stable ... ok
+test time::tests::frame_at_rounding ... ok
+test time::tests::frame_rate_parsing ... ok
+test time::tests::ndf_vectors ... ok
+test time::tests::overflow_detected ... ok
+test time::tests::sample_mapping ... ok
+test time::tests::serde_forms ... ok
+test time::tests::timecode_rejections ... ok
+test time::tests::arithmetic_exact ... ok
+test time::tests::exhaustive_round_trip_24h ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.73s
+
+     Running tests\engine.rs (target\debug\build\arc-core/ea81df62bad3d227\out\engine-ea81df62bad3d227.exe)
+
+running 20 tests
+test clients_cannot_send_internal_restore ... ok
+test add_clip_and_describe_state ... ok
+test rollback_unconfirmed_restores_last_acknowledged_state ... ok
+test sequence_resolution_changes_and_undo_restores_it ... ok
+test impossible_sequence_resolutions_are_refused ... ok
+test batches_are_atomic_and_errors_carry_paths ... ok
+test stale_revision_dry_run_idempotency ... ok
+test control_and_takeover ... ok
+test removing_a_locked_track_is_refused ... ok
+test speed_not_one_clips_split_and_trim_at_any_frame ... ok
+test install_asset_probes_is_metadata_only_and_validated ... ok
+test replayed_redo_does_not_leave_a_phantom_redo ... ok
+test effects_validate_against_manifest ... ok
+test undo_redo_restore_exact_state ... ok
+test replay_reproduces_revisions ... ok
+test outward_trim_requires_a_known_media_duration ... ok
+test rejects_overlap_and_off_boundary_and_unknowns ... ok
+test trim_split_ripple_and_transitions ... ok
+test split_preserves_media_audio_keyframes_and_transitions ... ok
+test split_and_delete_reject_invalid_batches_atomically ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\journal.rs (target\debug\build\arc-core/4f7aa4eb05737903\out\journal-4f7aa4eb05737903.exe)
+
+running 9 tests
+test crc32c_known_vector ... ok
+test corruption_is_detected ... ok
+test default_mode_group_flush_failure_marks_failed ... ok
+test durable_mode_syncs_every_record_and_fails_on_sync_error ... ok
+test failed_truncate_leaves_a_tail_that_decode_rejects ... ok
+test failure_mid_record_truncates_to_record_start ... ok
+test partial_writes_complete ... ok
+test round_trip_many_records ... ok
+test torn_tail_at_every_offset_is_rejected_cleanly ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\property.rs (target\debug\build\arc-core/68bc9be48c0c0e3d\out\property-68bc9be48c0c0e3d.exe)
+
+running 1 test
+test apply_undo_redo_round_trips ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.35s
+
+     Running tests\recovery.rs (target\debug\build\arc-core/144ea5a5bb2badd4\out\recovery-144ea5a5bb2badd4.exe)
+
+running 7 tests
+test create_over_locked_project_is_refused_without_touching_it ... ok
+test foreign_higher_snapshot_does_not_discard_the_matching_journal ... ok
+test torn_tail_and_replay_rejection_keep_separate_evidence ... ok
+test create_refuses_existing_project_unless_overwrite ... ok
+test rejected_replay_record_does_not_lose_later_edits ... ok
+test create_does_not_resurrect_a_stale_sidecar ... ok
+test snapshots_from_another_project_are_ignored ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.13s
+
+     Running tests\store.rs (target\debug\build\arc-core/fe533521b015a037\out\store-fe533521b015a037.exe)
+
+running 9 tests
+test forced_kill_child ... ignored, spawned by forced_kill_recovery
+test future_schema_is_refused ... ok
+test container_round_trip_and_checksum ... ok
+test second_open_is_locked ... ok
+test snapshot_rotation_publishes_after_the_journal_opens ... ok
+test acknowledgement_and_notifications ... ok
+test create_edit_save_reopen ... ok
+test torn_journal_tail_is_discarded_and_kept_for_support ... ok
+test forced_kill_recovery ... ok
+
+test result: ok. 8 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.01s
+
+     Running unittests src\lib.rs (target\debug\build\arc-media/583c019bd70c0c31\out\arc_media-583c019bd70c0c31.exe)
+
+running 13 tests
+test encode::tests::help_lists_every_parsable_codec_name ... ok
+test encode::tests::hevc_candidates_are_hardware_only_and_the_error_names_them ... ok
+test libav::tests::runtime_check_accepts_the_pinned_build ... ok
+test libav::tests::runtime_check_refuses_major_minor_and_licence_mismatches ... ok
+test paths::tests::local_absolute_accepts_drive_and_unc_only ... ok
+test paths::tests::verbatim_prefixes_keep_drive_and_unc_paths_local ... ok
+test probe::tests::decimal_and_rational_parsing ... ok
+test libav::tests::implausible_dimensions_are_refused ... ok
+test probe::tests::maps_ffprobe_json ... ok
+test tools::tests::parses_tool_version_tokens ... ok
+test probe::tests::decode_shortfall_gates_video_frames_and_audio_output_time ... ok
+test paths::tests::file_url_requires_an_existing_local_file ... ok
+test fixtures::tests::counter_round_trip_in_memory ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\audio_anchor.rs (target\debug\build\arc-media/ecdcfa7263455803\out\audio_anchor-ecdcfa7263455803.exe)
+
+running 2 tests
+test opus_decodes_identically_from_ogg_and_mkv ... ok
+test audio_seeks_land_on_the_continuous_sample ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+
+     Running tests\audio_blocks.rs (target\debug\build\arc-media/18e71e3dcd6d7cc1\out\audio_blocks-18e71e3dcd6d7cc1.exe)
+
+running 2 tests
+test resampled_audio_survives_the_block_pattern ... ok
+test lossless_and_native_rate_audio_survive_the_block_pattern ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.51s
+
+     Running tests\decode.rs (target\debug\build\arc-media/30d40d026eba0fd6\out\decode-30d40d026eba0fd6.exe)
+
+running 4 tests
+test displayed_at_is_interval_based_and_seek_bias_is_documented ... ok
+test audio_decode_is_sample_addressed ... ok
+test frame_accurate_random_sequential_and_backward_access ... ok
+test import_check_classifies_media ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.47s
+
+     Running tests\differential.rs (target\debug\build\arc-media/16435c9d831dd577\out\differential-16435c9d831dd577.exe)
+
+running 1 test
+test corpus_differential ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\malformed.rs (target\debug\build\arc-media/d19de60a2bb0bcd6\out\malformed-d19de60a2bb0bcd6.exe)
+
+running 1 test
+[matroska,webm @ 000001f3c32f9440] EBML header parsing failed
+[matroska,webm @ 000001f3c32f9440] EBML header parsing failed
+[mov,mp4,m4a,3gp,3g2,mj2 @ 000001f3c32f9440] moov atom not found
+[mov,mp4,m4a,3gp,3g2,mj2 @ 000001f3c32f9440] moov atom not found
+[matroska,webm @ 000001f3c32f9440] File ended prematurely
+[matroska,webm @ 000001f3c32f9440] File ended prematurely
+[matroska,webm @ 000001f3c32f9440] File ended prematurely
+[matroska,webm @ 000001f3c32f9440] File ended prematurely
+[matroska,webm @ 000001f3c32f9440] File ended prematurely
+[matroska,webm @ 000001f3c32f9440] File ended prematurely
+[matroska,webm @ 000001f3c32f9440] File ended prematurely
+[matroska,webm @ 000001f3c32f9440] File ended prematurely
+[matroska,webm @ 000001f3c32f9440] 0x00 at pos 0 (0x0) invalid as first byte of an EBML number
+[matroska,webm @ 000001f3c32f9440] EBML header parsing failed
+[matroska,webm @ 000001f3c32f9440] 0x00 at pos 0 (0x0) invalid as first byte of an EBML number
+[matroska,webm @ 000001f3c32f9440] EBML header parsing failed
+[matroska,webm @ 000001f3c32f9440] Found unknown-length element with ID 0xFF at pos. 0x0 for which no syntax for parsing is available.
+[matroska,webm @ 000001f3c32f9440] EBML header parsing failed
+[matroska,webm @ 000001f3c32f9440] Found unknown-length element with ID 0xFF at pos. 0x0 for which no syntax for parsing is available.
+[matroska,webm @ 000001f3c32f9440] EBML header parsing failed
+[mov,mp4,m4a,3gp,3g2,mj2 @ 000001f3c32f9440] moov atom not found
+[mov,mp4,m4a,3gp,3g2,mj2 @ 000001f3c32f9440] moov atom not found
+test malformed_media_is_refused_with_a_structured_error ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.31s
+
+     Running tests\param_change.rs (target\debug\build\arc-media/f9b7d79f1590b495\out\param_change-f9b7d79f1590b495.exe)
+
+running 2 tests
+test audio_channel_change_is_resampled_safely ... ok
+test resolution_change_is_scaled_to_the_reported_size ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.85s
+
+     Running tests\paths.rs (target\debug\build\arc-media/087b1c8430b6e3e1\out\paths-087b1c8430b6e3e1.exe)
+
+running 2 tests
+test decoder_refuses_non_local_paths_before_io ... ok
+test decoder_opens_local_paths_with_spaces_and_non_ascii ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.49s
+
+     Running tests\quarantine.rs (target\debug\build\arc-media/0d156cf307ed4738\out\quarantine-0d156cf307ed4738.exe)
+
+running 1 test
+test quarantine_covers_crash_hang_and_garbage_and_the_process_survives ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 44.75s
+
+     Running tests\runtime.rs (target\debug\build\arc-media/755307e533576d39\out\runtime-755307e533576d39.exe)
+
+running 3 tests
+test runtime_identity_matches_the_pinned_package ... ok
+Svt[info]: -------------------------------------------
+Svt[info]: SVT [version]:	SVT-AV1 Encoder Lib v4.3.0
+Svt[info]: SVT [build]  :	GCC 16.2.0	 64 bit
+Svt[info]: -------------------------------------------
+Svt[info]: Level of Parallelism: 6
+Svt[info]: Number of PPCS 305
+Svt[info]: [asm level on system : up to avx2]
+Svt[info]: [asm level selected : up to avx2]
+Svt[info]test tools_are_verified_and_the_encoder_set_is_the_shipped_one ... ok
+: -------------------------------------------
+Svt[info]: SVT [config]: main profile	tier Main	level (auto)
+Svt[info]: SVT [config]: width / height / fps numerator / fps denominator 		: 320 / 184 / 30 / 1
+Svt[info]: SVT [config]: bit-depth / color format 					: 8 / YUV420
+Svt[info]: SVT [config]: preset / tune / pred struct 					: 8 / PSNR / random access
+Svt[info]: SVT [config]: gop size / mini-gop size / key-frame type 			: 161 / 32 / key frame
+Svt[info]: SVT [config]: BRC mode / rate factor 					: CRF / 35.00 
+Svt[info]: SVT [config]: AQ mode / Variance Boost 					: 2 / 0
+Svt[info]: SVT [config]: sharpness / luminance-based QP bias 				: 0 / 0
+Svt[info]: SVT [config]: QP scale compress strength 					: 0
+Svt[info]: -------------------------------------------
+test libsvtav1_encodes_and_the_result_decodes ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+
+     Running tests\seek_accuracy.rs (target\debug\build\arc-media/91d26c3ca74aa7d4\out\seek_accuracy-91d26c3ca74aa7d4.exe)
+
+running 4 tests
+test mpeg2_open_gop_in_mkv_is_frame_exact ... ok
+test mpeg4_part2_in_mp4_with_bframes_is_frame_exact ... ok
+test h264_with_bframes_returns_the_sequential_frame ... ok
+test mpeg2_ts_with_non_zero_start_is_frame_exact ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s
+
+     Running unittests src\lib.rs (target\debug\build\arc-render/4d501d61d5362519\out\arc_render-4d501d61d5362519.exe)
+
+running 20 tests
+test geometry::tests::a_wide_title_is_capped_to_the_frame_width ... ok
+test geometry::tests::a_screen_drag_maps_to_the_documents_normalized_position ... ok
+test builtin::tests::manifests_are_consistent ... ok
+test geometry::tests::anchor_pins_the_named_source_point_at_position ... ok
+test geometry::tests::a_clip_offset_composes_with_the_title_placement ... ok
+test geometry::tests::default_transform_fits_the_source_into_the_frame ... ok
+test geometry::tests::a_title_is_drawn_at_its_rasterised_size_in_the_lower_third ... ok
+test geometry::tests::portrait_source_is_letterboxed_not_stretched ... ok
+test geometry::tests::position_scale_anchor_and_rotation_compose ... ok
+test geometry::tests::source_box_is_known_only_for_media_with_a_size_or_for_titles ... ok
+test geometry::tests::title_pixel_height_scales_with_the_canvas ... ok
+test geometry::tests::title_styles_pick_a_vertical_band ... ok
+test geometry::tests::contains_respects_rotation ... ok
+test text::tests::the_font_chain_covers_latin_and_the_demo_titles ... ok
+test geometry::tests::degenerate_inputs_do_not_produce_nan ... ok
+test text::tests::empty_and_whitespace_titles_produce_no_image ... ok
+test text::tests::larger_sizes_produce_larger_images ... ok
+test text::tests::rasterizing_text_produces_visible_glyph_coverage ... ok
+test text::tests::rendering_is_deterministic ... ok
+test text::tests::glyph_interiors_reach_full_alpha ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\plan.rs (target\debug\build\arc-render/d5f42cd323583927\out\plan-d5f42cd323583927.exe)
+
+running 2 tests
+test plans_sources_transitions_and_effects ... ok
+test subtitle_tracks_composite_above_video_layers ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\render.rs (target\debug\build\arc-render/c0a9285e50f7ed92\out\render-c0a9285e50f7ed92.exe)
+
+running 5 tests
+test color_correct_matches_cpu_reference ... ok
+test every_builtin_effect_runs_or_is_reported ... ok
+test layer_opacity_and_cross_dissolve_mix_in_linear_light ... ok
+test passthrough_is_faithful_and_deterministic ... ok
+test transform_scale_and_position ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.89s
+
+   Doc-tests arc_audio
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arc_cli
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arc_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arc_media
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arc_render
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

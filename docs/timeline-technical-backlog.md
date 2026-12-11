@@ -88,7 +88,8 @@ continuously busy loop.
 
 ## T5 — Track z-order is inverted between the timeline UI and the compositor
 
-**Status:** open. **Priority:** medium/high (affects the preview picture). Found 2026-12-08.
+**Status:** fixed 2026-12-11 (commit `a3bee30`). **Priority:** medium/high (affects the preview
+picture). Found 2026-12-08.
 
 `docs/02 §1/§3.2` defines `sequence.tracks` as ordered **bottom→top**, with z-order by index
 (higher composites on top). `TimelineModel::mock()`/`to_project` push lanes in the visual
@@ -99,10 +100,12 @@ still `mountain_lake` never appears: the plan has the correct three layers
 
 This predates the player work (identical at `HEAD`) and is not caused by the uncommitted branch.
 
-**Fix direction:** reverse the video-track order when converting the view to a document (or keep
-the document order and reverse the timeline presentation), then add a plan test asserting that
-Images and B-roll composite above the main video. Re-run the dynamic-track insertion and move
-tests, which assume the current index order.
+**Resolution (2026-12-11):** `to_project` now pushes core tracks bottom→top (reverse of the view),
+`from_project`/`from_project_parts` mirror that reverse, and `NewTrack::core_index` counts the core
+lanes *below* the visual gap (0 = bottom, per `TrackAdd.index`). Regression test
+`mock_converts_to_bottom_to_top_core_order_so_upper_lanes_composite_on_top` asserts main < B-roll <
+Images in core order and that the planned image layer draws after the main video. Confirmed in the
+Release build: at 8.1 s the `mountain_lake` still now composites above the city-street main video.
 
 ## T3 — Move decoder header probing off the UI thread
 

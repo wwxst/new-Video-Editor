@@ -1121,8 +1121,13 @@ mod tests {
         let project = reopened.project();
         let mapped =
             crate::timeline::model::TimelineModel::from_project(&project, reopened.media_root());
-        assert_eq!(mapped.tracks[0].clips[0].id, Some(clip_id));
-        assert_eq!(mapped.tracks[0].clips[0].audio, edit);
+        let mapped_clip = mapped
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .find(|c| c.id == Some(clip_id.clone()))
+            .expect("clip maps back");
+        assert_eq!(mapped_clip.audio, edit);
         assert!(mapped.tracks.iter().any(|track| track.main));
         let _ = std::fs::remove_file(path);
     }

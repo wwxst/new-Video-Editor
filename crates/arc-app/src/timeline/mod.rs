@@ -273,8 +273,9 @@ struct MoveDrag {
 /// A lane to be created because the pointer left the track stack during a move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct NewTrack {
-    /// Insertion index in the **core** track list, as `TrackAdd.index` expects. The view copies the
-    /// core order unchanged (top lane first), so this equals the number of core lanes above the gap.
+    /// Insertion index in the **core** track list, as `TrackAdd.index` expects (0 = bottom, as
+    /// `docs/02 §3.2` orders tracks bottom→top). The view lists lanes top→bottom, so a new lane at
+    /// view gap `g` among `n` core lanes goes to core index `n - g` (the core lanes *below* it).
     core_index: usize,
     /// Lane kind the new track will have.
     kind: model::TrackKind,
@@ -480,7 +481,9 @@ fn insertion_at(tracks: &[model::Track], zone: Zone, gap: usize) -> Option<NewTr
     if gap < first_core_gap || gap > tracks.len() {
         return None;
     }
-    let core_index = tracks[..gap].iter().filter(|t| is_core_lane(t)).count();
+    // Number of core lanes below the visual gap = how many core lanes sit at view index >= gap.
+    // `TrackAdd.index` counts from the bottom (docs/02 §3.2), which is exactly this count.
+    let core_index = tracks.iter().skip(gap).filter(|t| is_core_lane(t)).count();
     Some(NewTrack {
         core_index,
         kind: zone.lane_kind(),
@@ -819,13 +822,15 @@ impl Timeline {
         project: arc_core::model::Project,
         ids: Vec<Vec<Option<ClipId>>>,
     ) -> Timeline {
+        // `to_project` pushes core tracks bottom→top while the view lists lanes top→bottom, so the
+        // core ids/kinds must be matched to view lanes in reverse.
         let track_ids: Vec<_> = project
             .sequence()
-            .map(|seq| seq.tracks.iter().map(|t| t.id.clone()).collect())
+            .map(|seq| seq.tracks.iter().rev().map(|t| t.id.clone()).collect())
             .unwrap_or_default();
         let core_kinds: Vec<_> = project
             .sequence()
-            .map(|seq| seq.tracks.iter().map(|t| t.kind).collect())
+            .map(|seq| seq.tracks.iter().rev().map(|t| t.kind).collect())
             .unwrap_or_default();
         let session =
             Some(ProjectSession::demo(project, std::path::Path::new(".")).expect("demo session"));
@@ -7918,10 +7923,13 @@ mod tests {
             bounds.bottom_gap, main_index,
             "the top block ends before the middle block"
         );
-        // A new subtitle lane at the upper boundary must be a core track inserted after the
-        // presentation lanes, never before them.
+        // A new subtitle lane at the upper boundary must be a core track inserted above main,
+        // never below it. With one core lane (main at bottom) that is core index 1.
         let new_track = insertion_at(tracks, Zone::Top, bounds.top_gap).expect("insertion");
-        assert_eq!(new_track.core_index, 0, "the first core insertion index");
+        assert_eq!(
+            new_track.core_index, 1,
+            "the subtitle lane is inserted above main in bottom→top core order"
+        );
         assert!(
             tracks[..bounds.top_gap]
                 .iter()

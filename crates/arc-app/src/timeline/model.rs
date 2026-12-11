@@ -409,13 +409,16 @@ impl TimelineModel {
 
     /// Build the presentation lanes from the live project.
     /// needs for commands; nothing in this model is written back except through the Engine.
+    ///
+    /// Core tracks are stored bottom→top (`docs/02 §1`); the view lists lanes top→bottom, so the
+    /// conversion iterates the active sequence in reverse.
     pub fn from_project(project: &Project, media_root: &Path) -> TimelineModel {
         let Some(sequence) = project.sequence() else {
             return TimelineModel::empty();
         };
         let mut tracks = Vec::new();
         let mut duration = 0.0f64;
-        for source in &sequence.tracks {
+        for source in sequence.tracks.iter().rev() {
             let kind = match source.kind {
                 CoreTrackKind::Audio => TrackKind::Audio,
                 CoreTrackKind::Subtitle => TrackKind::Text,
@@ -499,6 +502,12 @@ impl TimelineModel {
 
     /// Convert the demo presentation model into a real Project for the in-memory demo session.
     /// The returned IDs are parallel to `tracks`/`clips`; unsupported content becomes a title clip.
+    ///
+    /// The view lists lanes top→bottom, but `docs/02 §1/§3.2` order `sequence.tracks` bottom→top
+    /// with z-order by index (higher composites on top). The core tracks are therefore pushed in
+    /// reverse: the top lane of the timeline becomes the last (highest) core track, so what the
+    /// user sees on top also composites on top. Getting this backwards made the main video cover
+    /// the image and B-roll lanes above it (T5).
     pub fn to_project(&self) -> (Project, Vec<Vec<Option<ClipId>>>) {
         let mut project = Project::new(
             "Arcline Demo",
@@ -508,12 +517,12 @@ impl TimelineModel {
         let seq_id = project.settings.sequence.clone();
         let sequence = project.sequences.get_mut(&seq_id).expect("sequence");
         let mut assets: std::collections::HashMap<String, AssetId> = Default::default();
-        let mut ids = Vec::with_capacity(self.tracks.len());
-        for track in &self.tracks {
+        let mut ids: Vec<Vec<Option<ClipId>>> = vec![Vec::new(); self.tracks.len()];
+        let mut core_tracks: Vec<CoreTrack> = Vec::with_capacity(self.tracks.len());
+        for (view_index, track) in self.tracks.iter().enumerate() {
             if matches!(track.kind(), Some(TrackKind::Effect | TrackKind::Sticker)) {
                 // These are presentation-only lanes until the project model has a real
                 // effect/sticker track representation.
-                ids.push(Vec::new());
                 continue;
             }
             let core_kind = match track.kind() {
@@ -611,8 +620,12 @@ impl TimelineModel {
                 });
                 track_ids.push(Some(id));
             }
+            ids[view_index] = track_ids;
+            core_tracks.push(core_track);
+        }
+        // Push bottom→top: the view's last core lane is the bottom of the stack.
+        for core_track in core_tracks.into_iter().rev() {
             sequence.tracks.push_back(core_track);
-            ids.push(track_ids);
         }
         (project, ids)
     }
@@ -1024,6 +1037,50 @@ mod tests {
         assert_eq!(
             snap_to_frame(0.5, FrameRate::Fps30),
             FrameRate::Fps30.time_of_frame(15).to_f64_lossy()
+        );
+    }
+
+    /// T5 regression: the view lists lanes top→bottom, but `sequence.tracks` must be bottom→top
+    /// (docs/02 §1/§3.2). Converting the mock to a project and planning a frame must therefore
+    /// composite the Images and B-roll lanes *above* the main video, not below it. Before the fix
+    /// the main video was pushed first and drew last, covering the stills.
+    #[test]
+    fn mock_converts_to_bottom_to_top_core_order_so_upper_lanes_composite_on_top() {
+        let model = TimelineModel::mock();
+        let (project, _) = model.to_project();
+        let frame = arc_render::plan::plan_frame(&project, 204); // 8.5 s at 24 fps
+        let order: Vec<String> = frame.iter().map(|layer| format!("{:?}", layer.track)).collect();
+
+        let seq = project.sequence().expect("sequence");
+        let index_of = |name: &str| {
+            seq.tracks
+                .iter()
+                .position(|t| t.name == name)
+                .unwrap_or_else(|| panic!("track {name} missing"))
+        };
+        // Core order: main video at the bottom, B-roll then Images above it.
+        assert!(
+            index_of("Main video") < index_of("B-roll"),
+            "B-roll must sit above the main video in core order"
+        );
+        assert!(
+            index_of("B-roll") < index_of("Images"),
+            "Images must sit above B-roll in core order"
+        );
+
+        // The planner keeps core order (bottom→top) and draws later layers on top, so the main
+        // video's layer must come before the image layer for the same frame.
+        let main_pos = frame
+            .iter()
+            .position(|l| l.track == seq.tracks[index_of("Main video")].id)
+            .expect("main layer");
+        let image_pos = frame
+            .iter()
+            .position(|l| l.track == seq.tracks[index_of("Images")].id)
+            .expect("image layer");
+        assert!(
+            main_pos < image_pos,
+            "the image lane must be drawn after (above) the main video: {order:?}"
         );
     }
 }

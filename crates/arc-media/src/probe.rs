@@ -237,10 +237,8 @@ fn decode_shortfall(
         return (frames == Some(0))
             .then_some("test decode produced no video frames (truncated or unreadable media)");
     }
-    let seek_us = seek
-        .map(|t| (t.to_f64_lossy() * 1_000_000.0) as i64)
-        .unwrap_or(0);
-    let duration_us = (duration.to_f64_lossy() * 1_000_000.0) as i64;
+    let seek_us = seek.map(arc_core::Time::to_micros_trunc).unwrap_or(0);
+    let duration_us = duration.to_micros_trunc();
     let expected_us = (duration_us - seek_us).clamp(0, 1_000_000);
     if expected_us < 100_000 {
         return None; // shorter than 0.1 s: not enough signal to judge

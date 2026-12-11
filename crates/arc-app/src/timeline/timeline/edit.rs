@@ -507,8 +507,7 @@ impl super::Timeline {
 
     /// Playhead snapped to the nearest project frame, as the exact time the Engine needs.
     fn playhead_frame_time(&self) -> Option<Time> {
-        let micros = (self.model.playhead.max(0.0) * 1_000_000.0).round() as i64;
-        let at = Time::new(micros, 1_000_000).ok()?;
+        let at = Time::from_secs_f64(self.model.playhead);
         let frame = self
             .model
             .frame_rate

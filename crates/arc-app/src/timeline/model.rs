@@ -115,10 +115,8 @@ impl Clip {
             name: name.to_string(),
             start,
             duration,
-            start_time: Time::new((start * 1_000_000.0).round() as i64, 1_000_000)
-                .unwrap_or(Time::ZERO),
-            duration_time: Time::new((duration * 1_000_000.0).round() as i64, 1_000_000)
-                .unwrap_or(Time::ZERO),
+            start_time: Time::from_secs_f64(start),
+            duration_time: Time::from_secs_f64(duration),
             source_in: Time::ZERO,
             speed: arc_core::Ratio::ONE,
             source: None,
@@ -674,8 +672,7 @@ pub const MAX_FRAME_PX: f32 = 200.0;
 /// The frame index is computed first, then converted back through [`FrameRate::time_of_frame`];
 /// 29.97/59.94 are never rounded to 30/60.
 pub fn snap_to_frame(seconds: f64, frame_rate: FrameRate) -> f64 {
-    let micros = (seconds.max(0.0) * 1_000_000.0).round() as i64;
-    let time = Time::new(micros, 1_000_000).unwrap_or(Time::ZERO);
+    let time = Time::from_secs_f64(seconds);
     let frame = frame_rate.frame_at(time, Round::Nearest).unwrap_or(0);
     frame_rate.time_of_frame(frame).to_f64_lossy()
 }
@@ -1041,7 +1038,10 @@ mod tests {
         let model = TimelineModel::mock();
         let (project, _) = model.to_project();
         let frame = arc_render::plan::plan_frame(&project, 204); // 8.5 s at 24 fps
-        let order: Vec<String> = frame.iter().map(|layer| format!("{:?}", layer.track)).collect();
+        let order: Vec<String> = frame
+            .iter()
+            .map(|layer| format!("{:?}", layer.track))
+            .collect();
 
         let seq = project.sequence().expect("sequence");
         let index_of = |name: &str| {

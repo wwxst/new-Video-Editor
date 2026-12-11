@@ -37,6 +37,9 @@ const WAVE_SAMPLE_RATE: u32 = 8_000;
 const DECODER_CAPACITY: usize = 3;
 /// Textures kept for video thumbnails (bounded GPU memory).
 const THUMB_CAPACITY: usize = 128;
+/// Failed source paths remembered before the failure map is cleared. An unreadable file is
+/// retried only when its fingerprint changes, so this is a bound on *distinct* bad sources.
+const MAX_FAILURES: usize = 128;
 const STILL_CAPACITY: usize = 8;
 const WAVE_CAPACITY: usize = 6;
 /// New decode requests accepted per UI frame, so a zoom-out burst cannot flood the worker.
@@ -547,7 +550,7 @@ impl MediaHub {
         vfr: bool,
     ) -> Option<ThumbVisual> {
         let request_time = time.to_f64_lossy();
-        let request_us = (request_time * 1_000_000.0).round() as u64;
+        let request_us = time.to_micros_trunc().max(0) as u64;
         let (key, request_time) = if vfr {
             // If a decoded interval already covers this project time, its actual PTS is the cache
             // key. Otherwise ask the worker once for this path and wait: a long VFR gap must not
@@ -884,7 +887,7 @@ impl MediaHub {
                     // the media). Skip it; the rest of the clip keeps its real thumbnails.
                     return;
                 }
-                if self.failures.len() >= 128 {
+                if self.failures.len() >= MAX_FAILURES {
                     self.failures.clear();
                 }
                 self.failures.insert(path, error);
@@ -1174,7 +1177,7 @@ fn decode_frame(
             arc_media::MediaError::EndOfStream => FrameError::EndOfStream,
             other => FrameError::Other(other.to_string()),
         })?;
-    let pts_us = (frame.time.to_f64_lossy() * 1_000_000.0).round().max(0.0) as u64;
+    let pts_us = frame.time.to_micros_trunc().max(0) as u64;
     let (width, height, rgba) = downscale(frame.rgba, frame.width, frame.height, THUMB_W, THUMB_H);
     Ok(DecodedFrame {
         width,

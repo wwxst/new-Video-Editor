@@ -168,14 +168,16 @@ impl Shell {
             ui.add_space(6.0);
             ui.label(egui::RichText::new(error).size(11.5).color(DIM));
             ui.add_space(10.0);
-            ui.label(
-                egui::RichText::new(
-                    "Nothing was changed on disk. A project open in another Arcline window must \
-                     be closed there first (one window per project).",
-                )
-                .size(10.0)
-                .color(DIM),
-            );
+            // The advice must match the failure: only a held lock can be cleared by closing the
+            // other window, and nothing on disk changed in either case.
+            let hint = if error.contains("open in another process") {
+                "Nothing was changed on disk. Close the other Arcline window that has this \
+                 project open (one window per project), then reopen it."
+            } else {
+                "Nothing was changed on disk. The file may be missing, not an Arcline project, \
+                 or unreadable."
+            };
+            ui.label(egui::RichText::new(hint).size(10.0).color(DIM));
             ui.add_space(10.0);
             if ui.button("Continue with the demo project").clicked() {
                 dismiss = true;

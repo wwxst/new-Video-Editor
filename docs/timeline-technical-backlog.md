@@ -1,7 +1,7 @@
 # Timeline technical backlog
 
 Living list for work that is intentionally outside the visual acceptance slices. Updated
-2026-12-08 after the player acceptance run (T2 closed, T5 opened).
+2026-12-12 after the engineering-quality pass (T3 closed; T5 fixed; module split done).
 
 ## T1 — VFR end-to-end verification (must do)
 
@@ -109,17 +109,25 @@ Release build: at 8.1 s the `mountain_lake` still now composites above the city-
 
 ## T3 — Move decoder header probing off the UI thread
 
-**Status:** open. **Priority:** medium/low.
+**Status:** **closed 2026-12-12** (commit `82c3c5d`). **Priority:** medium/low.
 
-`MediaHub::video_meta` opens a `VideoDecoder` once per source path to read width, height, duration,
-nominal rate and the VFR flag. No frame is decoded, but the first open happens on the UI thread and
-can cause a small hitch on slow storage.
+`MediaHub::video_meta` opened a `VideoDecoder` once per source path to read width, height, duration,
+nominal rate and the VFR flag; `has_audio` opened an `AudioDecoder`. No frame was decoded, but the
+first open happened inside the paint that first asked for the source, so a slow or network volume
+stalled the UI frame.
 
-**Acceptance**
+**Resolution.** The question is now a `Request::Probe` on the existing picture worker. The first
+paint reports "unknown" metadata (and keeps a video's audio strip reserved), the worker reads the
+header once, and the answer is cached for every later paint; a cached "unreadable" is never re-read.
+No file I/O happens on the UI thread. `MediaStats::probes` counts the requests.
+`source_headers_are_read_on_the_worker_not_the_ui_thread` drives the real worker with a counter MKV
+(rate, duration, audio presence) and asserts one probe for the path and none for cached answers.
 
-1. Probe stream metadata on the picture worker (or a dedicated probe worker) and cache the result.
-2. The painter asks only the cached metadata/request queue; no file I/O on the UI thread.
-3. Keep the one-open-per-path behaviour and the bounded failure cache.
+**Acceptance — all met**
+
+1. Header read on the picture worker, cached per path.
+2. The painter asks the cache/queue only; a first paint has no metadata rather than a blocking open.
+3. One open per path; the failure cache (`MAX_FAILURES`) is unchanged.
 
 ## Closed in the Phase 2 supplement
 

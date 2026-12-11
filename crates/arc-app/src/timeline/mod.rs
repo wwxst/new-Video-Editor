@@ -1278,6 +1278,40 @@ impl Timeline {
                     .color(Color32::from_rgb(0x8a, 0xc8, 0x8a)),
             );
         }
+        // A journal failure is a different condition from a checkpoint failure: the session is
+        // read-only, so the warning must not be hidden behind a retry that cannot succeed.
+        let sealed = self
+            .session
+            .as_ref()
+            .and_then(|s| s.borrow().sealed().map(str::to_string));
+        if let Some(message) = sealed {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(message)
+                    .size(9.0)
+                    .color(Color32::from_rgb(0xe0, 0x82, 0x72)),
+            );
+            return;
+        }
+        // The edit is journaled even when the checkpoint failed; say so, and offer the retry.
+        let checkpoint = self
+            .session
+            .as_ref()
+            .and_then(|s| s.borrow().checkpoint_error().map(str::to_string));
+        if let Some(message) = checkpoint {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "Saved to the journal; checkpoint failed: {message}"
+                ))
+                .size(9.0)
+                .color(Color32::from_rgb(0xd8, 0xb0, 0x62)),
+            );
+            if ui.button("Retry save").clicked() {
+                let _ = self.retry_save();
+            }
+            return;
+        }
         let Some(error) = self.project_error.clone() else {
             return;
         };

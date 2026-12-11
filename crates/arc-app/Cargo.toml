@@ -25,6 +25,11 @@ pollster.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+[dev-dependencies]
+# Test only: the session's journal-failure path (read-only degraded mode) is driven by a
+# fault-injecting journal file. Keeping it here means release builds of the app never enable it.
+arc-core = { path = "../arc-core", features = ["fault-injection"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 

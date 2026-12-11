@@ -151,6 +151,39 @@ impl Shell {
         self.timeline.close();
     }
 
+    /// One modal explaining why `--project` could not be opened. Returns true when dismissed.
+    ///
+    /// The app still starts with the demo timeline behind it: the point of the modal is that a
+    /// refused or unreadable project is *reported*, never silently replaced by the demo.
+    pub fn open_failure_modal(ctx: &egui::Context, error: &str) -> bool {
+        let mut dismiss = false;
+        egui::Modal::new(egui::Id::new("open-failure")).show(ctx, |ui| {
+            ui.set_max_width(520.0);
+            ui.label(
+                egui::RichText::new("The project could not be opened")
+                    .strong()
+                    .size(15.0)
+                    .color(TEXT),
+            );
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(error).size(11.5).color(DIM));
+            ui.add_space(10.0);
+            ui.label(
+                egui::RichText::new(
+                    "Nothing was changed on disk. A project open in another Arcline window must \
+                     be closed there first (one window per project).",
+                )
+                .size(10.0)
+                .color(DIM),
+            );
+            ui.add_space(10.0);
+            if ui.button("Continue with the demo project").clicked() {
+                dismiss = true;
+            }
+        });
+        dismiss
+    }
+
     /// Draw the four panels into the root UI of one frame.
     pub fn ui(&mut self, ui: &mut Ui) {
         let rect = ui.max_rect();

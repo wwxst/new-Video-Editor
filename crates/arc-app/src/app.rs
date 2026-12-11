@@ -79,6 +79,9 @@ pub struct App {
     workload: Workload,
     /// Four-panel editor shell (media / preview / inspector / timeline).
     shell: Shell,
+    /// Why `--project` could not be opened. Shown once in a modal so a refused (locked), missing or
+    /// corrupt project is never mistaken for a successfully opened demo.
+    open_error: Option<String>,
     /// Parent currently in use; cleared by pop-out.
     parent: Option<isize>,
     started: Instant,
@@ -103,11 +106,21 @@ impl std::fmt::Debug for App {
 
 impl App {
     pub fn new(opts: Options) -> App {
-        let shell = opts
+        // A `--project` that cannot be opened must never look like a successful open of the demo:
+        // the demo timeline is what the shell falls back to, and the reason is shown in a modal and
+        // on stderr. Failing silently here used to drop a locked or corrupt project on the floor.
+        let opened = opts
             .project
             .as_deref()
-            .and_then(|path| Shell::open_project(path).ok())
-            .unwrap_or_default();
+            .map(|path| Shell::open_project(path));
+        let (shell, open_error) = match opened {
+            None => (Shell::default(), None),
+            Some(Ok(shell)) => (shell, None),
+            Some(Err(error)) => {
+                eprintln!("arcline: {error}");
+                (Shell::default(), Some(error))
+            }
+        };
         // Read the PoC flags before `opts` is moved into the struct.
         let always_redraw = opts.poc_seconds.is_some() || opts.parent.is_some() || opts.embed_stdio;
         App {
@@ -116,6 +129,7 @@ impl App {
             gfx: None,
             workload: Workload::new(),
             shell,
+            open_error,
             started: Instant::now(),
             popped_out: None,
             exit_requested: false,
@@ -125,13 +139,19 @@ impl App {
     }
 
     fn create_window(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
-        let title = self
-            .opts
-            .project
-            .as_ref()
-            .and_then(|p| p.file_stem())
-            .map(|s| format!("Arcline — {}", s.to_string_lossy()))
-            .unwrap_or_else(|| "Arcline".to_string());
+        let title = match (&self.opts.project, &self.open_error) {
+            (Some(p), None) => p
+                .file_stem()
+                .map(|s| format!("Arcline — {}", s.to_string_lossy()))
+                .unwrap_or_else(|| "Arcline".to_string()),
+            (Some(p), Some(_)) => format!(
+                "Arcline — could not open {}",
+                p.file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            ),
+            (None, _) => "Arcline".to_string(),
+        };
         let mut attrs = Window::default_attributes()
             .with_title(title)
             .with_inner_size(PhysicalSize::new(1280u32, 720u32));
@@ -229,7 +249,15 @@ impl App {
             })
         } else {
             let shell = &mut self.shell;
-            g.ctx.run_ui(input, |ui| shell.ui(ui))
+            g.ctx.run_ui(input, |ui| {
+                shell.ui(ui);
+                if let Some(error) = self.open_error.as_deref() {
+                    let dismiss = Shell::open_failure_modal(ui.ctx(), error);
+                    if dismiss {
+                        self.open_error = None;
+                    }
+                }
+            })
         };
         g.state
             .handle_platform_output(&g.window, out.platform_output);

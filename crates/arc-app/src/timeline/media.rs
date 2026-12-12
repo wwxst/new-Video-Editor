@@ -318,6 +318,25 @@ enum Key {
     Peaks { path: PathBuf },
 }
 
+/// What a terminal decode failure belongs to. Failures are scoped per visual, never per path: a
+/// video with no audio stream fails its waveform request and must still show its frames.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum FailedKind {
+    Frame(PathBuf),
+    Still(PathBuf),
+    Peaks(PathBuf),
+}
+
+impl Key {
+    fn failed_kind(&self) -> FailedKind {
+        match self {
+            Key::Frame { path, .. } => FailedKind::Frame(path.clone()),
+            Key::Still { path } => FailedKind::Still(path.clone()),
+            Key::Peaks { path } => FailedKind::Peaks(path.clone()),
+        }
+    }
+}
+
 enum Request {
     Frame {
         key: Key,
@@ -454,7 +473,12 @@ pub struct MediaHub {
     video_meta: HashMap<PathBuf, Option<VideoMeta>>,
     /// Whether the path's stream has audio, asked once per path (see [`Self::has_audio`]).
     audio_presence: HashMap<PathBuf, Option<bool>>,
-    failures: HashMap<PathBuf, String>,
+    /// Terminal failures, keyed by the *kind* of visual and the path.
+    ///
+    /// Keyed by path alone, a failed waveform request for a video with no audio stream marked the
+    /// whole clip "media unavailable" and hid its decodable thumbnails (seen on a real project:
+    /// `ocean_cliffs.mp4` has video only). A waveform failure must not condemn the picture.
+    failures: HashMap<FailedKind, String>,
     pending: HashSet<Key>,
     /// VFR paths with one probe decode in flight. While set, other project times in the unknown
     /// gap wait instead of sending duplicate decodes.
@@ -607,7 +631,7 @@ impl MediaHub {
             self.stats.cache_hits += 1;
             return Some(visual.clone());
         }
-        if self.admit(&key, path) {
+        if self.admit(&key) {
             let request = Request::Frame {
                 key: key.clone(),
                 path: path.to_path_buf(),
@@ -710,7 +734,7 @@ impl MediaHub {
             self.stats.cache_hits += 1;
             return Some(visual.clone());
         }
-        if self.admit(&key, path) {
+        if self.admit(&key) {
             let request = Request::Still {
                 key: key.clone(),
                 path: path.to_path_buf(),
@@ -731,7 +755,7 @@ impl MediaHub {
             self.stats.cache_hits += 1;
             return Some(wave.clone());
         }
-        if self.admit(&key, path) {
+        if self.admit(&key) {
             let request = Request::Peaks {
                 key: key.clone(),
                 path: path.to_path_buf(),
@@ -773,9 +797,12 @@ impl MediaHub {
         ProbeResult { meta, has_audio }
     }
 
-    /// Why `path` could not be decoded, if it failed.
+    /// Why `path`'s picture could not be decoded, if it failed.
     pub fn failure(&self, path: &Path) -> Option<&str> {
-        self.failures.get(path).map(String::as_str)
+        self.failures
+            .get(&FailedKind::Frame(path.to_path_buf()))
+            .or_else(|| self.failures.get(&FailedKind::Still(path.to_path_buf())))
+            .map(String::as_str)
     }
 
     /// Duration of `path`'s media stream, read once from the header. Thumbnail sample times are
@@ -787,8 +814,8 @@ impl MediaHub {
     }
 
     /// Whether a new request for `key` may be sent now (not pending, not failed, not throttled).
-    fn admit(&mut self, key: &Key, path: &Path) -> bool {
-        if self.pending.contains(key) || self.failures.contains_key(path) {
+    fn admit(&mut self, key: &Key) -> bool {
+        if self.pending.contains(key) || self.failures.contains_key(&key.failed_kind()) {
             return false;
         }
         if self.budget == 0 || self.pending.len() >= MAX_PENDING {
@@ -895,7 +922,9 @@ impl MediaHub {
                 if self.failures.len() >= MAX_FAILURES {
                     self.failures.clear();
                 }
-                self.failures.insert(path, error);
+                // Scoped to the visual that failed: a video without an audio stream fails its
+                // waveform request, and must keep its frames.
+                self.failures.insert(key.failed_kind(), error);
             }
         }
     }

@@ -324,11 +324,28 @@ fn media_card(ui: &mut Ui, rect: Rect, timeline: &mut crate::timeline::Timeline)
                         Color32::from_rgb(0x26, 0x29, 0x30),
                     );
                 }
+                // Name and kind share one row. In a narrow window the two painted texts used to
+                // overprint each other ("piano_theme.wav" ran into "Audio"); elide the name to the
+                // space left after the kind label, measured in the same font.
+                let kind_font = egui::FontId::proportional(10.0);
+                let name_font = egui::FontId::proportional(11.0);
+                let kind_w = ui
+                    .painter()
+                    .layout_no_wrap(kind.clone(), kind_font.clone(), DIM)
+                    .size()
+                    .x;
+                let name_room = (row_rect.width() - 8.0 - 8.0 - kind_w - 8.0).max(12.0);
+                let name = crate::timeline::draw::elide_text(&name, name_room, |candidate| {
+                    ui.painter()
+                        .layout_no_wrap(candidate.to_string(), name_font.clone(), TEXT)
+                        .size()
+                        .x
+                });
                 ui.painter().text(
                     egui::pos2(row_rect.left() + 8.0, row_rect.center().y),
                     egui::Align2::LEFT_CENTER,
                     &name,
-                    egui::FontId::proportional(11.0),
+                    name_font,
                     if selected {
                         TEXT
                     } else {
@@ -338,8 +355,8 @@ fn media_card(ui: &mut Ui, rect: Rect, timeline: &mut crate::timeline::Timeline)
                 ui.painter().text(
                     egui::pos2(row_rect.right() - 8.0, row_rect.center().y),
                     egui::Align2::RIGHT_CENTER,
-                    kind,
-                    egui::FontId::proportional(10.0),
+                    &kind,
+                    kind_font,
                     DIM,
                 );
                 if response.clicked() {

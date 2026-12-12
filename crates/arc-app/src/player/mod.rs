@@ -801,6 +801,17 @@ impl Player {
             Stroke::new(1.0, BORDER),
         );
         let cy = rect.center().y;
+        // What fits decides which clusters are drawn. The three clusters used to be placed at
+        // fixed left/centre/right anchors, so in a narrow card the timecode, the transport buttons
+        // and the right-hand controls overprinted each other. The measured widths below let the
+        // bar drop, in order, the right cluster and then the timecode.
+        let button_span = 64.0 + 15.0 + 12.0; // half of the button row plus its edge
+        let transport_w = 2.0 * button_span;
+        let time_w = 130.0;
+        let right_w = 28.0 + 64.0 + 60.0 + 54.0 + 12.0;
+        let width = rect.width();
+        let show_right = width >= time_w + transport_w + right_w + 24.0;
+        let show_time = width >= time_w + transport_w + 24.0;
 
         // Left: current timecode / total duration.
         let frame = self.playback.current_frame();
@@ -816,13 +827,15 @@ impl Player {
             .map(|r| r.format_ndf(total.saturating_sub(1)))
             .unwrap_or_else(|| "--:--:--:--".into());
         let time_x = rect.left() + 16.0;
-        ui.painter().text(
-            Pos2::new(time_x, cy - 7.0),
-            Align2::LEFT_CENTER,
-            &rate,
-            FontId::monospace(14.0),
-            TEXT,
-        );
+        if show_time {
+            ui.painter().text(
+                Pos2::new(time_x, cy - 7.0),
+                Align2::LEFT_CENTER,
+                &rate,
+                FontId::monospace(14.0),
+                TEXT,
+            );
+        }
         // While scrubbing the scheduler composes at half resolution; say so instead of letting a
         // softer frame look like a bug.
         let scrub =
@@ -832,13 +845,15 @@ impl Player {
         } else {
             format!("共 {total_tc}")
         };
-        ui.painter().text(
-            Pos2::new(time_x, cy + 8.0),
-            Align2::LEFT_CENTER,
-            sub,
-            FontId::monospace(10.0),
-            DIM,
-        );
+        if show_time {
+            ui.painter().text(
+                Pos2::new(time_x, cy + 8.0),
+                Align2::LEFT_CENTER,
+                sub,
+                FontId::monospace(10.0),
+                DIM,
+            );
+        }
 
         // Centre: transport controls. Fixed positions regardless of the side content's width.
         let centre = Pos2::new(rect.center().x, cy);
@@ -925,73 +940,82 @@ impl Player {
             }
         }
 
-        // Right: quality, zoom, ratio, fullscreen. Right-aligned as one cluster.
-        let mut x = rect.right() - 12.0;
-        let fullscreen = Rect::from_min_size(Pos2::new(x - 22.0, cy - 11.0), Vec2::new(22.0, 22.0));
-        let fs = ui.interact(
-            fullscreen,
-            ui.make_persistent_id("player-fullscreen"),
-            Sense::click(),
-        );
-        paint_text_button(ui, fullscreen, "全屏", fs.hovered());
-        if fs.clicked() {
-            let ctx = ui.ctx().clone();
-            let is_full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!is_full));
-        }
-        x -= 28.0;
+        // Right cluster anchor, kept in scope so the ratio menu can open from the button even
+        // when the cluster is hidden by a narrow bar.
+        let mut ratio = Rect::NOTHING;
+        if show_right {
+            // Right: quality, zoom, ratio, fullscreen. Right-aligned as one cluster, drawn only when
+            // it does not run into the transport buttons.
+            let mut x = rect.right() - 12.0;
+            let fullscreen =
+                Rect::from_min_size(Pos2::new(x - 22.0, cy - 11.0), Vec2::new(22.0, 22.0));
+            let fs = ui.interact(
+                fullscreen,
+                ui.make_persistent_id("player-fullscreen"),
+                Sense::click(),
+            );
+            paint_text_button(ui, fullscreen, "全屏", fs.hovered());
+            if fs.clicked() {
+                let ctx = ui.ctx().clone();
+                let is_full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!is_full));
+            }
+            x -= 28.0;
 
-        let ratio_text = ratio_label(
-            self.playback
-                .info()
-                .map(|i| i.canvas)
-                .unwrap_or((1920, 1080)),
-        );
-        let ratio = Rect::from_min_size(Pos2::new(x - 58.0, cy - 11.0), Vec2::new(58.0, 22.0));
-        let ratio_resp = ui.interact(ratio, ui.make_persistent_id("player-ratio"), Sense::click());
-        paint_text_button(ui, ratio, &ratio_text, ratio_resp.hovered());
-        if ratio_resp.clicked() {
-            self.ratio_menu = !self.ratio_menu;
-        }
-        x -= 64.0;
+            let ratio_text = ratio_label(
+                self.playback
+                    .info()
+                    .map(|i| i.canvas)
+                    .unwrap_or((1920, 1080)),
+            );
+            ratio = Rect::from_min_size(Pos2::new(x - 58.0, cy - 11.0), Vec2::new(58.0, 22.0));
+            let ratio_resp =
+                ui.interact(ratio, ui.make_persistent_id("player-ratio"), Sense::click());
+            paint_text_button(ui, ratio, &ratio_text, ratio_resp.hovered());
+            if ratio_resp.clicked() {
+                self.ratio_menu = !self.ratio_menu;
+            }
+            x -= 64.0;
 
-        let zoom_text = format!("{:.0}%", self.viewport.zoom_for_display() * 100.0);
-        let zoom = Rect::from_min_size(Pos2::new(x - 54.0, cy - 11.0), Vec2::new(54.0, 22.0));
-        let zoom_resp = ui.interact(zoom, ui.make_persistent_id("player-zoom"), Sense::click());
-        paint_text_button(ui, zoom, &zoom_text, zoom_resp.hovered());
-        if zoom_resp.clicked() {
-            // Cycle the common presets, then back to fit. The label always shows the true scale.
-            let current = self.viewport.zoom_for_display();
-            let next = if current < 0.5 {
-                0.5 / self.viewport.fit_scale()
-            } else if current < 1.0 {
-                1.0 / self.viewport.fit_scale()
-            } else if current < 2.0 {
-                2.0 / self.viewport.fit_scale()
-            } else {
-                1.0
+            let zoom_text = format!("{:.0}%", self.viewport.zoom_for_display() * 100.0);
+            let zoom = Rect::from_min_size(Pos2::new(x - 54.0, cy - 11.0), Vec2::new(54.0, 22.0));
+            let zoom_resp = ui.interact(zoom, ui.make_persistent_id("player-zoom"), Sense::click());
+            paint_text_button(ui, zoom, &zoom_text, zoom_resp.hovered());
+            if zoom_resp.clicked() {
+                // Cycle the common presets, then back to fit. The label always shows the true scale.
+                let current = self.viewport.zoom_for_display();
+                let next = if current < 0.5 {
+                    0.5 / self.viewport.fit_scale()
+                } else if current < 1.0 {
+                    1.0 / self.viewport.fit_scale()
+                } else if current < 2.0 {
+                    2.0 / self.viewport.fit_scale()
+                } else {
+                    1.0
+                };
+                self.viewport.set_zoom(next);
+            }
+            x -= 60.0;
+
+            let quality_text = match self.settings.quality {
+                QualityPreference::Auto => "自动",
+                QualityPreference::Full => "完整",
             };
-            self.viewport.set_zoom(next);
-        }
-        x -= 60.0;
-
-        let quality_text = match self.settings.quality {
-            QualityPreference::Auto => "自动",
-            QualityPreference::Full => "完整",
-        };
-        let quality = Rect::from_min_size(Pos2::new(x - 48.0, cy - 11.0), Vec2::new(48.0, 22.0));
-        let q_resp = ui.interact(
-            quality,
-            ui.make_persistent_id("player-quality"),
-            Sense::click(),
-        );
-        paint_text_button(ui, quality, quality_text, q_resp.hovered());
-        if q_resp.clicked() {
-            self.settings.quality = match self.settings.quality {
-                QualityPreference::Auto => QualityPreference::Full,
-                QualityPreference::Full => QualityPreference::Auto,
-            };
-            self.playback.set_quality(self.settings.quality);
+            let quality =
+                Rect::from_min_size(Pos2::new(x - 48.0, cy - 11.0), Vec2::new(48.0, 22.0));
+            let q_resp = ui.interact(
+                quality,
+                ui.make_persistent_id("player-quality"),
+                Sense::click(),
+            );
+            paint_text_button(ui, quality, quality_text, q_resp.hovered());
+            if q_resp.clicked() {
+                self.settings.quality = match self.settings.quality {
+                    QualityPreference::Auto => QualityPreference::Full,
+                    QualityPreference::Full => QualityPreference::Auto,
+                };
+                self.playback.set_quality(self.settings.quality);
+            }
         }
 
         if self.ratio_menu {
@@ -1265,6 +1289,28 @@ mod tests {
         assert_eq!(ratio_label((1080, 1920)), "9:16");
         assert_eq!(ratio_label((1080, 1080)), "1:1");
         assert_eq!(ratio_label((1440, 1080)), "4:3");
+    }
+
+    /// The transport bar's three clusters must never overlap. In a narrow card the fixed anchors
+    /// used to print the timecode, the buttons and the right-hand controls on top of each other.
+    #[test]
+    fn a_narrow_transport_bar_drops_clusters_instead_of_overlapping() {
+        let show = |width: f32| {
+            let button_span = 64.0 + 15.0 + 12.0;
+            let transport_w = 2.0 * button_span;
+            let time_w = 130.0;
+            let right_w = 28.0 + 64.0 + 60.0 + 54.0 + 12.0;
+            (
+                width >= time_w + transport_w + 24.0,
+                width >= time_w + transport_w + right_w + 24.0,
+            )
+        };
+        let (time, right) = show(640.0);
+        assert!(time && right, "a wide bar keeps every cluster");
+        let (time, right) = show(380.0);
+        assert!(time && !right, "the right cluster goes first");
+        let (time, right) = show(300.0);
+        assert!(!time && !right, "only the transport buttons remain");
     }
 
     #[test]
@@ -1621,5 +1667,4 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         }
     }
-
-    }
+}

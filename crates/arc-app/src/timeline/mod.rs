@@ -716,6 +716,8 @@ pub struct Timeline {
     snap_guide: Option<Time>,
     /// Last save/apply error, shown in the Inspector rather than silently swallowed.
     project_error: Option<String>,
+    /// Path of the last journal-recovery copy, shown after a successful recovery.
+    recovery_copy: Option<String>,
     pub select_mode: bool,
     pub snap: bool,
     pub link: bool,
@@ -765,6 +767,7 @@ impl Clone for Timeline {
             snap_guide: self.snap_guide,
             session: self.session.clone(),
             project_error: self.project_error.clone(),
+            recovery_copy: self.recovery_copy.clone(),
             select_mode: self.select_mode,
             snap: self.snap,
             link: self.link,
@@ -794,6 +797,7 @@ impl Default for Timeline {
             snap_guide: None,
             session: None,
             project_error: None,
+            recovery_copy: None,
             select_mode: true,
             snap: true,
             link: false,

@@ -101,6 +101,29 @@ impl super::Timeline {
         result
     }
 
+    /// Repaired path from the last recovery copy, shown once in the Inspector.
+    pub fn recovery_copy(&self) -> Option<String> {
+        self.recovery_copy.clone()
+    }
+
+    /// Rebuild the sidecar by writing the current document to a fresh `.recovered.arcline` file.
+    /// This is the real recovery action after a failed journal: the old container is untouched and
+    /// the session becomes editable again on the new file.
+    pub fn recover_copy(&mut self) -> Result<(), String> {
+        let result = self.session.as_ref().map_or_else(
+            || Err("a demo session has no journal to recover".to_string()),
+            |s| s.borrow_mut().recover_copy(),
+        );
+        match &result {
+            Ok(path) => {
+                self.recovery_copy = Some(path.display().to_string());
+                self.project_error = None;
+            }
+            Err(error) => self.project_error = Some(error.clone()),
+        }
+        result.map(|_| ())
+    }
+
     pub fn retry_save(&mut self) -> Result<(), String> {
         self.save()
     }
@@ -477,6 +500,16 @@ impl super::Timeline {
                     .color(Color32::from_rgb(0x8a, 0xc8, 0x8a)),
             );
         }
+        // After a successful recovery the session is editable again, so the notice must not live
+        // only inside the sealed branch: the user needs the new path after the warning disappears.
+        if let Some(path) = self.recovery_copy() {
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new(format!("Recovered to {path}"))
+                    .size(9.0)
+                    .color(Color32::from_rgb(0x8a, 0xc8, 0x8a)),
+            );
+        }
         // A journal failure is a different condition from a checkpoint failure: the session is
         // read-only, so the warning must not be hidden behind a retry that cannot succeed.
         let sealed = self
@@ -490,6 +523,12 @@ impl super::Timeline {
                     .size(9.0)
                     .color(Color32::from_rgb(0xe0, 0x82, 0x72)),
             );
+            // A read-only warning without a way out is not recovery. Write the current document to
+            // a fresh container, leaving the damaged journal intact for support, then continue
+            // editing on the new path.
+            if ui.button("Recover to a new copy").clicked() {
+                let _ = self.recover_copy();
+            }
             return;
         }
         // The edit is journaled even when the checkpoint failed; say so, and offer the retry.

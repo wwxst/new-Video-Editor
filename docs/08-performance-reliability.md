@@ -65,7 +65,7 @@ Demo.arcline                     # container (ZIP): last explicit save, replaced
 Demo.arcline.autosave/           # sidecar directory, same parent folder
 ├── snapshot-<rev>.json          # latest autosave snapshot (canonical project.json at revision <rev>)
 ├── journal-<rev>.bin            # batches committed after snapshot <rev>, append-only
-├── session.lock                 # PID + start time; stale-lock detection
+├── session.lock                 # stable OS-lock rendezvous file; cleared by the OS on process exit
 └── crash-breadcrumb             # assets being decoded in-process (see 04 §1.2)
 ```
 
@@ -135,7 +135,11 @@ Edits are never accumulated without a journal, and no acknowledged batch is ever
 - **Explicit save**: write `Demo.arcline.tmp` (ZIP with checksums) → `fsync` → atomic replace of
   `Demo.arcline` (same rename rules) → write an autosave snapshot at the saved revision and rotate the
   journal. An interrupted save leaves the previous container intact.
-- A clean exit after an explicit save removes the sidecar directory.
+- A clean exit after an explicit save clears the sidecar's snapshot/journal files but keeps `session.lock`
+  as the stable lock inode. Unlinking a held lock file would let a waiting process and a new opener lock
+  two different inodes for the same project; only the OS lock release on process exit ends ownership.
+- A journal path that exists but cannot be read is a failure to open, never an empty journal: treating an
+  I/O error as zero bytes used to truncate the acknowledged records at the next write.
 
 ### 4.6 Recovery algorithm
 

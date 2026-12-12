@@ -203,6 +203,35 @@ impl ProjectSession {
         &self.media_root
     }
 
+    /// Project path, for Save As / recovery actions.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Recover from a failed journal by writing a full copy beside the project and reopening it.
+    ///
+    /// Returns the new path so the UI can tell the user where their work now lives. The original
+    /// container and its damaged sidecar are left untouched for support.
+    pub fn recover_copy(&mut self) -> Result<PathBuf, String> {
+        let old = self
+            .path()
+            .ok_or_else(|| "a demo session has no journal to recover".to_string())?
+            .to_path_buf();
+        let stem = old
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "project".into());
+        let mut target = old.clone();
+        target.set_file_name(format!("{stem}.recovered.arcline"));
+        let mut n = 1u32;
+        while target.exists() {
+            target.set_file_name(format!("{stem}.recovered-{n}.arcline"));
+            n += 1;
+        }
+        self.save_as(&target)?;
+        Ok(target)
+    }
+
     pub fn can_undo(&self) -> bool {
         self.engine.can_undo()
     }
@@ -670,6 +699,43 @@ impl ProjectSession {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn checkpoint_error(&self) -> Option<&str> {
         self.checkpoint_error.as_deref()
+    }
+
+    /// Rebuild the session on a new container, keeping the current in-memory project.
+    ///
+    /// This is the documented recovery from a failed journal (docs/08 §4.3 step 3): the old sidecar
+    /// can no longer be trusted, so a full container is written to a fresh path and a new, empty
+    /// sidecar journal is opened there. The old session is closed only after the new store opened
+    /// successfully; a failure at any step leaves the caller able to retry.
+    pub fn save_as(&mut self, target: &Path) -> Result<(), String> {
+        if target == self.path.as_deref().unwrap_or_else(|| Path::new("")) {
+            return Err("Save As must use a different path".into());
+        }
+        let project = self.project();
+        let revision = self.engine.revision();
+        let (engine, store, recovery) = arc_core::runtime::EngineHost::create_session(
+            target,
+            (*project).clone(),
+            revision,
+            arc_render::builtin::catalog(),
+            arc_core::journal::Durability::Default,
+            false,
+        )
+        .map_err(|e| format!("save as {}: {e}", target.display()))?;
+        // The new store owns the new lock. Drop the old one to release its lock without running
+        // clean-close cleanup: for a failed journal the damaged sidecar is evidence and must stay.
+        if let Some(old) = self.store.take() {
+            drop(old);
+        }
+        self.path = Some(target.to_path_buf());
+        self.media_root = target.parent().unwrap_or(Path::new(".")).to_path_buf();
+        self.engine = engine;
+        self.store = Some(store);
+        self.recovery = recovery;
+        self.dirty = false;
+        self.sealed = None;
+        self.checkpoint_error = None;
+        Ok(())
     }
 
     pub fn save(&mut self) -> Result<(), String> {
@@ -1640,13 +1706,46 @@ mod tests {
         );
         assert!(s.is_sealed(), "the session became read-only");
         let again = s
-            .apply_audio(clip_id, ClipAudio::default())
+            .apply_audio(clip_id.clone(), ClipAudio::default())
             .expect_err("a sealed session refuses every further edit");
         assert!(
             matches!(again, SessionError::Journal(_)) && again.to_string().contains("read-only"),
             "{again:?}"
         );
+        let recovered = s.recover_copy().expect("recovery copy");
+        assert!(recovered.exists(), "the recovery container was written");
+        assert!(
+            s.path() == Some(recovered.as_path()),
+            "the session switched to the repaired project"
+        );
+        assert!(!s.is_sealed(), "editing is available again");
+        let repaired = s
+            .apply_transform(clip_id.clone(), {
+                let mut t = arc_core::model::Transform::default();
+                t.position.x = 0.77;
+                t
+            })
+            .expect("the repaired session accepts edits");
+        assert_eq!(s.engine.confirmed_revision(), repaired.result.revision);
+        // Close the repaired session before reopening: the session lock is held for the session's
+        // whole lifetime, including after Save As.
+        s.close();
+        let reopened = ProjectSession::open(&recovered).expect("reopen repaired project");
+        let saved = reopened
+            .project()
+            .sequence()
+            .and_then(|seq| {
+                seq.tracks
+                    .iter()
+                    .flat_map(|tr| tr.clips.iter())
+                    .find(|c| c.id == clip_id)
+            })
+            .map(|c| c.transform.position.x)
+            .expect("clip");
+        assert_eq!(saved, 0.77, "the recovered edit lives on disk");
+        drop(reopened);
         let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(recovered);
     }
 
     /// A checkpoint (container) failure must not look like a failed edit: the record is already in
@@ -1734,7 +1833,7 @@ mod tests {
 
     /// A clean close that saved every revision removes the sidecar (docs/08 §4.5).
     #[test]
-    fn clean_close_removes_the_sidecar() {
+    fn clean_close_keeps_only_the_lock_file() {
         let (path, clip_id) = fixture();
         let sidecar = arc_core::store::ProjectPaths::new(&path).sidecar;
         let mut s = ProjectSession::open(&path).expect("open");
@@ -1745,10 +1844,12 @@ mod tests {
         })
         .expect("edit"); // commits and saves
         s.close();
-        assert!(
-            !sidecar.exists(),
-            "a clean, fully-saved close removes the sidecar"
-        );
+        let names: Vec<String> = std::fs::read_dir(&sidecar)
+            .expect("sidecar")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["session.lock".to_string()]);
         let _ = std::fs::remove_file(path);
     }
 

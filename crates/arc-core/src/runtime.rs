@@ -119,7 +119,7 @@ impl EngineHost {
         durability: Durability,
         overwrite: bool,
     ) -> Result<EngineHost, HostError> {
-        let store = ProjectStore::create(path, &project, durability, overwrite)?;
+        let store = ProjectStore::create(path, &project, 0, durability, overwrite)?;
         let engine = Engine::new(project, 0, catalog)?;
         let report = RecoveryReport {
             recovered: false,
@@ -140,6 +140,29 @@ impl EngineHost {
     ) -> Result<EngineHost, HostError> {
         let (engine, store, report) = recover(path, catalog, durability)?;
         Ok(Self::start(engine, store, report))
+    }
+
+    /// Create a project for a caller that owns its engine in-process (the GUI's Save As). The
+    /// caller gets a locked store and a fresh engine at revision 0; no worker threads start.
+    pub fn create_session(
+        path: &Path,
+        project: Project,
+        revision: u64,
+        catalog: Arc<dyn EffectCatalog>,
+        durability: Durability,
+        overwrite: bool,
+    ) -> Result<(Engine, ProjectStore, RecoveryReport), HostError> {
+        let store = ProjectStore::create(path, &project, revision, durability, overwrite)?;
+        let engine = Engine::new(project, revision, catalog)?;
+        let report = RecoveryReport {
+            recovered: false,
+            base: "new".into(),
+            base_revision: revision,
+            replayed: 0,
+            discarded_records: false,
+            tail_error: None,
+        };
+        Ok((engine, store, report))
     }
 
     /// Open a project for a caller that keeps its own [`Engine`] in the same process instead of

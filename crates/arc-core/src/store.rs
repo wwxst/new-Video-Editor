@@ -6,7 +6,7 @@
 //! ├── snapshot-<rev>.json      latest snapshot
 //! ├── journal-<rev>.bin        batches committed after snapshot <rev>
 //! ├── *.rejected               unrecoverable journal tails, kept for support
-//! └── session.lock             held while a process has the project open
+//! └── session.lock             the stable rendezvous inode for the OS lock
 //! ```
 
 use crate::engine::JournalEntry;
@@ -309,10 +309,13 @@ impl SessionLock {
 
 impl Drop for SessionLock {
     fn drop(&mut self) {
-        // Releasing the OS lock happens when the handle closes; deleting the file is cosmetic but
-        // keeps a clean close from leaving an empty `session.lock` behind.
+        // Releasing the OS lock happens when the handle closes. The lock *file* must never be
+        // unlinked: a waiter may already have opened this inode, and removing the name lets that
+        // waiter and the next opener lock two different inodes for the same project — two writers
+        // where the OS lock says there is one. Unlink-on-drop was a real race, not cosmetic
+        // cleanup. The file is a zero-byte rendezvous point; `close_clean` removes the rest of the
+        // sidecar while the lock is still held.
         let _ = self.file.unlock();
-        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -441,6 +444,7 @@ impl ProjectStore {
     pub fn create(
         path: &Path,
         project: &Project,
+        revision: u64,
         durability: Durability,
         overwrite: bool,
     ) -> Result<ProjectStore, StoreError> {
@@ -454,16 +458,16 @@ impl ProjectStore {
         // Any sidecar at this path belongs to a project that predates this one; keep it, but move
         // it out of the way so it can never be recovered as the new project (audit F-05).
         move_stale_sidecar_aside(&paths)?;
-        save_container(path, project, 0)?;
+        save_container(path, project, revision)?;
         let mut store = ProjectStore {
-            journal: JournalWriter::new(journal_sink(&paths.journal(0), 0)?, 0, durability),
+            journal: JournalWriter::new(journal_sink(&paths.journal(revision), 0)?, 0, durability),
             paths,
             _lock: lock,
-            snapshot_rev: 0,
+            snapshot_rev: revision,
             durability,
-            saved_revision: 0,
+            saved_revision: revision,
         };
-        store.write_snapshot(project, 0)?;
+        store.write_snapshot(project, revision)?;
         Ok(store)
     }
 
@@ -498,7 +502,20 @@ impl ProjectStore {
         };
 
         let jpath = paths.journal(base_revision);
-        let bytes = fs::read(&jpath).unwrap_or_default();
+        // A journal that exists but cannot be read is NOT an empty journal. Treating every read
+        // error as `Vec::new()` used to open the same path with `valid_len = 0`, truncating the
+        // acknowledged records because a transient permission/I/O problem looked like "no log".
+        // Only a genuinely missing journal is empty.
+        let bytes = match fs::read(&jpath) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                return Err(StoreError::Io {
+                    path: jpath,
+                    source: e,
+                });
+            }
+        };
         let decoded = journal::decode(&bytes);
         if decoded.tail.is_some() {
             // keep the untrusted tail for support, then cut it off
@@ -649,18 +666,41 @@ impl ProjectStore {
         self.append(entry)
     }
 
-    /// Clean close after the latest revision was saved: remove the sidecar directory.
+    /// Clean close after the latest revision was saved: same as [`Self::close_clean`].
     pub fn close(self, current_revision: u64) {
         self.close_clean(current_revision)
     }
 
-    /// Clean close after the latest revision was saved: remove the sidecar.
+    /// Clean close after the latest revision was saved: clear the autosave files, but keep the
+    /// lock's rendezvous file and its inode. Removing `session.lock` here would let a process that
+    /// already opened it hold a lock on a deleted inode while the next opener locks a *new* file:
+    /// two sessions, one project, no mutual exclusion. Only the OS lock release on handle close is
+    /// allowed to end ownership; the name stays stable for the next opener.
     pub fn close_clean(self, current_revision: u64) {
-        if self.saved_revision == current_revision {
-            let sidecar = self.paths.sidecar.clone();
-            drop(self);
-            let _ = fs::remove_dir_all(sidecar);
+        if self.saved_revision != current_revision {
+            return;
         }
+        let sidecar = self.paths.sidecar.clone();
+        if let Ok(entries) = fs::read_dir(&sidecar) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name == "session.lock" {
+                    continue;
+                }
+                let path = entry.path();
+                let removed = if path.is_dir() {
+                    fs::remove_dir_all(&path)
+                } else {
+                    fs::remove_file(&path)
+                };
+                // A best-effort cleanup must never destroy the saved container or release the
+                // lock early. Anything left behind is untrusted on the next open (no snapshot
+                // means the container is the base).
+                let _ = removed;
+            }
+        }
+        // Dropping the handle unlocks the same inode every waiter opened.
+        drop(self);
     }
 }
 

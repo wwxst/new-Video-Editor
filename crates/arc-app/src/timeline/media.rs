@@ -23,15 +23,18 @@ const STILL_MAX: u32 = 640;
 ///
 /// The fine level is chosen per file (see [`wave_levels_for`]): a long file keeps a coarser fine
 /// level so its envelope stays inside [`MAX_WAVE_BYTES`], instead of the waveform silently
-/// stopping at a fixed time (the old hard cap was 120 s).
-const WAVE_LEVELS: [f64; 3] = [4_000.0, 1_000.0, 200.0];
+/// stopping at a fixed time (the old hard cap was 120 s). The coarser levels follow the same
+/// integer ratios, so every level is an exact reduction of the decoded one.
+const WAVE_LEVELS: [u32; 3] = [4_000, 1_000, 200];
 /// Memory the peaks of one file may take, across every level (a [`Peak`] is 8 bytes). At the
 /// coarsest useful rate (200 peaks/s, one peak per ~30 px at the zoom ceiling) that is ~2.5 hours;
 /// longer files fall back to [`MIN_FINE_PPS`] so they still get a full-length overview.
 const MAX_WAVE_BYTES: usize = 16 * 1024 * 1024;
-/// Coarsest fine level worth painting: below this a zoomed-in waveform is a flat smear.
-const MIN_FINE_PPS: f64 = 40.0;
-/// Sample rate the envelope is decoded at. 8 kHz keeps the fine level at two samples per peak.
+/// Coarsest fine level worth painting when the memory budget allows it. Longer files step down
+/// through the candidates in [`FINE_PPS`] so they still get a full-length envelope.
+const MIN_FINE_PPS: u32 = 20;
+/// Sample rate the envelope is decoded at. `WAVE_RATE / 2` gives the nominal 4000 peaks/s;
+/// shorter blocks are used for longer files so the peaks buffer stays inside the memory budget.
 const WAVE_SAMPLE_RATE: u32 = 8_000;
 /// Decoders kept open between thumbnail requests.
 const DECODER_CAPACITY: usize = 3;
@@ -89,7 +92,10 @@ impl WaveLevel {
     }
 
     fn bytes(&self) -> usize {
-        self.peaks.len() * std::mem::size_of::<Peak>()
+        // Capacity, not length: this is the memory actually held by the peak buffer. Reporting
+        // `len` here understated the live allocation during Vec growth and let the cache budget
+        // be exceeded in practice.
+        self.peaks.capacity() * std::mem::size_of::<Peak>()
     }
 }
 
@@ -1201,35 +1207,42 @@ fn decode_still(
     Ok((w, h, rgba, 0))
 }
 
-/// Waveform levels for a file of `duration` seconds.
+/// Waveform levels for a file of `duration` seconds, fine to coarse, in **integer** peaks per
+/// second.
 ///
 /// Long files get a coarser fine level so the whole envelope fits [`MAX_WAVE_BYTES`]; the coarser
-/// levels follow the same ratio as the nominal set. The levels still describe the **whole** file:
-/// clipping at a fixed duration left every clip after the cap with an empty waveform.
-pub fn wave_levels_for(duration: f64) -> Vec<f64> {
-    let duration = duration.max(0.0).max(1e-6);
-    // Every level stores `duration x hz` peaks; with the nominal ratios the total is ~1.45x the
-    // fine level. The finest rate that fits, clamped to the useful range.
+/// levels follow the same integer ratios, so every level is an exact reduction of the decoded one.
+/// The levels still describe the **whole** file: clipping at a fixed duration left every clip
+/// after the cap with an empty waveform.
+pub fn wave_levels_for(duration: f64) -> Vec<u32> {
+    let duration = duration.max(1e-6);
+    // Every level stores `duration x hz` peaks; the nominal ratios make the total ~1.25x the fine
+    // level (1.45 leaves headroom for partial peaks). Each candidate divides the 8 kHz decode rate
+    // and is a multiple of 20, so samples-per-peak and the two coarse reductions are exact integers.
     let per_peak = std::mem::size_of::<Peak>() as f64;
     let fits = MAX_WAVE_BYTES as f64 / (per_peak * duration * LEVEL_TOTAL_RATIO);
-    let fine = fits
-        .clamp(MIN_FINE_PPS, WAVE_LEVELS[0])
-        .min(WAVE_SAMPLE_RATE as f64 / 2.0);
+    let fine = FINE_PPS
+        .iter()
+        .copied()
+        .find(|&hz| (hz as f64) <= fits)
+        .unwrap_or(1);
     let mut levels = vec![fine];
-    for nominal in WAVE_LEVELS.iter().copied().skip(1) {
-        let ratio = WAVE_LEVELS[0] / nominal;
-        levels.push((fine / ratio).max(1.0));
+    if fine >= MIN_FINE_PPS {
+        levels.push(fine / (WAVE_LEVELS[0] / WAVE_LEVELS[1]));
+        levels.push(fine / (WAVE_LEVELS[0] / WAVE_LEVELS[2]));
     }
     levels
 }
+
+/// Fine levels the decoder can produce exactly: divisors of [`WAVE_SAMPLE_RATE`], each a multiple
+/// of 20 so the 4:1 and 20:1 coarse levels are exact. `1` is the last-resort full-length overview.
+const FINE_PPS: [u32; 12] = [4_000, 2_000, 1_000, 500, 400, 200, 160, 100, 80, 40, 20, 1];
 
 /// Sum of `level / fine` ratios for the nominal level set (1 + 1/4 + 1/20 = 1.25, plus headroom for
 /// the final partial peak each level keeps).
 const LEVEL_TOTAL_RATIO: f64 = 1.45;
 
 fn decode_peaks(path: &Path) -> Result<Waveform, String> {
-    /// Two 8 kHz samples per 4000 Hz envelope peak at the fine level.
-    const SAMPLES_PER_PEAK: usize = 2;
     let mut decoder =
         AudioDecoder::open(path, WAVE_SAMPLE_RATE).map_err(|error| error.to_string())?;
     let mut block = vec![0.0f32; 4096 * 2];
@@ -1239,7 +1252,23 @@ fn decode_peaks(path: &Path) -> Result<Waveform, String> {
         .map(|d| d.to_f64_lossy())
         .unwrap_or(0.0);
     let levels_hz = wave_levels_for(duration);
-    let mut fine = Vec::new();
+    // The decoder always runs at 8 kHz; the chosen fine level decides how many decoded samples
+    // form one peak. Previously this stayed at 2 (4000 pps) no matter what `wave_levels_for`
+    // returned, so a 12-hour file allocated ~1.4 GiB of peaks before the budget could apply.
+    let fine_hz = levels_hz[0];
+    let samples_per_peak = (WAVE_SAMPLE_RATE / fine_hz) as usize;
+    // Reserve the bounded capacity up front. Letting Vec grow geometrically from length 0 made the
+    // *live* allocation up to 2x the reported peak bytes and blew the budget on long files even
+    // when the final length fit. The bound is derived from the same duration that selected the
+    // level, so an honest duration cannot exceed the budget here.
+    let expected = if duration.is_finite() && duration > 0.0 {
+        ((duration.ceil() as u64) * fine_hz as u64 + 1)
+            .try_into()
+            .unwrap_or(usize::MAX)
+    } else {
+        0
+    };
+    let mut fine = Vec::with_capacity(expected);
     let mut min = 0.0f32;
     let mut max = 0.0f32;
     let mut in_peak = 0usize;
@@ -1256,7 +1285,7 @@ fn decode_peaks(path: &Path) -> Result<Waveform, String> {
             min = min.min(sample);
             max = max.max(sample);
             in_peak += 1;
-            if in_peak == SAMPLES_PER_PEAK {
+            if in_peak == samples_per_peak {
                 fine.push(Peak { min, max });
                 min = 0.0;
                 max = 0.0;
@@ -1269,18 +1298,18 @@ fn decode_peaks(path: &Path) -> Result<Waveform, String> {
         fine.push(Peak { min, max });
     }
 
-    let fine_pps = WAVE_SAMPLE_RATE as f64 / SAMPLES_PER_PEAK as f64;
+    let fine_pps = fine_hz as f64;
     let mut levels = Vec::with_capacity(levels_hz.len());
     levels.push(WaveLevel {
         peaks_per_second: fine_pps,
         peaks: fine,
     });
-    for target_pps in levels_hz.iter().copied().skip(1) {
+    for &target_hz in levels_hz.iter().skip(1) {
         let previous = levels.last().expect("fine level");
-        let factor = (previous.peaks_per_second / target_pps).round().max(1.0) as usize;
+        let factor = (fine_hz / target_hz).max(1) as usize;
         let peaks = downsample_peaks(&previous.peaks, factor);
         levels.push(WaveLevel {
-            peaks_per_second: target_pps,
+            peaks_per_second: target_hz as f64,
             peaks,
         });
     }
@@ -1394,7 +1423,7 @@ mod tests {
             // gets a full-length overview, just coarser.
             let mut bytes = 0f64;
             for hz in &levels {
-                bytes += hz * seconds * std::mem::size_of::<Peak>() as f64;
+                bytes += *hz as f64 * seconds * std::mem::size_of::<Peak>() as f64;
             }
             if fine > MIN_FINE_PPS {
                 assert!(
@@ -1404,10 +1433,78 @@ mod tests {
             }
             // The coarse levels stay below the fine one and above zero.
             for w in levels.windows(2) {
-                assert!(w[1] >= 1.0 && w[1] <= w[0], "{levels:?}");
+                assert!(w[1] >= 1 && w[1] <= w[0], "{levels:?}");
+            }
+            for hz in &levels {
+                assert!(WAVE_SAMPLE_RATE % *hz == 0, "divisor {hz}");
             }
         }
         assert_eq!(wave_levels_for(0.0)[0], WAVE_LEVELS[0], "unknown duration");
+    }
+
+    /// A real 65-minute audio file must decode to a whole-length waveform whose peak buffers stay
+    /// inside the budget. This checks the actual decoder and allocation, not just the level table:
+    /// the old `decode_peaks` kept decoding at 4000 pps whatever `wave_levels_for` returned.
+    #[test]
+    fn long_audio_decodes_the_whole_file_within_the_peak_budget() {
+        let Ok(ffmpeg) = arc_media::tools::ffmpeg_checked() else {
+            eprintln!("skipped: pinned ffmpeg not available");
+            return;
+        };
+        let path = arc_media::fixtures::unique_temp_path("wave-long", "flac");
+        // A single five-second tone near the end of a 3910 s stream: the compressed file stays
+        // small, but the decoder must walk the whole timeline to find the tone.
+        let filter = "aevalsrc=0.8*sin(2*PI*440*t)*gte(t\\,3900)*lt(t\\,3905):sample_rate=8000:duration=3910";
+        let out = std::process::Command::new(ffmpeg)
+            .args([
+                "-hide_banner",
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                filter,
+            ])
+            .args(["-ac", "1", "-c:a", "flac"])
+            .arg(&path)
+            .output()
+            .expect("ffmpeg runs");
+        assert!(
+            out.status.success(),
+            "fixture: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let wave = decode_peaks(&path).expect("decode real long audio");
+        assert!(
+            (wave.duration - 3910.0).abs() <= 1.0,
+            "waveform covers only {} s of 3910 s",
+            wave.duration
+        );
+        assert!(wave.bytes() <= MAX_WAVE_BYTES, "{} bytes", wave.bytes());
+        let fine = &wave.levels()[0];
+        assert_eq!(fine.peaks_per_second, wave_levels_for(3910.0)[0] as f64);
+        assert!(
+            (fine.peaks_per_second * 3910.0) as usize <= fine.peaks.len(),
+            "the fine level must reach the end of the file"
+        );
+        let quiet = wave
+            .envelope_at(10.0, 12.0, fine.peaks_per_second)
+            .expect("quiet envelope");
+        assert!(
+            quiet.max.abs() < 0.01 && quiet.min.abs() < 0.01,
+            "silence must stay flat: {quiet:?}"
+        );
+        let tone = wave
+            .envelope_at(3901.0, 3902.0, fine.peaks_per_second)
+            .expect("tone envelope");
+        assert!(
+            tone.max > 0.5 && tone.min < -0.5,
+            "the tone near the end must survive full-length decoding: {tone:?}"
+        );
+        drop(wave);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
